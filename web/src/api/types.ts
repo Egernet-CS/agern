@@ -733,7 +733,19 @@ export type RunSandbox = {
   reviewUsed?: boolean;
   /** Project files the definition requires (`files:`); absent for older runs. */
   files?: string[];
+  /** The definition's `build:` mode (`approved` only); absent for older runs, which built in the sandbox. */
+  build?: SandboxBuildMode;
+  /** The first 50 commands the builder started in the build sandbox (first line, at most 200 characters); absent for older runs. */
+  commands?: RunSandboxCommand[];
+  /** How many commands the builder started in the build sandbox, all of them; absent for older runs. */
+  commandCount?: number;
 };
+
+/** `build:` in `.agern/sandbox.yml`: build and test in the sandbox (default) or on the factory host. */
+export type SandboxBuildMode = 'sandbox' | 'host';
+
+/** A command the builder started in the build sandbox. `platform`: the container, only when the definition has platforms. */
+export type RunSandboxCommand = { command: string; platform: string | null };
 
 /** A sidecar's readiness check: run inside the service until it exits 0, for at most `timeoutSeconds`. */
 export type SandboxReady = { command: string; timeoutSeconds: number };
@@ -759,6 +771,8 @@ export type SandboxDefinition = {
   user: SandboxUser | null;
   /** Project files the sandbox needs (`files:`), by name. */
   files?: string[];
+  /** Where the builder builds and runs plain tests (`build:`; `sandbox` when the key is absent). */
+  build: SandboxBuildMode;
 };
 
 export type SandboxApproval = { sha256: string; content: string; approvedBy: Owner; approvedAt: string };
@@ -1215,6 +1229,58 @@ export type ClaudeUsage = {
   windows: UsageWindow[];
   /** What the caller's agents cost through Agern; UTC day (`YYYY-MM-DD`) and month (`YYYY-MM`). */
   spend: { todayUsd: number; monthUsd: number; day: string; month: string };
+};
+
+// ---------------------------------------------------------------- time and cost (docs/ARCHITECTURE.md §6 "Time and cost")
+
+/**
+ * The cost of a set of agent sessions: the sum of each session's final `costUsd`, counted once. `apiKeyUsd` is the part
+ * launched on an API key (actual API cost); `subscriptionUsd` the rest (OAuth token: API-equivalent, not what was
+ * billed). `runningSessions` have no cost yet; `unknownSessions` ended without one, so `usd` is then a lower bound.
+ */
+export type Cost = {
+  usd: number;
+  apiKeyUsd: number;
+  subscriptionUsd: number;
+  sessions: number;
+  turns: number;
+  runningSessions: number;
+  unknownSessions: number;
+};
+
+/** Elapsed time of a run, issue or release; working = some stage agent ran (parallel ones once), waiting = the rest. */
+export type TotalsTime = {
+  elapsedMs: number;
+  workingMs: number;
+  waitingMs: number;
+  /** The window ends now: it grows. */
+  running: boolean;
+  /** A stage agent is starting or running. */
+  working: boolean;
+};
+
+/** A breakdown row; `key` is a role or a kind of work. `agentMs` adds up each agent's own time. */
+export type TotalsRow = { key: string; cost: Cost; agentMs: number };
+
+export type WorkKind = 'build' | 'fix' | 'update' | 'retry' | 'conversation' | 'sync';
+
+/** `GET /api/runs/{id}/totals`. */
+export type RunTotals = { runId: string; time: TotalsTime; cost: Cost; byRole: TotalsRow[]; byWork: TotalsRow[] };
+
+export type IssueTotals = { number: number; runs: number; time: TotalsTime; cost: Cost };
+
+/** `GET /api/releases/{id}/totals`: `issues` in build order; the rest covers every run of the release. */
+export type ReleaseTotals = {
+  releaseId: string;
+  time: TotalsTime;
+  cost: Cost;
+  runs: number;
+  runIds: string[];
+  issues: IssueTotals[];
+  /** Runs that belong to no issue in the list (sync runs, issues taken out); null when there are none. */
+  other: { runs: number; cost: Cost } | null;
+  byRole: TotalsRow[];
+  byWork: TotalsRow[];
 };
 
 export type SoftwareRequest = {
