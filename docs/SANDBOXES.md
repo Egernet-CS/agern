@@ -3,6 +3,9 @@
 A *sandbox* is a container in which Agern's builder agent builds and tests your project during a
 pipeline run. You describe it in your repository, in **`.agern/sandbox.yml`** on the default branch;
 an admin approves that exact file; from then on every run of the project gets its own sandbox.
+A project whose toolchain is already installed on the factory host can keep building there with
+`build: host` and still use the sandbox for its services, other platforms and the review sandbox
+(see "How the builder uses it").
 
 This guide is for the people who write that file. How an admin switches sandboxes on is in
 [INSTALL-LINUX.md §13](INSTALL-LINUX.md#13-sandboxes); the server's exact behaviour and the Podman
@@ -20,11 +23,18 @@ clean environment, without anyone installing that toolchain on the factory host:
   release, the review sandbox) start from it in seconds, each still in its own fresh container (see
   "Prepared images");
 - the run's worktree mounted read-write at `/workspace` (the builder edits on the host and builds in
-  the container: the same files); nothing else from the host is mounted;
+  the container: the same files), and the project's uploaded files read-only at `/project-files` (see
+  "Using an uploaded SDK"); nothing else from the host is mounted;
 - rootless Podman: the containers belong to the factory's unprivileged service user, never to root, are
   never privileged, and Agern — not your file — decides mounts, network, capabilities and limits;
 - sidecars on a private network of the run, reachable by service name from that run only;
 - per-project cache volumes (Gradle, npm, pip …) that survive between runs.
+
+By default (`build: sandbox`) the builder builds and runs every test in the sandbox. With `build: host`
+it builds, lints and runs plain tests on the factory host with the tools installed there, as without a
+sandbox, and uses the sandbox only for what needs an environment: tests against its services, other
+platforms, starting the app and the spec's Verification commands. The review sandbox is the same in
+both modes.
 
 **It is not:**
 
@@ -101,24 +111,36 @@ services:
       command: pg_isready -h 127.0.0.1 -U postgres
       timeoutSeconds: 60                          # 1–600, default 60
 
-# Directories kept between runs of this project (at most 10): absolute, not /workspace, not system
-# directories, not overlapping. One volume per path (per platform).
+# Directories kept between runs of this project (at most 10): absolute, not /workspace or /project-files,
+# not system directories, not overlapping. One volume per path (per platform).
 caches: [ /home/ubuntu/.gradle ]
 
 # Per container; capped by the server (FACTORY_SANDBOX_MAX_CPUS, _MAX_MEMORY: default 2 and 4g).
 resources: { cpus: 2, memory: 4g }
+
+# Project files the run needs (at most 50), by their name on the project's Files page. A run fails
+# early when one is not uploaded. Optional. See "Using an uploaded SDK".
+files: [ vendor/sdk.zip ]
 
 # Other images to test on (at most FACTORY_SANDBOX_MAX_PLATFORMS, default 4). See "Platforms".
 platforms:
   jdk17:
     image: docker.io/library/eclipse-temurin:17-jdk
     # no `setup:` key: the top-level setup runs; `setup:` with an empty value: none
+
+# Where the builder builds and runs plain tests: `sandbox` (default, also when the key is absent or
+# empty) or `host` (the factory host's toolchain; the sandbox only for commands that need it). See
+# "How the builder uses it".
+build: sandbox
 ```
 
 Validation is strict: unknown keys (at any level), unqualified images, registries that are not allowed,
 service and platform names that are not lower-case DNS labels (and the reserved ones), and malformed
-values are all errors, listed with their place in the file. The file may be at most 64 KiB; YAML anchors
+values are all errors, listed with their place in the file. `build` accepts exactly `sandbox` or `host`
+(lower-case); anything else is an error at `build`. The file may be at most 64 KiB; YAML anchors
 and duplicate keys are refused. An invalid file means no sandbox (the run proceeds on the host).
+Like every other key, `build` is part of the approved content: adding or changing it needs a new
+approval, and files without it keep their approval and behave as `build: sandbox`.
 
 ## How the builder uses it
 
@@ -142,11 +164,36 @@ on until it ends, reaches its time limit or the sandbox is removed, and a later 
 of the same run) gets its result. When the run's sandbox is removed (the run ended, or an admin stopped
 it), a running command dies with it and its waits end with an error saying so.
 
+**`build: sandbox` (default).** The builder builds and runs all tests in the sandbox, and runs the
+spec's Verification commands there on the platforms they name.
+
+**`build: host`.** The builder builds, lints and runs plain tests on the factory host with the tools
+installed there, exactly as without a sandbox. It uses `factory_sandbox_exec` only for commands that need
+the sandbox: tests against its services, commands on its platforms (the test suite still runs on every
+platform), starting and exercising the app, and the Verification commands the spec puts in the sandbox
+(a Verification command that does not say where it runs goes to the sandbox). The spec writer is told
+the mode and says for each Verification command whether it runs on the host or needs the sandbox. Since
+the sandbox is created by the first sandbox command, a run that needs none of this creates no container
+and takes no slot. If a tool a command needs is missing on the host, the builder may run that one command
+in the sandbox instead and says in its summary which tool was missing and which commands it ran there; it
+never installs system-wide software (it asks for it with `factory_request_software`). The mode steers
+the builder; it is not enforced. `factory_sandbox_info` reports it as `build` (with a `buildNote` in host
+mode).
+
+**On the run page.** The run's sandbox line shows the image and the definition's hash; in host mode
+also "build on host", and "sandbox not used" when the builder ran no command in it. In both modes the
+commands the builder started in the sandbox are listed in a collapsed "N sandbox command(s)" /
+"sandbox used for N command(s)" disclosure below the line: the first 50, each by its first line (at most
+200 characters); the transcript has every command with its full output. Setup scripts and the
+reviewers' commands are not listed.
+
 ## The review sandbox
 
 The `ux` and `ui-design` reviewers of a run with an approved file look at the running app in a review
 sandbox: a container of its own, built from the same approved file, so an app that needs the project's
-toolchain or its database can be started for review. What to know when you write the file:
+toolchain or its database can be started for review. It is the same with `build: sandbox` and
+`build: host`, also when the builder never created a build container. What to know when you write the
+file:
 
 - **Read-only worktree.** `/workspace` is the run's worktree, mounted read-only: every write below it
   fails. An app that writes into its own tree at start (build output, `node_modules`, caches next to the
@@ -216,7 +263,9 @@ change. So Agern does it once:
 - The **key** is made of the project, the platform, the approved version of this file, the local id
   of the base image and Agern's own preparation scripts. A newly approved file, a base image that was
   pulled again (a moved tag), another platform or a new Agern version that prepares the user
-  differently therefore prepares a new image; old ones are never reused.
+  differently therefore prepares a new image; old ones are never reused. The project files a run gets
+  (see "Project files") are part of the key too: uploading a new version of one prepares the image
+  again, so what setup unpacked from it is never stale.
 - A prepared image is used for at most `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (default 7) days.
   After that setup runs again, so `apt-get update` and similar steps pick up security updates. Unused
   expired images are removed by the daily prune. An admin can remove all unused prepared images at any
@@ -234,6 +283,8 @@ and it differs from a sandbox in these ways:
   default branch, as approved), exported fresh for each preparation: no uncommitted or untracked
   files, no build output, no `node_modules`, no submodule content. Setup may read files from it (for
   example a version from a lock file), but it cannot write there.
+- The run's **project files** are mounted read-only at `/project-files`, as in every sandbox, so setup
+  can unpack them into the image; the files themselves never become part of it.
 - **No cache volumes** are mounted (a cache is written by the runs' builds, so setup must not trust
   it), **no services** run, and it has a network of its own (outbound access as usual).
 - When setup has finished, only the user's home is handed over to `user:`; then the container is
@@ -318,6 +369,55 @@ build output that belongs to a run (that stays in `/workspace`) or for anything 
 project can use a cache at the same time; tools whose caches are not safe for concurrent use (few are)
 need their own locking.
 
+## Using an uploaded SDK
+
+Some builds need a file that must not be in git: a vendor SDK, a licensed library, a large test data set.
+Upload it to the project instead, and the sandbox gets it read-only. Say the build needs a vendor's SDK
+as `sdk.zip`:
+
+1. Open the project's **Files** page (the *Files* row in the project's activity panel) and upload the
+   archive under the name `vendor/sdk.zip`. Admins and the project's file managers can upload; the page
+   shows who that is.
+2. Name it under `files:` and unpack it in `setup`:
+
+   ```yaml
+   image: docker.io/library/eclipse-temurin:21-jdk
+   files: [ vendor/sdk.zip ]
+   setup: |
+     apt-get update && apt-get install -y --no-install-recommends unzip
+     unzip -q "$AGERN_PROJECT_FILES/vendor/sdk.zip" -d /opt/sdk
+   env:
+     SDK_HOME: /opt/sdk
+   ```
+
+3. An admin approves the changed file as usual.
+
+What to know:
+
+- **Where the files are.** Every command container of a run — the default one, each platform's and the
+  review sandbox — has the run's project files mounted **read-only** at `/project-files`, and
+  `AGERN_PROJECT_FILES=/project-files` in its environment (if `env:` sets the same name, Agern's value
+  wins). Services do not get them. Setup and commands see the same files, so unpack or copy them anywhere
+  outside `/workspace` (`/opt`, `/tmp`, the user's home); `/project-files` itself cannot be written and
+  cannot be a cache. A non-root `user:` can read them.
+- **Never in `/workspace`.** Nothing copies the files into the worktree, and nothing should: whatever is
+  in `/workspace` can be committed. Before every push Agern checks the branch and refuses to push a
+  commit that contains a project file, byte for byte (the run then needs a human). It cannot recognise
+  an unpacked or modified copy, so do not unpack into the worktree either.
+- **A snapshot per run.** A run gets the files as they are when it starts; replacing or deleting a file
+  later does not change a run that already started.
+- **`files:` makes a missing file fail early.** With an approved file, a run whose `files:` names a file
+  that is not uploaded fails at its start, before the spec writer: "`.agern/sandbox.yml` needs project
+  file(s) `vendor/sdk.zip` that are not uploaded. Upload them on the project's Files page and start the
+  run again." The project's Sandbox page marks such names "not uploaded". Without `files:` the files are
+  mounted all the same; the list only adds the check (names are compared ignoring case).
+- **A new version needs no new approval.** The approval is of `.agern/sandbox.yml`'s content, not of the
+  files' bytes: replacing `vendor/sdk.zip` with a new version takes effect with the next run. The run
+  page lists the files a run got, with their hashes, and marks one "changed since the previous run".
+
+Chats and agents that run on the host find the same files in `$AGERN_PROJECT_FILES` (a run's snapshot,
+or for a chat the project's current files), also read-only by convention.
+
 ## Limits
 
 | | |
@@ -339,6 +439,9 @@ A command that uses more memory than the limit is killed by the kernel; the sand
 
 - **The run says "no sandbox":** the file is missing on the default branch, invalid (the reason is on
   the run page and the project's Sandbox page), or not approved in this version.
+- **`build: host` and a build fails with "command not found":** in host mode the factory host needs the
+  project's toolchain. The builder reports a missing tool in its summary (and may run that one command
+  in the sandbox); ask an admin to install it on the host, or switch back to `build: sandbox`.
 - **"Could not create the sandbox: … pull …":** the image name is wrong, the registry is not allowed, or
   Docker Hub's anonymous pull limit was hit; try again later or use another registry.
 - **A tool that setup installs is missing or outdated:** the sandbox started from a prepared image
@@ -373,6 +476,11 @@ A command that uses more memory than the limit is killed by the kernel; the sand
 - **The app stops between reviewer commands:** start it detached with every stream redirected
   (`nohup <start> > /tmp/app.log 2>&1 < /dev/null &`); a command that hits its time limit restarts the
   container and kills the app.
+- **"… needs project file(s) … that are not uploaded":** upload them on the project's Files page under
+  exactly the names in `files:` (or remove them from the list), then start the run again.
+- **"Not pushed: the branch contains project file …":** a commit of the run's branch contains a copy of
+  a project file. Remove it from every commit of the branch (deleting it in a later commit is not
+  enough); see "Using an uploaded SDK".
 - **Permission denied in a cache:** the cache was filled by an earlier version of the file that ran as
   root; ask an admin to remove the project's cache volumes (`agern sandbox prune --caches` removes the
   unused ones).

@@ -3,6 +3,7 @@ package dk.egernet.factory.sandbox
 import dk.egernet.factory.AppJson
 import dk.egernet.factory.Config
 import dk.egernet.factory.OwnerDto
+import dk.egernet.factory.RunSandboxCommandDto
 import dk.egernet.factory.RunSandboxDto
 import dk.egernet.factory.RunStatus
 import dk.egernet.factory.SandboxApprovalDto
@@ -42,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
@@ -107,6 +109,8 @@ class SandboxManager(
     private val emitRun: (UUID) -> Unit = {},
     /** Pause between two runs of a service's readiness check. */
     private val readyPollMs: Long = 1000,
+    /** The names of a repository's uploaded project files, lower-case (docs/ARCHITECTURE.md §5 "Project files"). */
+    private val projectFileNames: (String) -> Set<String> = { emptySet() },
 ) {
     private val log = LoggerFactory.getLogger(SandboxManager::class.java)
     private val sc: SandboxConfig get() = cfg.sandbox
@@ -177,6 +181,8 @@ class SandboxManager(
         val runDir: Path? = null, val review: Boolean = false, val parent: RunSandbox? = null,
         /** The commit the definition was read from, and the git home: what a prepared image is made from ([prepareImage]). */
         val definitionRef: String? = null, val gitHome: Path? = null,
+        /** The run's project files snapshot, mounted read-only at [PROJECT_FILES] in every command container. */
+        val projectFiles: Path? = null,
     ) {
         /**
          * Serialises creation and commands: one command at a time per run. Taken by the tool call (waiting for a
@@ -184,6 +190,8 @@ class SandboxManager(
          * stop and waits never take it.
          */
         val lock = Mutex()
+        /** Serialises updates of [info] and their writes to the run (commands, platforms and the review sandbox used). */
+        val infoLock = Mutex()
         /** The command whose job runs now (null between commands). */
         @Volatile var current: Command? = null
         /** The most recently started command: what `factory_sandbox_wait` without a handle waits for. */
@@ -254,9 +262,10 @@ class SandboxManager(
      */
     suspend fun prepare(
         runId: UUID, repo: String, worktree: Path, baseRef: String, home: Path, definitionRepo: String = repo, runDir: Path = worktree,
+        projectFiles: Path? = null,
     ): RunSandboxDto {
         suspend fun record(info: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path) =
-            recordDecision(runId, info, available, repo, worktree, runDir, baseRef, home)
+            recordDecision(runId, info, available, repo, worktree, runDir, baseRef, home, projectFiles)
         if (!enabled) {
             return record(RunSandboxDto("disabled", "Sandboxes are switched off on this server (FACTORY_SANDBOX=off).", null, null), null, repo, worktree)
         }
@@ -285,8 +294,9 @@ class SandboxManager(
                         RunSandboxDto(
                             "approved",
                             "Sandbox definition ${parsed.sha256.take(12)} approved by ${approval.approvedByUsername}; image ${def.image}$platforms. " +
-                                "It is created on the builder's first sandbox command.",
-                            parsed.sha256, def.image, platforms = def.platforms.map { it.name },
+                                "It is created on the builder's first sandbox command." +
+                                (if (def.buildOnHost) " The project builds on the host (build: host): the sandbox is only for commands that need it." else ""),
+                            parsed.sha256, def.image, platforms = def.platforms.map { it.name }, files = def.files, build = def.build,
                         ),
                         Plan.Available(def, parsed.sha256), repo, worktree,
                     )
@@ -303,12 +313,35 @@ class SandboxManager(
     }
 
     private suspend fun recordDecision(
-        runId: UUID, info: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, definitionRef: String, home: Path,
+        runId: UUID, decision: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, definitionRef: String, home: Path,
+        projectFiles: Path?,
     ): RunSandboxDto {
+        val info = carryOverUsage(runId, decision)
         withContext(Dispatchers.IO) { runs.setSandbox(runId, info) }
-        if (enabled) sandboxes[runId] = RunSandbox(runId, repo, worktree, available ?: Plan.Unavailable(info.reason), info, runDir,
-            definitionRef = definitionRef, gitHome = home)
+        if (enabled) {
+            sandboxes[runId] = RunSandbox(runId, repo, worktree, available ?: Plan.Unavailable(info.reason), info, runDir,
+                definitionRef = definitionRef, gitHome = home, projectFiles = projectFiles)
+        }
         return info
+    }
+
+    /**
+     * [decision] with the usage facts (platforms used, review sandbox used, recorded commands, startup) of the run's stored decision
+     * when both are `approved` with the same hash, i.e. when an update round prepares the same sandbox again; otherwise
+     * [decision] as it is (usage starts empty). Never throws.
+     */
+    private suspend fun carryOverUsage(runId: UUID, decision: RunSandboxDto): RunSandboxDto {
+        if (decision.state != "approved" || decision.sha256 == null) return decision
+        val stored = runCatching {
+            withContext(Dispatchers.IO) { runs.get(runId) }?.sandboxJson?.let { AppJson.decodeFromString(RunSandboxDto.serializer(), it) }
+        }.onFailure { log.warn("Reading the stored sandbox decision of run {} failed: {}", runId, it.message) }.getOrNull()
+        if (stored == null || stored.state != "approved" || stored.sha256 != decision.sha256) return decision
+        return decision.copy(
+            platformsUsed = stored.platformsUsed, reviewUsed = stored.reviewUsed,
+            commands = stored.commands, commandCount = stored.commandCount,
+            // The startup is measured once, at the first build command of the run (not again in an update round).
+            firstCommandMs = stored.firstCommandMs, createMs = stored.createMs, startedFrom = stored.startedFrom, preparedKey = stored.preparedKey,
+        )
     }
 
     // ------------------------------------------------------------------ tools
@@ -369,6 +402,10 @@ class SandboxManager(
                     }
                     SandboxScope.BUILD -> {}
                 }
+                if (!review) {
+                    put("build", def.build)
+                    if (def.buildOnHost) put("buildNote", BUILD_HOST_NOTE)
+                }
                 put("image", def.image)
                 put("created", live?.boxes?.containsKey(DEFAULT) == true)
                 put("workdir", WORKDIR)
@@ -412,6 +449,17 @@ class SandboxManager(
                 }
                 putJsonArray("caches") { def.caches.forEach { add(it) } }
                 putJsonArray("env") { def.env.keys.forEach { add(it) } }
+                val runFiles = withContext(Dispatchers.IO) { runs.get(runId)?.projectFiles }?.files.orEmpty()
+                putJsonObject("projectFiles") {
+                    put("path", PROJECT_FILES)
+                    put("readOnly", true)
+                    put("env", dk.egernet.factory.files.ProjectFiles.ENV)
+                    putJsonArray("files") {
+                        for (f in runFiles) addJsonObject { put("name", f.name); put("size", f.size); put("sha256", f.sha256) }
+                    }
+                    put("note", "The run's project files, mounted read-only at $PROJECT_FILES in every command container " +
+                        "(\$${dk.egernet.factory.files.ProjectFiles.ENV}). Never copy them into $WORKDIR; unpack them elsewhere (e.g. /opt or /tmp).")
+                }
                 put("setup", def.setup != null)
                 putJsonObject("limits") {
                     put("cpus", def.cpus); put("memory", SandboxConfig.formatMemory(def.memoryBytes))
@@ -437,7 +485,7 @@ class SandboxManager(
         if (build.released) return null
         val rs = reviews.computeIfAbsent(build.runId) {
             RunSandbox(build.runId, build.repo, build.worktree, plan, build.info, build.runDir, review = true, parent = build,
-                definitionRef = build.definitionRef, gitHome = build.gitHome)
+                definitionRef = build.definitionRef, gitHome = build.gitHome, projectFiles = build.projectFiles)
         }
         if (build.released || rs.parent !== build) {
             if (reviews.remove(build.runId, rs)) dropReview(rs)
@@ -492,7 +540,7 @@ class SandboxManager(
             val box = rs.boxes[key] ?: return SandboxAnswer(true, STOPPED_WHILE_RUNNING)
             box.lastUsed = System.nanoTime()
             noteStartup(rs, box)
-            noteUsed(rs, key)
+            noteUsed(rs, key, command)
             val cmd = Command(newHandle(rs), key, command, sessionId, background, timeoutMs)
             synchronized(rs.commands) { rs.commands[cmd.handle] = cmd }
             rs.latest = cmd
@@ -622,14 +670,27 @@ class SandboxManager(
     /** What the transcript calls the container a command ran in: null when the definition has no platforms (or in review). */
     private fun platformLabel(rs: RunSandbox, def: SandboxDefinition, key: String): String? = if (rs.review || def.platforms.isEmpty()) null else key
 
-    /** Records on the run where the builder ran commands (only when there are platforms), so the run page can say. */
-    private suspend fun noteUsed(rs: RunSandbox, key: String) {
+    /**
+     * Records on the run that the builder started [command] in the build sandbox (the first [MAX_RECORDED_COMMANDS], all
+     * counted) and where it ran (platforms used, only when there are platforms), so the run page can say. One write;
+     * a failure is logged and never fails the command. Review commands are not recorded.
+     */
+    private suspend fun noteUsed(rs: RunSandbox, key: String, command: String) {
         if (rs.review) return
         val def = rs.definition ?: return
-        if (def.platforms.isEmpty() || key in rs.info.platformsUsed) return
-        rs.info = rs.info.copy(platformsUsed = rs.info.platformsUsed + key)
-        runCatching { withContext(Dispatchers.IO) { runs.setSandbox(rs.runId, rs.info) } }
-            .onFailure { log.warn("Recording the platforms used by run {} failed: {}", rs.runId, it.message) }
+        val platforms = def.platforms.isNotEmpty()
+        val entry = RunSandboxCommandDto(recordedCommand(command), if (platforms) key else null)
+        // The review path updates the same entry's info (reviewUsed): never lose one of the two updates.
+        rs.infoLock.withLock {
+            val info = rs.info
+            rs.info = info.copy(
+                platformsUsed = if (platforms && key !in info.platformsUsed) info.platformsUsed + key else info.platformsUsed,
+                commands = if (info.commands.size < MAX_RECORDED_COMMANDS) info.commands + entry else info.commands,
+                commandCount = info.commandCount + 1,
+            )
+            runCatching { withContext(Dispatchers.IO) { runs.setSandbox(rs.runId, rs.info) } }
+                .onFailure { log.warn("Recording a sandbox command of run {} failed: {}", rs.runId, it.message) }
+        }
         emitRun(rs.runId)
     }
 
@@ -643,20 +704,25 @@ class SandboxManager(
             withContext(Dispatchers.IO) { runs.stages(rs.runId).firstOrNull { it.role == "builder" && it.round == 0 }?.startedAt }
         }.getOrNull()
         val firstCommandMs = startedAt?.let { java.time.Duration.between(it, Instant.now()).toMillis().coerceAtLeast(0) }
-        rs.info = rs.info.copy(firstCommandMs = firstCommandMs, createMs = box.createMs, startedFrom = box.startedFrom, preparedKey = box.preparedKey)
+        rs.infoLock.withLock {
+            if (rs.info.startedFrom != null) return
+            rs.info = rs.info.copy(firstCommandMs = firstCommandMs, createMs = box.createMs, startedFrom = box.startedFrom, preparedKey = box.preparedKey)
+            runCatching { withContext(Dispatchers.IO) { runs.setSandbox(rs.runId, rs.info) } }
+                .onFailure { log.warn("Recording the sandbox startup of run {} failed: {}", rs.runId, it.message) }
+        }
         log.info("Sandbox startup of run {}: first command after {} ms (creating the sandbox took {} ms, {}{})", rs.runId,
             firstCommandMs ?: "?", box.createMs, box.startedFrom, box.preparedKey?.let { ", prepared image $it" } ?: "")
-        runCatching { withContext(Dispatchers.IO) { runs.setSandbox(rs.runId, rs.info) } }
-            .onFailure { log.warn("Recording the sandbox startup of run {} failed: {}", rs.runId, it.message) }
         emitRun(rs.runId)
     }
 
     /** Records on the run (once) that its UI reviewers had a review sandbox, so the run page can say. */
     private suspend fun noteReviewUsed(build: RunSandbox) {
-        if (build.info.reviewUsed) return
-        build.info = build.info.copy(reviewUsed = true)
-        runCatching { withContext(Dispatchers.IO) { runs.setSandbox(build.runId, build.info) } }
-            .onFailure { log.warn("Recording the review sandbox of run {} failed: {}", build.runId, it.message) }
+        build.infoLock.withLock {
+            if (build.info.reviewUsed) return
+            build.info = build.info.copy(reviewUsed = true)
+            runCatching { withContext(Dispatchers.IO) { runs.setSandbox(build.runId, build.info) } }
+                .onFailure { log.warn("Recording the review sandbox of run {} failed: {}", build.runId, it.message) }
+        }
         emitRun(build.runId)
     }
 
@@ -848,9 +914,9 @@ class SandboxManager(
                 }
                 val spec = if (rs.review) {
                     prepareOutputDir(rs)
-                    reviewSpec(rs.runId, rs.repo, rs.worktree, def, rs.outputDir)
+                    reviewSpec(rs.runId, rs.repo, rs.worktree, def, rs.outputDir, rs.projectFiles)
                 } else {
-                    commandSpec(rs.runId, rs.repo, rs.worktree, def, platform)
+                    commandSpec(rs.runId, rs.repo, rs.worktree, def, platform, rs.projectFiles)
                 }
                 // From the prepared image: only the image changes; it exists only locally, so never pull it.
                 rt.startContainer(if (reuse != null) spec.copy(image = reuse.image, pull = ContainerSpec.PULL_NEVER) else spec)
@@ -952,7 +1018,10 @@ class SandboxManager(
             }
             found.id
         }
-        val pkey = preparedKey(rs.repo, key, plan.sha256, baseId)
+        // The files mounted at /project-files: the run's snapshot (null: no snapshot mounted, nothing to key on).
+        val files = if (rs.projectFiles == null) emptyList() else withContext(Dispatchers.IO) { runs.get(rs.runId)?.projectFiles }
+            ?.files.orEmpty().map { it.name to it.sha256 }
+        val pkey = preparedKey(rs.repo, key, plan.sha256, baseId, projectFiles = files)
         val name = preparedImageName(rs.repo, pkey)
         fun usable(img: LocalImage?) = img != null && !preparedExpired(img.createdAt)
         withContext(Dispatchers.IO) { rt.imageInfo(name) }?.let { if (usable(it)) return Prep.Reuse(pkey, name, it.createdAt) }
@@ -1016,7 +1085,7 @@ class SandboxManager(
             rs.preparing += name
             withContext(Dispatchers.IO) {
                 rt.createNetwork(name, labels(rs.runId, rs.repo, "prepare-network"))
-                rt.startContainer(prepareSpec(rs.runId, rs.repo, name, export, def, platform, image))
+                rt.startContainer(prepareSpec(rs.runId, rs.repo, name, export, def, platform, image, rs.projectFiles))
             }
             if (gone()) return Prepared.NotStored
             val u = def.user
@@ -1121,7 +1190,7 @@ class SandboxManager(
 
     /** The full log of a setup script or command, kept in the agent's transcript for the run page. */
     private fun logEvent(sessionId: UUID, kind: String, command: String, r: ExecResult, timeoutMs: Long, platform: String?, review: Boolean = false) {
-        val what = if (kind == "setup") "setup script" else "`" + command.lineSequence().first().take(200) + "`"
+        val what = if (kind == "setup") "setup script" else "`" + recordedCommand(command) + "`"
         val where = platform?.let { " [$it]" } ?: ""
         val outcome = if (r.timedOut) "timed out after ${timeoutMs / 1000} s" else "exit ${r.exitCode}"
         publishSystem(sessionId, buildJsonObject {
@@ -1405,10 +1474,14 @@ class SandboxManager(
         when (val p = SandboxDefinitions.parse(content, sc)) {
             is ParsedDefinition.Invalid ->
                 SandboxStatusDto(repo, enabled, SANDBOX_FILE, r.defaultBranch, "invalid", p.sha256, content, p.errors, null, approval, who)
-            is ParsedDefinition.Valid -> SandboxStatusDto(
-                repo, enabled, SANDBOX_FILE, r.defaultBranch, if (approval?.sha256 == p.sha256) "approved" else "pending",
-                p.sha256, content, emptyList(), dto(p.definition), approval, who,
-            )
+            is ParsedDefinition.Valid -> {
+                val uploaded = if (p.definition.files.isEmpty()) emptySet() else projectFileNames(repo)
+                SandboxStatusDto(
+                    repo, enabled, SANDBOX_FILE, r.defaultBranch, if (approval?.sha256 == p.sha256) "approved" else "pending",
+                    p.sha256, content, emptyList(), dto(p.definition), approval, who,
+                    missingFiles = p.definition.files.filter { it.lowercase() !in uploaded },
+                )
+            }
         }
     }
 
@@ -1444,6 +1517,8 @@ class SandboxManager(
         caches = d.caches,
         platforms = d.platforms.map { SandboxPlatformDto(it.name, it.image, it.setup, it.setupInherited) },
         user = d.user?.let { SandboxUserDto(it.name, it.uid) },
+        files = d.files,
+        build = d.build,
         limits = SandboxLimitsDto(
             cpus = d.cpus, memory = SandboxConfig.formatMemory(d.memoryBytes), requestedCpus = d.requestedCpus,
             requestedMemory = d.requestedMemoryBytes?.let { SandboxConfig.formatMemory(it) }, capped = d.capped,
@@ -1478,13 +1553,16 @@ class SandboxManager(
          * limits and network; caches in the platform's own volumes. With `user:` the service user is that uid inside
          * (`keep-id`), container root a subordinate id, and the keep-alive process runs as root (`--user 0:0`).
          */
-        fun commandSpec(runId: UUID, repo: String, worktree: Path, def: SandboxDefinition, platform: SandboxPlatform?) = ContainerSpec(
+        fun commandSpec(
+            runId: UUID, repo: String, worktree: Path, def: SandboxDefinition, platform: SandboxPlatform?, projectFiles: Path? = null,
+        ) = ContainerSpec(
             name = if (platform == null) containerName(runId) else platformContainerName(runId, platform.name),
             image = platform?.image ?: def.image,
             labels = if (platform == null) labels(runId, repo, "sandbox") else labels(runId, repo, "platform").also { it["agern.platform"] = platform.name },
             network = networkName(runId),
-            env = def.env,
+            env = projectFilesEnv(def.env, projectFiles),
             mounts = listOf(SandboxMount(worktree.toAbsolutePath().normalize().toString(), WORKDIR, volume = false)) +
+                projectFilesMount(projectFiles) +
                 def.caches.map { SandboxMount(cacheVolumeName(repo, it, platform?.name), it, volume = true) },
             workdir = WORKDIR, cpus = def.cpus, memoryBytes = def.memoryBytes, entrypoint = "sh", command = keepAlive,
             keepIdUid = def.user?.uid, user = if (def.user != null) "0:0" else null,
@@ -1495,13 +1573,16 @@ class SandboxManager(
          * of [commandSpec], on the review network, the worktree bind-mounted **read-only** at [WORKDIR] and [outputDir]
          * (when there is one) read-write at [REVIEW_OUTPUT], the only host directory it can write to.
          */
-        fun reviewSpec(runId: UUID, repo: String, worktree: Path, def: SandboxDefinition, outputDir: Path?) = ContainerSpec(
+        fun reviewSpec(
+            runId: UUID, repo: String, worktree: Path, def: SandboxDefinition, outputDir: Path?, projectFiles: Path? = null,
+        ) = ContainerSpec(
             name = reviewContainerName(runId),
             image = def.image,
             labels = labels(runId, repo, "review"),
             network = reviewNetworkName(runId),
-            env = def.env,
+            env = projectFilesEnv(def.env, projectFiles),
             mounts = listOf(SandboxMount(worktree.toAbsolutePath().normalize().toString(), WORKDIR, volume = false, readOnly = true)) +
+                projectFilesMount(projectFiles) +
                 listOfNotNull(outputDir?.let { SandboxMount(it.toAbsolutePath().normalize().toString(), REVIEW_OUTPUT, volume = false) }) +
                 def.caches.map { SandboxMount(cacheVolumeName(repo, it), it, volume = true) },
             workdir = WORKDIR, cpus = def.cpus, memoryBytes = def.memoryBytes, entrypoint = "sh", command = keepAlive,
@@ -1516,17 +1597,31 @@ class SandboxManager(
         /**
          * The preparation container ([prepareName]): [image] with the definition's env, `user:` mapping and limits, on its
          * own network [name], `/workspace` the read-only [export] of the definition's commit — no worktree, no cache volumes.
+         * The run's [projectFiles] snapshot is mounted read-only as in every command container, so setup can unpack from it
+         * (a bind mount: never part of the commit).
          */
-        fun prepareSpec(runId: UUID, repo: String, name: String, export: Path, def: SandboxDefinition, platform: SandboxPlatform?, image: String) = ContainerSpec(
+        fun prepareSpec(
+            runId: UUID, repo: String, name: String, export: Path, def: SandboxDefinition, platform: SandboxPlatform?, image: String,
+            projectFiles: Path? = null,
+        ) = ContainerSpec(
             name = name,
             image = image,
             labels = labels(runId, repo, "prepare").also { l -> platform?.let { l["agern.platform"] = it.name } },
             network = name,
-            env = def.env,
-            mounts = listOf(SandboxMount(export.toAbsolutePath().normalize().toString(), WORKDIR, volume = false, readOnly = true)),
+            env = projectFilesEnv(def.env, projectFiles),
+            mounts = listOf(SandboxMount(export.toAbsolutePath().normalize().toString(), WORKDIR, volume = false, readOnly = true)) +
+                projectFilesMount(projectFiles),
             workdir = WORKDIR, cpus = def.cpus, memoryBytes = def.memoryBytes, entrypoint = "sh", command = keepAlive,
             keepIdUid = def.user?.uid, user = if (def.user != null) "0:0" else null,
         )
+
+        /** The run's project files snapshot, read-only at [PROJECT_FILES] (none when the run has no snapshot). */
+        fun projectFilesMount(projectFiles: Path?): List<SandboxMount> =
+            listOfNotNull(projectFiles?.let { SandboxMount(it.toAbsolutePath().normalize().toString(), PROJECT_FILES, volume = false, readOnly = true) })
+
+        /** The definition's env with `AGERN_PROJECT_FILES=/project-files` when the files are mounted; the server's value wins. */
+        fun projectFilesEnv(env: Map<String, String>, projectFiles: Path?): Map<String, String> =
+            if (projectFiles == null) env else env + (dk.egernet.factory.files.ProjectFiles.ENV to PROJECT_FILES)
 
         fun reviewServiceSpec(runId: UUID, repo: String, svc: SandboxService, def: SandboxDefinition) = ContainerSpec(
             name = reviewServiceContainerName(runId, svc.name), image = svc.image,
@@ -1550,6 +1645,8 @@ class SandboxManager(
             listOf("sh", "-c", "{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec sh -lc \"\$1\"", "sh", command)
 
         const val WORKDIR = "/workspace"
+        /** Where the run's project files are mounted read-only in every command container. */
+        const val PROJECT_FILES = dk.egernet.factory.files.ProjectFiles.SANDBOX_PATH
         /** Name prefix of every review sandbox container and network. */
         const val REVIEW_PREFIX = "agern-review-"
         /** Where the review sandbox's output directory is mounted inside it (`/run` cannot hold a cache path). */
@@ -1595,10 +1692,19 @@ class SandboxManager(
         fun preparedKey(
             repo: String, platform: String, definitionSha256: String, baseImageId: String,
             prepareUserScript: String = PREPARE_USER_SCRIPT, handOverScript: String = HAND_OVER_SCRIPT,
-        ): String = SandboxDefinitions.sha256(listOf(
+            projectFiles: List<Pair<String, String>> = emptyList(),
+        ): String = SandboxDefinitions.sha256((listOf(
             PREPARED_KEY_VERSION, repo, platform, definitionSha256, baseImageId,
             SandboxDefinitions.sha256(prepareUserScript), SandboxDefinitions.sha256(handOverScript),
-        ).joinToString("\n")).take(16)
+        ) + projectFilesKeyPart(projectFiles)).joinToString("\n")).take(16)
+
+        /**
+         * The run's project files (name, sha256) as part of the key: setup sees them at [PROJECT_FILES] and may unpack them
+         * into the image, and replacing a file needs no new approval, so a changed file prepares the image again. Nothing
+         * (and so the same key as before project files existed) when the run has none.
+         */
+        private fun projectFilesKeyPart(files: List<Pair<String, String>>): List<String> =
+            if (files.isEmpty()) emptyList() else listOf("files " + files.sortedBy { it.first }.joinToString(",") { "${it.first}=${it.second}" })
 
         /** `localhost/agern-prepared/<slug>:<key>`; the slug is [repo] lower-cased with runs of other characters as `-`. */
         fun preparedImageName(repo: String, key: String): String {
@@ -1616,6 +1722,15 @@ class SandboxManager(
         )
         /** How much of a command's output the agent gets back (the end of it). */
         const val OUTPUT_TAIL_CHARS = 20_000
+        /** How many of the builder's sandbox commands a run keeps on its record ([RunSandboxDto.commands]). */
+        const val MAX_RECORDED_COMMANDS = 50
+        /** What `factory_sandbox_info` adds for the builder and spec-writer when the project builds on the host. */
+        const val BUILD_HOST_NOTE = "The project builds on the host: build and run plain tests on the host. Use this sandbox only for " +
+            "commands that need its services or platforms, the running app, or the spec's Verification commands."
+
+        /** How a command is shown in the transcript's summary line and recorded on the run: its first line, at most 200 characters. */
+        fun recordedCommand(command: String): String = command.lineSequence().first().take(200)
+
         val TOOLS = setOf("factory_sandbox_info", "factory_sandbox_exec", "factory_sandbox_wait")
     }
 }
