@@ -459,7 +459,10 @@ class PodmanIntegrationTest {
         assertEquals("baked", ok(second, "cat /opt/agern-it/marker"))
         assertEquals("tool", rt.exec(second, SandboxManager.shellCommand("cat /home/builder/tool.txt"), SandboxManager.WORKDIR, 30_000, builder).output.trim())
         assertEquals("absent", ok(second, "test -e /workspace/committed.txt && echo present || echo absent"), "the export is not in the image")
-        assertEquals("absent", ok(second, "test -e /cache/setup-cache.txt && echo present || echo absent"), "the cache volume hides what setup wrote there")
+        // What setup wrote to the cache path is in the image: Podman copies it into a new, empty cache volume (this one,
+        // removed above) and an existing cache with content hides it (checked in the third container, step 3).
+        assertEquals("present", ok(second, "test -e /cache/setup-cache.txt && echo present || echo absent"), "a new cache volume is filled from the image")
+        ok(second, "rm /cache/setup-cache.txt && echo run > /cache/run.txt")
         assertFalse(Files.exists(wt2.resolve("setup-ws.txt")))
         assertTrue(ok(second, "env").lines().none { it.startsWith("FACTORY_") || it.startsWith("GITHUB") }, "no environment from Agern")
         // The preparation container ran on the base image; only a container started from the prepared image uses it.
@@ -488,6 +491,8 @@ class PodmanIntegrationTest {
         startFrom(runH, SandboxManager.commandSpec(runH, repo, wt2, d, null).copy(image = name2, pull = ContainerSpec.PULL_NEVER))
         assertEquals("review", ok(third, "cat /opt/agern-it/review"))
         assertEquals("absent", ok(third, "test -e /run/agern-review/review.txt && echo present || echo absent"), "the review output is not in the image")
+        assertEquals("run", ok(third, "cat /cache/run.txt"), "the cache volume is kept between sandboxes")
+        assertEquals("absent", ok(third, "test -e /cache/setup-cache.txt && echo present || echo absent"), "a cache with content hides what setup wrote there")
         rt.removeContainers(listOf(third))
         rt.removeNetwork(SandboxManager.networkName(runH))
 

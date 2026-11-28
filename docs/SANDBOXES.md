@@ -298,8 +298,9 @@ What this means for your `setup` script — **setup must only install into the i
   in the build (or in the Verification commands) instead. Processes setup starts end with the
   preparation container.
 - What setup writes into a `caches:` path lands in the image, where the sandbox's cache volume is then
-  mounted over it; it is not visible to the runs. Download what a build needs into a cache from the
-  build, or install it elsewhere from setup.
+  mounted over it. Podman copies it into a cache volume that is new and empty (the first sandbox after
+  `prune --caches`); a cache that already has content hides it. So do not rely on it either way: download
+  what a build needs into a cache from the build, or install it elsewhere from setup.
 - What setup reads from `/workspace` comes from the default branch's committed tree when the image was
   prepared, not from the run's branch; it changes when the image is prepared again (a new approval, a
   new base image, the max age, or an admin removing the prepared images).
@@ -364,7 +365,8 @@ removed only by an admin (`agern sandbox prune --caches`, which also removes the
 images, so a project starts from scratch). Use them for downloads that are safe to reuse: `~/.gradle`,
 `~/.m2`, `~/.npm`, `~/.cache/pip`, `~/.cache/ms-playwright`. They are filled by the runs' commands, not
 by setup: the preparation container that runs setup has no cache volumes (see "Prepared images"), and
-what it writes into a cache path is hidden by the volume in the sandboxes. Do not use them for
+what it writes into a cache path is in the image, which Podman copies only into a new, empty cache volume
+and which an existing cache hides. Do not use them for
 build output that belongs to a run (that stays in `/workspace`) or for anything secret. Several runs of a
 project can use a cache at the same time; tools whose caches are not safe for concurrent use (few are)
 need their own locking.
