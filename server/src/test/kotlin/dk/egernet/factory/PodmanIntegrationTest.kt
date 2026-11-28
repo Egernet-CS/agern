@@ -20,6 +20,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -444,7 +445,6 @@ class PodmanIntegrationTest {
         assertTrue(info.sizeBytes > 0, "size: ${info.sizeBytes}")
         assertTrue(java.time.Duration.between(info.createdAt, java.time.Instant.now()).abs() < java.time.Duration.ofMinutes(10), "created ${info.createdAt}")
         assertTrue(rt.listPreparedImages().any { it.id == info.id && it.labels["agern.prepared"] == key }, "listed among the prepared images")
-        assertFalse(rt.removeImage(info.id), "in use by the first container, so not removed")
         assertFalse(Files.exists(wt1.resolve("setup-ws.txt")))
         rt.removeContainers(listOf(first))
         rt.removeNetwork(first)
@@ -462,6 +462,9 @@ class PodmanIntegrationTest {
         assertEquals("absent", ok(second, "test -e /cache/setup-cache.txt && echo present || echo absent"), "the cache volume hides what setup wrote there")
         assertFalse(Files.exists(wt2.resolve("setup-ws.txt")))
         assertTrue(ok(second, "env").lines().none { it.startsWith("FACTORY_") || it.startsWith("GITHUB") }, "no environment from Agern")
+        // The preparation container ran on the base image; only a container started from the prepared image uses it.
+        assertFalse(rt.removeImage(info.id), "in use by the second container, so not removed")
+        assertNotNull(rt.imageInfo(name), "still in the store")
         rt.removeContainers(listOf(second))
         rt.removeNetwork(SandboxManager.networkName(runF))
 
