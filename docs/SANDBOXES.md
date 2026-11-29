@@ -18,6 +18,10 @@ clean environment, without anyone installing that toolchain on the factory host:
 
 - one sandbox per run, created on the builder's first sandbox command and removed when the run's
   build/review part is over (also after a cancel, a time-out or a server restart);
+- the setup script runs once per project, image and approved definition: the container it prepared is
+  stored as a *prepared image*, and later sandboxes of the project (other runs, the next issue of a
+  release, the review sandbox) start from it in seconds, each still in its own fresh container (see
+  "Prepared images");
 - the run's worktree mounted read-write at `/workspace` (the builder edits on the host and builds in
   the container: the same files), and the project's uploaded files read-only at `/project-files` (see
   "Using an uploaded SDK"); nothing else from the host is mounted;
@@ -83,8 +87,11 @@ Every key, with its default. Only `image` is required.
 # It needs a POSIX sh.
 image: docker.io/library/eclipse-temurin:21-jdk
 
-# Shell script, run once as root when the container is created (sh -lc, in /workspace, time limit as
-# for commands). Install system packages here. Optional; at most 32 KiB.
+# Shell script, run as root in a separate preparation container (sh -lc, time limit as for commands),
+# where /workspace is a read-only copy of this file's commit, not the run's worktree. Install system
+# packages here. The result is stored as a prepared image that later sandboxes start from, so it runs
+# once per project, image and definition, not per run (see "Prepared images").
+# Optional; at most 32 KiB.
 setup: |
   apt-get update && apt-get install -y --no-install-recommends git
 
@@ -196,12 +203,13 @@ file:
   `resources` and the default `caches` (shared with the builder's container, read-write) — no platforms
   — and starts its own copy of every service, with your readiness checks. It does not share data with the
   builder's services.
-- **Setup.** The setup script runs again in the review sandbox, as root, with `/workspace` read-only: it
-  must not write into `/workspace` (install into the image's system directories, the user's home or a
-  cache instead). Afterwards only the user's home is handed over to `user:`.
+- **Setup.** The review sandbox starts from the project's prepared image (the same one the builder's
+  sandbox uses). When there is none yet, it is prepared first, in the same separate preparation
+  container as for the builder (see "Prepared images"), never in the review sandbox itself.
 - **A browser.** To take screenshots inside the container the reviewers need a headless browser there:
-  install one in `setup` (e.g. Chromium, or Playwright's browser into a `caches:` path such as
-  `/home/<user>/.cache/ms-playwright`, so it is downloaded once per project).
+  install one in `setup` into the image (e.g. Chromium from the distribution), or let a command download
+  Playwright's browser into a `caches:` path such as `/home/<user>/.cache/ms-playwright`, so it is
+  downloaded once per project. Setup itself cannot fill a cache (see "Prepared images").
 - **Output directory.** The only directory the container can write on the host is `/run/agern-review`
   (`.agern-run/review` in the agents' working directory, git-ignored); screenshots go there and are
   attached from the host. It is deleted with the sandbox. Do not use `/run/agern-review` in `caches:`.
@@ -228,10 +236,79 @@ lists the platforms used and labels every command with the platform it ran on.
 - Each container that runs commands — the default one and each platform's — takes one of the server's
   `FACTORY_SANDBOX_MAX_CONCURRENT` slots and has the full memory limit, so a run that tests on three
   images uses up to three times the memory (plus its services). When the server has no free slot, a run
-  first gives up its own idle containers (the least recently used; its setup runs again when used next),
-  so testing on several platforms also works on a small server, one container at a time.
+  first gives up its own idle containers (the least recently used; it is created again from its prepared
+  image when used next), so testing on several platforms also works on a small server, one container at
+  a time.
+- Each platform has its own prepared image, made by its own setup the first time it is used.
 - Platform names: lower-case letters, digits and `-`, starting with a letter, at most 31 characters;
   `default` means the top-level image.
+
+## Prepared images
+
+Setting up a container (pulling the image, `apt-get update`, installing packages, downloading a
+runtime) takes minutes and gives the same result every time, as long as the image and the file do not
+change. So Agern does it once:
+
+- The **first** sandbox of a project with a `setup` script prepares the image in a separate,
+  throwaway *preparation container* (described below), never in a run's own container. When setup has
+  succeeded there, Agern stores that container's file system as a local image, a *prepared image*
+  (`localhost/agern-prepared/<project>:<key>`), removes the preparation container, and starts the
+  run's sandbox from the image. The run page says `Preparing sandbox image (setup) …`, shows the setup
+  log, and then `Prepared image <key> stored in … s`.
+- **Later** sandboxes with the same key start from that image and skip setup: other runs, the next
+  issue of a release, the review sandbox, a container recreated after an admin's stop or after a run
+  made room for a platform. The run page says `Sandbox from prepared image <key> (prepared <date>)`.
+  Each sandbox is still its own fresh container with its own worktree mount, services and network:
+  runs share the prepared starting point, never each other's files, processes or databases.
+- The **key** is made of the project, the platform, the approved version of this file, the local id
+  of the base image and Agern's own preparation scripts. A newly approved file, a base image that was
+  pulled again (a moved tag), another platform or a new Agern version that prepares the user
+  differently therefore prepares a new image; old ones are never reused. The project files a run gets
+  (see "Project files") are part of the key too: uploading a new version of one prepares the image
+  again, so what setup unpacked from it is never stale.
+- A prepared image is used for at most `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (default 7) days.
+  After that setup runs again, so `apt-get update` and similar steps pick up security updates. Unused
+  expired images are removed by the daily prune. An admin can remove all unused prepared images at any
+  time (admin page, Sandboxes, or `agern sandbox prune --prepared`); `0` switches prepared images off
+  and runs setup in every new container, as before.
+- A failed setup never stores anything. When two runs need the same missing image at the same time,
+  the second waits for the first (at most the command limit) and starts from its image.
+
+**Where setup runs.** A prepared image is shared by every later run of the project, so what goes into
+it must not depend on anything a run's agent could have written. Setup therefore never runs in a run's
+worktree. The preparation container is created from the base image with the file's `env` and `user`,
+and it differs from a sandbox in these ways:
+
+- `/workspace` is a **read-only copy of the committed tree** of the commit this file was read from (the
+  default branch, as approved), exported fresh for each preparation: no uncommitted or untracked
+  files, no build output, no `node_modules`, no submodule content. Setup may read files from it (for
+  example a version from a lock file), but it cannot write there.
+- The run's **project files** are mounted read-only at `/project-files`, as in every sandbox, so setup
+  can unpack them into the image; the files themselves never become part of it.
+- **No cache volumes** are mounted (a cache is written by the runs' builds, so setup must not trust
+  it), **no services** run, and it has a network of its own (outbound access as usual).
+- When setup has finished, only the user's home is handed over to `user:`; then the container is
+  committed and removed.
+
+What this means for your `setup` script — **setup must only install into the image**:
+
+- A prepared image keeps the container's own file system after setup: system directories, `/opt`, the
+  user's home.
+- Setup must not write into `/workspace` (read-only there) and cannot reach the services. Do such work
+  in the build (or in the Verification commands) instead. Processes setup starts end with the
+  preparation container.
+- What setup writes into a `caches:` path lands in the image, where the sandbox's cache volume is then
+  mounted over it. Podman copies it into a cache volume that is new and empty (the first sandbox after
+  `prune --caches`); a cache that already has content hides it. So do not rely on it either way: download
+  what a build needs into a cache from the build, or install it elsewhere from setup.
+- What setup reads from `/workspace` comes from the default branch's committed tree when the image was
+  prepared, not from the run's branch; it changes when the image is prepared again (a new approval, a
+  new base image, the max age, or an admin removing the prepared images).
+
+**Caches versus prepared images.** Both survive between runs. `caches:` volumes hold downloads that the
+build itself fills and updates (Gradle, npm, pip), are shared by all runs of the project and are mounted
+into every sandbox. A prepared image holds what setup installed into the system; it is read-only for the
+runs (each sandbox writes into its own container layer) and replaced, not updated.
 
 ## Services and readiness
 
@@ -273,7 +350,7 @@ libraries, is the common one. Then set `user`:
 - `user: <uid>` (1–60000) runs as that uid: under the image's name for it, or as a new account `sandbox`.
 
 The setup script still runs as **root**, before the commands. The user owns its home directory and the
-cache directories; whatever setup leaves in the home directory or in `/workspace` is handed to the user
+cache directories; whatever setup leaves in the home directory (or, with prepared images off, in `/workspace`) is handed to the user
 afterwards. Inside the container the user is uid *n*, and on the host it is the factory's service user,
 so everything the build writes in `/workspace` stays editable by the agent. (Technically: `--userns
 keep-id:uid=<n>,gid=<n>`; container root is then an unprivileged subordinate id.) The first sandbox of
@@ -284,8 +361,12 @@ Point cache paths at the user's home, e.g. `/home/ubuntu/.gradle`, not `/root/.g
 ## Caches
 
 Each path in `caches` is a named volume of the project (one per platform), kept between runs and
-removed only by an admin (`agern sandbox prune --caches`). Use them for downloads that are safe to
-reuse: `~/.gradle`, `~/.m2`, `~/.npm`, `~/.cache/pip`, `~/.cache/ms-playwright`. Do not use them for
+removed only by an admin (`agern sandbox prune --caches`, which also removes the unused prepared
+images, so a project starts from scratch). Use them for downloads that are safe to reuse: `~/.gradle`,
+`~/.m2`, `~/.npm`, `~/.cache/pip`, `~/.cache/ms-playwright`. They are filled by the runs' commands, not
+by setup: the preparation container that runs setup has no cache volumes (see "Prepared images"), and
+what it writes into a cache path is in the image, which Podman copies only into a new, empty cache volume
+and which an existing cache hides. Do not use them for
 build output that belongs to a run (that stays in `/workspace`) or for anything secret. Several runs of a
 project can use a cache at the same time; tools whose caches are not safe for concurrent use (few are)
 need their own locking.
@@ -350,6 +431,7 @@ or for a chat the project's current files), also read-only by convention.
 | Handles | the running command and the results of the last 20 finished commands per run, until the sandbox is removed |
 | Containers at once | `FACTORY_SANDBOX_MAX_CONCURRENT` over the whole server (default 2), counting the default and each platform container and the review sandbox's; a builder over it is told to try again later |
 | Review sandbox | one per run, for one review round, default image only; one slot (after removing the run's idle build containers); without a free slot the UI reviewers review on the host |
+| Prepared images | reused for `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (default 7; `0`: off), one per project, platform, definition and base image |
 | Platforms | `FACTORY_SANDBOX_MAX_PLATFORMS` (default 4) |
 | Services | 5, each with the same CPU and memory limits as the sandbox |
 
@@ -364,6 +446,13 @@ A command that uses more memory than the limit is killed by the kernel; the sand
   in the sandbox); ask an admin to install it on the host, or switch back to `build: sandbox`.
 - **"Could not create the sandbox: … pull …":** the image name is wrong, the registry is not allowed, or
   Docker Hub's anonymous pull limit was hit; try again later or use another registry.
+- **A tool that setup installs is missing or outdated:** the sandbox started from a prepared image
+  made before. A new approval of the file prepares a new one by itself; otherwise ask an admin to remove
+  the prepared images (admin page, Sandboxes, "Remove prepared images"), and the next sandbox runs setup
+  again. Also check that setup did not put the tool into `/workspace` or a cache path, which are not
+  part of the prepared image (see "Prepared images").
+- **"Another run is still preparing this project's sandbox image":** a first sandbox is running setup
+  and took longer than the command limit; try again a few minutes later.
 - **"The sandbox's setup script failed":** its output is on the run page. Setup runs non-interactively
   as root: use `DEBIAN_FRONTEND=noninteractive`, `apt-get install -y`, and remember that `apt-get update`
   is needed in fresh images.
