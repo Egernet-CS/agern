@@ -60,7 +60,10 @@ Three stages use the sandbox. The spec writer reads its description (`factory_sa
 its use in the spec's **Verification** section; it cannot run anything. The builder runs commands in it
 with the worktree read-write. The `ux` and `ui-design` reviewers get a separate, read-only **review
 sandbox** in which they start the app and take screenshots (below). The `security` and `code` reviewers
-and the approver read the code on the host as before. Projects without an (approved, valid) file keep
+and the approver read the code on the host as before. When the approver escalates with blockers that name commands,
+the run's owner — only the owner, and only by clicking **Run in sandbox** on the run page — can run that blocker's
+stored commands in a sandbox created for the check and removed afterwards, with the same isolation and limits as
+the builder's commands; nobody can send other command text. Projects without an (approved, valid) file keep
 working exactly as before, on the host. No agent can enable, change or approve a sandbox: that stays an
 admin's decision (next section).
 

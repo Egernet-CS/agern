@@ -74,9 +74,11 @@ export type ChatViewProps = {
    * text-only composer while the run is `needs_human` and no follow-up review runs.
    */
   advisorRun?: Run;
+  /** A text for the advisor composer, put in without sending (see Prompt's `draft`). */
+  draft?: { text: string; key: number };
 };
 
-export function ChatView({ sessionId, session, disabledReason, embedded, header, advisorRun }: ChatViewProps) {
+export function ChatView({ sessionId, session, disabledReason, embedded, header, advisorRun, draft }: ChatViewProps) {
   const me = useMe();
   const stream = useSessionStream(sessionId);
   const { items, summary } = useMemo(() => buildTranscript(stream.events, stream.partials), [stream.events, stream.partials]);
@@ -355,6 +357,7 @@ export function ChatView({ sessionId, session, disabledReason, embedded, header,
           label="Message the agent"
           placeholder="Ask about this run, or ask for a change"
           history={history}
+          draft={draft}
         />
       )}
       {isOwner && reviewing && (

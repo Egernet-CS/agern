@@ -8,6 +8,10 @@ import { RunSandboxVmLine } from '../components/sandboxvm/SandboxVmBits';
 import { SandboxVmPreviewPanel } from '../components/sandboxvm/SandboxVmPreview';
 import { Markdown } from '../components/chat/Markdown';
 import { approverEscalation, buildNodes, humanSelectable, isFollowUp, latestStage, REVIEWERS, ROLE_BLURB, roundName, rounds, stagesFor, updateOf, type NodeId } from '../components/pipeline/model';
+import { EscalationPanel } from '../components/verdict/EscalationPanel';
+import { VerdictOutline } from '../components/verdict/VerdictOutline';
+import { VerdictPanel } from '../components/verdict/VerdictPanel';
+import { blockerQuote, openLine } from '../components/verdict/model';
 import { Prompt } from '../components/chat/Prompt';
 import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
 import { RetryDialog } from '../components/ui/RetryDialog';
@@ -49,6 +53,8 @@ export function RunPage() {
   const [approveChoice, setApproveChoice] = useState<boolean | undefined>(undefined);
   const [confirmMergeAnyway, setConfirmMergeAnyway] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  // "Ask the agent" about a blocker: a quote put into the conversation's composer, not sent.
+  const [draft, setDraft] = useState<{ text: string; key: number } | undefined>(undefined);
   const navigate = useNavigate();
   const [err, setErr] = useState<string | null>(null);
   const active = run ? isRunActive(run) : false;
@@ -93,6 +99,7 @@ export function RunPage() {
     params.set('stage', id);
     params.delete('round');
     setParams(params, { replace: true });
+    setDraft(undefined);
   };
   const isOwner = run.owner.username === me.username;
   // The merge policy stored on the run when it started (ARCHITECTURE §6 "Merge policy"); `github` runs are never merged by Agern.
@@ -105,6 +112,14 @@ export function RunPage() {
   );
   // The approver escalated: merging overrides it, so the owner confirms with its reason in front of them.
   const escalation = approverEscalation(run);
+  // A structured escalation (docs/ARCHITECTURE.md §6 "Escalation blockers"): shown as a checklist while the latest
+  // approver verdict is ESCALATE, and kept as the record after the run ends.
+  const approverStage = latestStage(run, 'approver');
+  const structured = run.escalation && approverStage?.verdict === 'ESCALATE' ? run.escalation : null;
+  const blockers = structured?.blockers ?? [];
+  const openBlockerList = blockers.filter((b) => b.state === 'open');
+  // Its reason line duplicates the panel's headline; any other text (follow-up reviews, a failed merge) stays visible.
+  const errorIsHeadline = structured !== null && run.error === `The approver escalated: ${structured.headline}`;
   const advisor = run.conversation.sessionId ? sessionMap.get(run.conversation.sessionId) : undefined;
   const advisorWorking = advisor?.status === 'starting' || advisor?.status === 'running';
   const approveHint =
@@ -209,17 +224,27 @@ export function RunPage() {
     }
   };
   // An approval: with the approver's escalation the owner confirms first, seeing what happens to the issue.
+  // With blockers, all resolved, the owner's work on them is the confirmation: no dialog.
+  const allResolved = escalation !== null && structured !== null && blockers.length > 0 && openBlockerList.length === 0;
   const approve = (closeIssue?: boolean) => {
     setApproveChoice(closeIssue);
-    if (escalation !== null) setConfirmApprove(true);
+    if (escalation !== null && !allResolved) setConfirmApprove(true);
     else void act('approve', closeIssue);
+  };
+  const askBlocked = run.conversation.review === 'running' ? 'The changes are being reviewed; you can continue when the reviews are in.' : null;
+  const ask = (n: number) => {
+    const b = blockers[n - 1];
+    if (!b) return;
+    select('human');
+    setDraft({ text: blockerQuote(n, b), key: Date.now() });
   };
   const issueClosed = (closeIssue?: boolean) => (closeIssue ?? !partial) && singleRun;
   const noPushedFile = run.failureKind !== 'project_file_committed';
+  const describedBy = [approveHint ? 'approve-hint' : null, blockers.length > 0 && escalation !== null ? 'blockers-open' : null].filter(Boolean).join(' ');
   const approveButtonProps = {
     disabled: busy !== null || approveHint !== null,
-    'aria-describedby': approveHint ? 'approve-hint' : undefined,
-    'aria-haspopup': escalation !== null ? ('dialog' as const) : undefined,
+    'aria-describedby': describedBy || undefined,
+    'aria-haspopup': escalation !== null && !allResolved ? ('dialog' as const) : undefined,
   };
   const mergeAnywayButton = canMergeAnyway && (
     <button className="btn btn--ghost" onClick={() => setConfirmMergeAnyway(true)} disabled={busy !== null} aria-haspopup="dialog">
@@ -303,6 +328,11 @@ export function RunPage() {
                   {busy === 'approve' && approveChoice === undefined ? 'Approving…' : '✓ Approve & merge'}
                 </button>
               )}
+              {!onGitHub && noPushedFile && escalation !== null && structured && blockers.length > 0 && (
+                <span id="blockers-open" className={`rh-blockers small ${openBlockerList.length > 0 ? 'rh-blockers--open' : ''}`}>
+                  {openBlockerList.length === 0 ? 'All blockers resolved' : openLine(structured)}
+                </span>
+              )}
               {!onGitHub && noPushedFile && singleRun && (
                 <button className="btn btn--ghost" onClick={() => approve(partial)} {...approveButtonProps}>
                   {busy === 'approve' && approveChoice !== undefined ? 'Approving…' : partial ? 'Merge & close issue' : 'Merge & keep issue open'}
@@ -367,10 +397,22 @@ export function RunPage() {
           onGiveUp={isOwner || me.isAdmin ? () => setConfirmGiveUp(true) : undefined}
         />
       )}
-      {run.error && (
+      {run.error && !errorIsHeadline && (
         <div className="run-error" role="alert">
           <Markdown text={`**${run.status === 'needs_human' ? 'Needs a human:' : 'Error:'}** ${run.error}`} />
         </div>
+      )}
+      {structured && (
+        <EscalationPanel
+          run={run}
+          escalation={structured}
+          summary={approverStage?.summary ?? null}
+          canAct={isOwner && run.status === 'needs_human'}
+          now={now}
+          onRun={(r) => runQ.setData(() => r)}
+          onAsk={isOwner && run.status === 'needs_human' ? ask : null}
+          askBlocked={askBlocked}
+        />
       )}
       {active && (run.overlaps ?? []).length > 0 && <OverlapsNotice run={run} repo={repo} />}
       {run.status === 'needs_human' && policy === 'owner_approves' && (
@@ -449,8 +491,10 @@ export function RunPage() {
 
       <RoundsStrip run={run} onPick={(role, round) => { params.set('stage', role); params.set('round', String(round)); setParams(params, { replace: true }); }} />
 
+      <VerdictOutline run={run} onOpen={(role, round) => { params.set('stage', role); params.set('round', String(round)); setParams(params, { replace: true }); }} />
+
       {selected === 'human' ? (
-        <HumanDetail run={run} session={advisor} isOwner={isOwner} onRun={(r) => runQ.setData(() => r)} />
+        <HumanDetail run={run} session={advisor} isOwner={isOwner} onRun={(r) => runQ.setData(() => r)} draft={draft} />
       ) : (
       <StageDetail run={run} node={selected} round={params.get('round')} sessions={sessionMap} onRound={(r) => { params.set('round', String(r)); setParams(params, { replace: true }); }} />
       )}
@@ -482,9 +526,23 @@ export function RunPage() {
 
       <Dialog open={confirmApprove && escalation !== null} onClose={() => setConfirmApprove(false)} title="Merge against the approver's advice?">
         <p>The approver did not approve this change and asked for a human:</p>
-        <div className="notice notice--warn escalation-reason" role="note" aria-label="The approver's reason">
-          <div className="notice-text"><Markdown text={escalation ?? ''} /></div>
-        </div>
+        {structured && openBlockerList.length > 0 ? (
+          <div className="notice notice--warn escalation-reason" role="note" aria-label="Open blockers">
+            <div className="notice-text">
+              <p>These blockers are still open:</p>
+              <ol className="dialog-blockers">
+                {blockers.map((b, i) => (b.state === 'open' ? <li key={i} value={i + 1}>{b.title}</li> : null))}
+              </ol>
+            </div>
+          </div>
+        ) : (
+          <div className="notice notice--warn escalation-reason" role="note" aria-label="The approver's reason">
+            <div className="notice-text">
+              {approverStage?.headline && <p><strong>{approverStage.headline}</strong></p>}
+              <Markdown text={escalation ?? ''} />
+            </div>
+          </div>
+        )}
         <p>
           Merging squash-merges {run.prNumber ? <>pull request #{run.prNumber}</> : 'the pull request'} into{' '}
           <code>{run.baseBranch ?? 'the default branch'}</code> now. Merge only if you have checked the approver’s concern.
@@ -787,7 +845,7 @@ function RoundsStrip({ run, onPick }: { run: Run; onPick: (role: StageRole, roun
 }
 
 /** The conversation with the run's advisor, under the needs-human node (docs/ARCHITECTURE.md §6 "Conversation"). */
-function HumanDetail({ run, session, isOwner, onRun }: { run: Run; session: AgentSession | undefined; isOwner: boolean; onRun: (r: Run) => void }) {
+function HumanDetail({ run, session, isOwner, onRun, draft }: { run: Run; session: AgentSession | undefined; isOwner: boolean; onRun: (r: Run) => void; draft?: { text: string; key: number } }) {
   const [starting, setStarting] = useState(false);
   const [reviewErr, setReviewErr] = useState<string | null>(null);
   const conv = run.conversation;
@@ -834,11 +892,11 @@ function HumanDetail({ run, session, isOwner, onRun }: { run: Run; session: Agen
       </div>
       <div className="sd-transcript">
         {conv.sessionId ? (
-          <ChatView key={conv.sessionId} sessionId={conv.sessionId} session={session} embedded advisorRun={run} />
+          <ChatView key={conv.sessionId} sessionId={conv.sessionId} session={session} embedded advisorRun={run} draft={draft} />
         ) : !waiting ? (
           <div className="sd-empty"><p className="muted">No conversation took place.</p></div>
         ) : isOwner ? (
-          <FirstMessage run={run} />
+          <FirstMessage run={run} draft={draft} />
         ) : (
           <div className="sd-empty"><p className="muted">No conversation yet. Only {run.owner.username} can talk to the agent.</p></div>
         )}
@@ -848,7 +906,7 @@ function HumanDetail({ run, session, isOwner, onRun }: { run: Run; session: Agen
 }
 
 /** The owner's composer before the conversation exists; the transcript replaces it once the server has the session. */
-function FirstMessage({ run }: { run: Run }) {
+function FirstMessage({ run, draft }: { run: Run; draft?: { text: string; key: number } }) {
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState<string | null>(null);
   const send = async (text: string) => {
@@ -894,6 +952,7 @@ function FirstMessage({ run }: { run: Run }) {
           label="Message the agent"
           placeholder="Ask about this run, or ask for a change"
           history={[]}
+          draft={draft}
         />
       )}
     </section>
@@ -966,7 +1025,7 @@ function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: 
   const stage = (round && all.find((s) => s.round === Number(round))) || latestStage(run, role);
   const session = stage?.sessionId ? sessions.get(stage.sessionId) : undefined;
   return (
-    <div className="stage-detail">
+    <div className="stage-detail stage-detail--stage">
       <div className="sd-info">
         <p className="eyebrow">{REVIEWERS.includes(role) ? 'reviewer' : 'stage'}</p>
         <h2 className="sd-role">{role}</h2>
@@ -998,23 +1057,7 @@ function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: 
               <p className="muted small">Continues the builder conversation of {roundName(stage.round - 1, run)} (a new agent session resumed with <code>--resume</code>), given all reviewer findings.</p>
             ))}
             {stage.warning && <p className="sd-warning" role="note">⚠ {stage.warning}</p>}
-            {stage.summary && <div className="sd-summary"><Markdown text={stage.summary} /></div>}
-            {stage.findings.length > 0 && (
-              <>
-                <h3 className="sd-h">Findings <span className="muted">{stage.findings.length}</span></h3>
-                <ul className="findings">
-                  {stage.findings.map((f, i) => (
-                    <li key={i} className={`finding finding--${f.severity.toLowerCase()}`}>
-                      <span className="sev">{f.severity}</span>
-                      <div>
-                        {f.file && <code className="finding-file">{f.file}</code>}
-                        <Markdown text={f.detail} />
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
+            <VerdictPanel run={run} stage={stage} />
             <StageScreenshots runId={run.id} screenshots={stage.screenshots} />
             <StageImages images={stage.images ?? []} />
           </>

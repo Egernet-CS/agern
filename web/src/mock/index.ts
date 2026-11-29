@@ -63,6 +63,9 @@ import {
   setReleaseMode,
   approveRun,
   setRunPartial,
+  setBlocker,
+  startBlockerCheck,
+  stopBlockerCheck,
   mergeAnywayRun,
   approveSandbox,
   cancelRun,
@@ -690,6 +693,9 @@ export const mockApi: Api = {
       setRunPartial(r, me(), partial);
       return r;
     }),
+  setBlocker: (id, n, state, note) => ok(() => setBlocker(run(id), me(), n, state, note)),
+  startBlockerCheck: (id, n) => ok(() => startBlockerCheck(run(id), me(), n)),
+  stopBlockerCheck: (id, n) => ok(() => stopBlockerCheck(run(id), me(), n)),
   updateRun: (id) =>
     ok(() => {
       needClaude();

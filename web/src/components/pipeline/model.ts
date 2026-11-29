@@ -74,6 +74,38 @@ export function approverEscalation(run: Run): string | null {
   return approver.summary?.trim() || 'The approver gave no reason.';
 }
 
+/** Open blockers of the run's escalation; null without an escalation that has blockers. */
+export function openBlockers(run: Pick<Run, 'escalation'>): number | null {
+  const bs = run.escalation?.blockers ?? [];
+  return bs.length === 0 ? null : bs.filter((b) => b.state === 'open').length;
+}
+
+/** A verdict in the structured format: a headline, or a finding with a `problem`. */
+const structured = (s: Stage) => !!s.headline || s.findings.some((f) => !!f.problem);
+
+/**
+ * How each finding of [stage] (by its index) fared between rounds of the same role (docs/ARCHITECTURE.md §6 "Verdicts"),
+ * from the reviewers' `previous` references: "new" or "still open" against the role's verdict before it (only when this
+ * verdict is structured), and "resolved in <round>" or "still open in <round>" against the verdict after it (only when
+ * that one is structured). Empty lists when neither applies (old formats).
+ */
+export function findingStatuses(run: Pick<Run, 'stages' | 'conversation'> & Partial<Pick<Run, 'updates'>>, stage: Stage): string[][] {
+  const verdicts = stagesFor(run as Run, stage.role).filter((s) => s.verdict);
+  const at = verdicts.findIndex((s) => s.id === stage.id);
+  const prev = at > 0 ? verdicts[at - 1] : null;
+  const next = at >= 0 && at < verdicts.length - 1 ? verdicts[at + 1] : null;
+  const pointed = new Set((next && structured(next) ? next.findings : []).map((f) => f.previous).filter((p): p is number => typeof p === 'number'));
+  return stage.findings.map((f, i) => {
+    const out: string[] = [];
+    if (prev && structured(stage)) {
+      const valid = typeof f.previous === 'number' && f.previous >= 1 && f.previous <= prev.findings.length;
+      out.push(valid ? 'still open' : 'new');
+    }
+    if (next && structured(next)) out.push(pointed.has(i + 1) ? `still open in ${roundName(next.round, run)}` : `resolved in ${roundName(next.round, run)}`);
+    return out;
+  });
+}
+
 export function stagesFor(run: Run, role: StageRole): Stage[] {
   return run.stages.filter((s) => s.role === role).sort((a, b) => a.round - b.round);
 }

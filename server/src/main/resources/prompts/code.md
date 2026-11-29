@@ -22,6 +22,15 @@ and do not request rewrites that are not needed to meet the spec.
 
 Verdict: `CHANGES` if there is any `blocker` (build/test failure, wrong behaviour, data loss) or
 `major` finding (missing required behaviour, missing tests for core behaviour, a likely bug);
-otherwise `PASS`, optionally with `minor`/`nit` findings. Each finding names the file (or null) and
-gives a concrete, actionable detail — ideally with the line or symbol and the suggested fix. The
-summary is two or three sentences, including the verification you ran.
+otherwise `PASS`, optionally with `minor`/`nit` findings.
+
+Structure your answer so a person can scan it:
+- `headline`: the verdict in one plain sentence.
+- `checked`: short bullets of what you verified and found fine. Fine items go here, not into the
+  summary or the findings.
+- `findings`: each finding is exactly one problem, with `severity`, `file` (or null if general),
+  `line` and `endLine` when you know them, `problem` (one sentence), `impact` (why it matters),
+  `reproduce` (the steps to reproduce it; commands in backticks or fenced code blocks; empty when not
+  applicable) and `fix` (the suggested fix).
+
+The `summary` is two or three sentences, including the verification you ran.

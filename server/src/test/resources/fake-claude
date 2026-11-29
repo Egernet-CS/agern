@@ -92,6 +92,12 @@ Behaviour
         the prompt is a continuation ("Do not redo that work"), which builds normally; so does a builder resumed after the
         connection came back (Agern's "the connection to the Claude API was lost" prompt, which lacks the marker)
     - "fake:slow" makes every stage take ~1.5 s, so the pipeline can be watched advancing
+    - "fake:structured" makes reviewers and the approver answer in the structured verdict format: with
+        "fake:escalate" the approver returns a headline, three blockers (A: commands `echo build ok` and `echo e2e ok`;
+        B: a decision; C: commands `echo before`, `exit 3`, `echo never`), two evidence lines and two notes (with
+        APPROVE: a headline only); with "fake:changes" or "fake:always-changes" a reviewer returns a headline, two
+        `checked` bullets and one structured finding (file AGERN_FAKE.md, lines 1-2), which carries `previous: 1` when
+        the prompt's <your_previous_findings> lists findings; a passing reviewer returns a headline and the bullets
     - "fake:markdown" makes reviewers and the approver write their summaries and findings in Markdown
       (lists, bold, inline code with a long path, a code block, a link and literal HTML)
     - "fake:sandbox" makes the builder call the MCP tools factory_sandbox_info and factory_sandbox_exec (command
@@ -870,6 +876,29 @@ def run_stage(prompt, checkpoint=lambda: None, received=()):
         if markdown:
             summary += "\n\n- **Reason:** see `AGERN_FAKE.md`"
         out = {"verdict": verdict, "summary": summary}
+        if "fake:structured" in prompt:
+            if verdict == "ESCALATE":
+                out.update({
+                    "headline": "Tests could not run in the approver's checkout; the new behaviour needs a human decision.",
+                    "blockers": [
+                        {"title": "Build and end-to-end tests did not run",
+                         "why": "the approver has no sandbox to run them in",
+                         "resolve": "Run the build and the end-to-end tests and check they pass",
+                         "commands": ["echo build ok", "echo e2e ok"]},
+                        {"title": "The change alters a public behaviour",
+                         "why": "existing users depend on the old behaviour",
+                         "resolve": "Confirm that the new behaviour is intended",
+                         "decision": True},
+                        {"title": "The migration check fails",
+                         "why": "the check exits with status 3",
+                         "resolve": "Run the check and fix what it reports",
+                         "commands": ["echo before", "exit 3", "echo never"]},
+                    ],
+                    "evidence": ["Fake unit tests: 4 of 4 passed", "Fake e2e tests: not run"],
+                    "notes": ["A comment in AGERN_FAKE.md is out of date", "Consider a shorter label"],
+                })
+            else:
+                out["headline"] = "The change does what the spec asks; merge it."
         stream_text("Checked the change.")
         result(json.dumps(out), structured=out)
         return
@@ -880,6 +909,26 @@ def run_stage(prompt, checkpoint=lambda: None, received=()):
         if "fake:review-sandbox" in prompt and role in ("ux", "ui-design") and mcp_config:
             shot += " " + review_sandbox_exec()
         changes = "fake:always-changes" in prompt or ("fake:changes" in prompt and "after fix round" not in prompt)
+        if "fake:structured" in prompt:
+            checked = ["Permissions of the new routes", "Error messages of the new form"]
+            if changes:
+                finding = {"severity": "major", "file": "AGERN_FAKE.md", "line": 1, "endLine": 2,
+                           "problem": "Fake finding from %s." % role,
+                           "impact": "The fake file grows with every run.",
+                           "reproduce": ["Run `cat AGERN_FAKE.md`", "Count the lines"],
+                           "fix": "Trim the file to one line."}
+                prev = re.search(r"<your_previous_findings>\n(.*?)</your_previous_findings>", prompt, re.S)
+                if prev and prev.group(1).strip() != "(none)":
+                    finding["previous"] = 1
+                out = {"verdict": "CHANGES", "summary": "Fake %s reviewer wants changes." % role + shot,
+                       "headline": "One major problem in AGERN_FAKE.md must be fixed.", "checked": checked,
+                       "findings": [finding]}
+            else:
+                out = {"verdict": "PASS", "summary": "Fake %s reviewer is happy." % role + shot,
+                       "headline": "The change is fine.", "checked": checked, "findings": []}
+            stream_text("Reviewed the diff.")
+            result(json.dumps(out), structured=out)
+            return
         if changes:
             detail = "Fake finding from %s." % role
             if markdown:

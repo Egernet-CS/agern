@@ -29,6 +29,15 @@ Verdict:
 - `PASS` otherwise; you may still list `minor` and `nit` findings.
 
 Severity: `blocker` = exploitable vulnerability or leaked secret; `major` = a real weakness that must
-be fixed before merge; `minor` = defence-in-depth improvement; `nit` = style. Each finding names the
-file (or null if general) and gives a concrete, actionable detail: what is wrong, why it matters, and
-how to fix it. The summary is two or three sentences on the overall security posture of the change.
+be fixed before merge; `minor` = defence-in-depth improvement; `nit` = style.
+
+Structure your answer so a person can scan it:
+- `headline`: the verdict in one plain sentence.
+- `checked`: short bullets of what you verified and found fine. Fine items go here, not into the
+  summary or the findings.
+- `findings`: each finding is exactly one problem, with `severity`, `file` (or null if general),
+  `line` and `endLine` when you know them, `problem` (one sentence), `impact` (why it matters),
+  `reproduce` (the steps to reproduce or attack it; commands in backticks or fenced code blocks; empty when not
+  applicable) and `fix` (the suggested fix).
+
+The `summary` is two or three sentences on the overall security posture of the change.
