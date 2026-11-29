@@ -20,6 +20,7 @@ import dk.egernet.factory.PendingSandboxDto
 import dk.egernet.factory.RunningSandboxDto
 import dk.egernet.factory.SandboxOverviewDto
 import dk.egernet.factory.SandboxServerLimitsDto
+import dk.egernet.factory.PreparedImageDto
 import dk.egernet.factory.agent.FeedItem
 import dk.egernet.factory.conflict
 import dk.egernet.factory.db.RunStore
@@ -132,7 +133,26 @@ class SandboxManager(
         @Volatile var lastUsed: Long = System.nanoTime()
         /** Who commands run as (null: the container's root), known once `user:` was prepared. */
         @Volatile var user: ExecUser? = null
+        /** How it was made: `reused`, `prepared`, `setup` or `plain` (see [RunSandboxDto.startedFrom]). */
+        @Volatile var startedFrom: String = STARTED_PLAIN
+        /** The prepared image's key (reused or stored), else null. */
+        @Volatile var preparedKey: String? = null
+        /** How long creating it took, in milliseconds. */
+        @Volatile var createMs: Long = 0
     }
+
+    /** What [resolvePrepared] decided for a new command container with a setup script. */
+    private sealed interface Prep {
+        /** Start from the prepared image [image] (key [key]) made at [createdAt]; setup does not run. */
+        data class Reuse(val key: String, val image: String, val createdAt: Instant) : Prep
+        /** Run setup, then commit to [image]; [lock] is held until that is over. [stale]: the expired image it replaces. */
+        data class Prepare(val key: String, val image: String, val lock: Mutex, val stale: LocalImage?) : Prep
+        /** Another sandbox has been preparing [key] for longer than the command limit. */
+        data class Busy(val key: String) : Prep
+    }
+
+    /** One lock per prepared image name: only one sandbox of the server prepares it at a time. */
+    private val preparing = ConcurrentHashMap<String, Mutex>()
 
     /**
      * One command of a run, foreground or background, under its [handle]. [result] is completed with the answer the agent
@@ -159,6 +179,8 @@ class SandboxManager(
     private class RunSandbox(
         val runId: UUID, val repo: String, val worktree: Path, val plan: Plan, @Volatile var info: RunSandboxDto,
         val runDir: Path? = null, val review: Boolean = false, val parent: RunSandbox? = null,
+        /** The commit the definition was read from, and the git home: what a prepared image is made from ([prepareImage]). */
+        val definitionRef: String? = null, val gitHome: Path? = null,
         /** The run's project files snapshot, mounted read-only at [PROJECT_FILES] in every command container. */
         val projectFiles: Path? = null,
     ) {
@@ -178,6 +200,8 @@ class SandboxManager(
         val commands = LinkedHashMap<String, Command>()
         /** The run's network and services exist. */
         @Volatile var infra = false
+        /** Preparation containers (and networks, same names) of this sandbox that exist now ([prepareImage]). */
+        val preparing: MutableSet<String> = ConcurrentHashMap.newKeySet()
         /** When the network and services were created (null while there are none). */
         @Volatile var createdAt: Instant? = null
         /** Command containers that exist now, by platform key. */
@@ -203,11 +227,17 @@ class SandboxManager(
 
     /** Every container a run can have, existing or not (removal ignores missing ones). */
     private fun names(rs: RunSandbox): List<String> {
-        if (rs.review) return listOf(reviewContainerName(rs.runId)) + rs.definition?.services.orEmpty().map { reviewServiceContainerName(rs.runId, it.name) }
+        if (rs.review) {
+            return listOf(reviewContainerName(rs.runId)) + rs.definition?.services.orEmpty().map { reviewServiceContainerName(rs.runId, it.name) } +
+                prepareNames(rs)
+        }
         val def = rs.definition ?: return listOf(containerName(rs.runId))
         return listOf(containerName(rs.runId)) + def.platforms.map { platformContainerName(rs.runId, it.name) } +
-            def.services.map { serviceContainerName(rs.runId, it.name) }
+            def.services.map { serviceContainerName(rs.runId, it.name) } + prepareNames(rs)
     }
+
+    /** The preparation containers that exist now (being prepared in: [prepareImage] removes them when it ends). */
+    private fun prepareNames(rs: RunSandbox): List<String> = rs.preparing.toList()
 
     private fun boxName(rs: RunSandbox, key: String) = when {
         rs.review -> reviewContainerName(rs.runId)
@@ -235,7 +265,7 @@ class SandboxManager(
         projectFiles: Path? = null,
     ): RunSandboxDto {
         suspend fun record(info: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path) =
-            recordDecision(runId, info, available, repo, worktree, runDir, projectFiles)
+            recordDecision(runId, info, available, repo, worktree, runDir, baseRef, home, projectFiles)
         if (!enabled) {
             return record(RunSandboxDto("disabled", "Sandboxes are switched off on this server (FACTORY_SANDBOX=off).", null, null), null, repo, worktree)
         }
@@ -283,18 +313,20 @@ class SandboxManager(
     }
 
     private suspend fun recordDecision(
-        runId: UUID, decision: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, projectFiles: Path?,
+        runId: UUID, decision: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, definitionRef: String, home: Path,
+        projectFiles: Path?,
     ): RunSandboxDto {
         val info = carryOverUsage(runId, decision)
         withContext(Dispatchers.IO) { runs.setSandbox(runId, info) }
         if (enabled) {
-            sandboxes[runId] = RunSandbox(runId, repo, worktree, available ?: Plan.Unavailable(info.reason), info, runDir, projectFiles = projectFiles)
+            sandboxes[runId] = RunSandbox(runId, repo, worktree, available ?: Plan.Unavailable(info.reason), info, runDir,
+                definitionRef = definitionRef, gitHome = home, projectFiles = projectFiles)
         }
         return info
     }
 
     /**
-     * [decision] with the usage facts (platforms used, review sandbox used, recorded commands) of the run's stored decision
+     * [decision] with the usage facts (platforms used, review sandbox used, recorded commands, startup) of the run's stored decision
      * when both are `approved` with the same hash, i.e. when an update round prepares the same sandbox again; otherwise
      * [decision] as it is (usage starts empty). Never throws.
      */
@@ -307,6 +339,8 @@ class SandboxManager(
         return decision.copy(
             platformsUsed = stored.platformsUsed, reviewUsed = stored.reviewUsed,
             commands = stored.commands, commandCount = stored.commandCount,
+            // The startup is measured once, at the first build command of the run (not again in an update round).
+            firstCommandMs = stored.firstCommandMs, createMs = stored.createMs, startedFrom = stored.startedFrom, preparedKey = stored.preparedKey,
         )
     }
 
@@ -450,7 +484,8 @@ class SandboxManager(
     private fun reviewSandbox(build: RunSandbox, plan: Plan.Available): RunSandbox? {
         if (build.released) return null
         val rs = reviews.computeIfAbsent(build.runId) {
-            RunSandbox(build.runId, build.repo, build.worktree, plan, build.info, build.runDir, review = true, parent = build, projectFiles = build.projectFiles)
+            RunSandbox(build.runId, build.repo, build.worktree, plan, build.info, build.runDir, review = true, parent = build,
+                definitionRef = build.definitionRef, gitHome = build.gitHome, projectFiles = build.projectFiles)
         }
         if (build.released || rs.parent !== build) {
             if (reviews.remove(build.runId, rs)) dropReview(rs)
@@ -504,6 +539,7 @@ class SandboxManager(
             if (!rs.boxes.containsKey(key)) create(rs, plan, key, sessionId)?.let { return SandboxAnswer(true, it) }
             val box = rs.boxes[key] ?: return SandboxAnswer(true, STOPPED_WHILE_RUNNING)
             box.lastUsed = System.nanoTime()
+            noteStartup(rs, box)
             noteUsed(rs, key, command)
             val cmd = Command(newHandle(rs), key, command, sessionId, background, timeoutMs)
             synchronized(rs.commands) { rs.commands[cmd.handle] = cmd }
@@ -658,6 +694,27 @@ class SandboxManager(
         emitRun(rs.runId)
     }
 
+    /**
+     * Records on the run (once, at the build sandbox's first command) how long the builder waited for it: from the first
+     * builder stage's start to now, how long creating [box] took and whether it came from a prepared image.
+     */
+    private suspend fun noteStartup(rs: RunSandbox, box: Box) {
+        if (rs.review || rs.info.startedFrom != null) return
+        val startedAt = runCatching {
+            withContext(Dispatchers.IO) { runs.stages(rs.runId).firstOrNull { it.role == "builder" && it.round == 0 }?.startedAt }
+        }.getOrNull()
+        val firstCommandMs = startedAt?.let { java.time.Duration.between(it, Instant.now()).toMillis().coerceAtLeast(0) }
+        rs.infoLock.withLock {
+            if (rs.info.startedFrom != null) return
+            rs.info = rs.info.copy(firstCommandMs = firstCommandMs, createMs = box.createMs, startedFrom = box.startedFrom, preparedKey = box.preparedKey)
+            runCatching { withContext(Dispatchers.IO) { runs.setSandbox(rs.runId, rs.info) } }
+                .onFailure { log.warn("Recording the sandbox startup of run {} failed: {}", rs.runId, it.message) }
+        }
+        log.info("Sandbox startup of run {}: first command after {} ms (creating the sandbox took {} ms, {}{})", rs.runId,
+            firstCommandMs ?: "?", box.createMs, box.startedFrom, box.preparedKey?.let { ", prepared image $it" } ?: "")
+        emitRun(rs.runId)
+    }
+
     /** Records on the run (once) that its UI reviewers had a review sandbox, so the run page can say. */
     private suspend fun noteReviewUsed(build: RunSandbox) {
         build.infoLock.withLock {
@@ -751,8 +808,11 @@ class SandboxManager(
 
     /**
      * Creates the command container [key] (`default` or a platform) — and first, when the run has none yet, its network,
-     * services (waiting for their readiness checks) — prepares `user:`, runs the setup script. Returns an error message,
-     * or null. For a review sandbox the same steps make its own network, services and the read-only command container.
+     * services (waiting for their readiness checks) — prepares `user:`, runs the setup script. With a setup script and
+     * prepared images on (FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS > 0) the container starts from the prepared image of its
+     * key instead, without setup, or — when there is none yet — stores one after setup ([resolvePrepared]). Returns an
+     * error message, or null. For a review sandbox the same steps make its own network, services and the read-only
+     * command container.
      */
     private suspend fun create(rs: RunSandbox, plan: Plan.Available, key: String, sessionId: UUID): String? {
         val rt = runtime!!
@@ -763,7 +823,7 @@ class SandboxManager(
         if (!withContext(Dispatchers.IO) { acquireSlot(rs, key, sessionId) }) {
             if (rs.review) {
                 return "The server's sandboxes are all in use (${sc.maxConcurrent} of ${sc.maxConcurrent} containers). No review sandbox " +
-                    "was created and nothing was run. Review without it, on the host, as your role instructions describe; do not wait for a slot."
+                    "was created and nothing was run. $REVIEW_ON_HOST"
             }
             return "The server's sandboxes are all in use (${sc.maxConcurrent} of ${sc.maxConcurrent} containers, by other runs). " +
                 "Nothing was run. Try again in a few minutes; meanwhile continue with work that needs no build."
@@ -775,6 +835,7 @@ class SandboxManager(
             key == DEFAULT -> "the sandbox"
             else -> "platform `$key`"
         }
+        val label = if (rs.review) "Review sandbox" else if (key == DEFAULT) "Sandbox" else "Platform `$key`"
         publishSystem(sessionId, systemPayload("info", "Creating $what: image $image" +
             (if (!rs.infra && def.services.isNotEmpty()) ", services ${def.services.joinToString(", ") { it.name }}" else "") + " …"))
         var box: Box? = null
@@ -787,7 +848,55 @@ class SandboxManager(
                 if (b != null && rs.boxes[key] === b) removeBox(rs, b) else releaseSlot(rs)
             }
         }
+        var prep: Prep? = null
+        /** The image name's preparation lock, while this attempt holds it. */
+        var held: Mutex? = null
+        /** The image was prepared by this attempt (this container starts from it). */
+        var preparedNow = false
         try {
+            // Before the network and services: a sandbox waiting for another one's preparation holds nothing but its slot.
+            if (setup != null && sc.preparedMaxAgeDays > 0) {
+                val p = resolvePrepared(rs, plan, key, image, sessionId)
+                prep = p
+                when (p) {
+                    is Prep.Busy -> {
+                        undo()
+                        val minutes = (execCapMs + 59_999) / 60_000
+                        return "Another run is still preparing this project's sandbox image (more than $minutes minute${if (minutes == 1L) "" else "s"}). " +
+                            "Nothing was run. " + if (rs.review) REVIEW_ON_HOST else "Try again in a few minutes; meanwhile continue with work that needs no build."
+                    }
+                    is Prep.Prepare -> {
+                        held = p.lock
+                        publishSystem(sessionId, systemPayload("info", "Preparing sandbox image (setup) …" + (p.stale?.let {
+                            " The prepared image ${p.key} from ${it.createdAt.iso()} is older than ${sc.preparedMaxAgeDays} days."
+                        } ?: "")))
+                        val result = prepareImage(rs, plan, key, platform, image, setup, p, generation, sessionId)
+                        if (rs.released) {
+                            teardown(rs)
+                            return if (rs.review) "The review round ended while its review sandbox was being created." else "The run ended while its sandbox was being created."
+                        }
+                        if (rs.generation.get() != generation) {
+                            undo()
+                            return "An admin stopped this run's ${if (rs.review) "review " else ""}sandbox while it was being created. Nothing was run; " +
+                                "the next command creates it again."
+                        }
+                        when (result) {
+                            is Prepared.Stored -> {
+                                prep = Prep.Reuse(p.key, p.image, result.createdAt)
+                                preparedNow = true
+                            }
+                            // Not stored (the commit failed): this container runs setup itself, as without prepared images.
+                            Prepared.NotStored -> prep = null
+                            is Prepared.Failed -> {
+                                undo()
+                                return result.message
+                            }
+                        }
+                    }
+                    is Prep.Reuse -> {}
+                }
+            }
+            val reuse = prep as? Prep.Reuse
             withContext(Dispatchers.IO) {
                 if (!rs.infra) {
                     rt.createNetwork(netName(rs), labels(rs.runId, rs.repo, if (rs.review) "review-network" else "network"))
@@ -803,12 +912,14 @@ class SandboxManager(
                     if (platform != null) labels["agern.platform"] = platform.name
                     rt.ensureVolume(cacheVolumeName(rs.repo, c, platform?.name), labels)
                 }
-                if (rs.review) {
+                val spec = if (rs.review) {
                     prepareOutputDir(rs)
-                    rt.startContainer(reviewSpec(rs.runId, rs.repo, rs.worktree, def, rs.outputDir, rs.projectFiles))
+                    reviewSpec(rs.runId, rs.repo, rs.worktree, def, rs.outputDir, rs.projectFiles)
                 } else {
-                    rt.startContainer(commandSpec(rs.runId, rs.repo, rs.worktree, def, platform, rs.projectFiles))
+                    commandSpec(rs.runId, rs.repo, rs.worktree, def, platform, rs.projectFiles)
                 }
+                // From the prepared image: only the image changes; it exists only locally, so never pull it.
+                rt.startContainer(if (reuse != null) spec.copy(image = reuse.image, pull = ContainerSpec.PULL_NEVER) else spec)
                 box = Box(key, image).also { rs.boxes[key] = it }
             }
             announce(rs, "created")
@@ -836,6 +947,7 @@ class SandboxManager(
             val name = boxName(rs, key)
             val u = def.user
             if (u != null) {
+                // Also from a prepared image: idempotent, it tells who commands run as and gives fresh cache volumes to the user.
                 val r = withContext(Dispatchers.IO) {
                     rt.exec(name, listOf("sh", "-c", PREPARE_USER_SCRIPT, "agern-user", u.uid.toString(), u.name.orEmpty()) + def.caches, WORKDIR, 120_000)
                 }
@@ -848,7 +960,11 @@ class SandboxManager(
                 }
                 box!!.user = ExecUser(u.uid, u.uid, line[1], line.drop(2).joinToString(" "))
             }
-            if (setup != null) {
+            if (reuse != null) {
+                box!!.startedFrom = if (preparedNow) STARTED_PREPARED else STARTED_REUSED
+                box!!.preparedKey = reuse.key
+                if (!preparedNow) publishSystem(sessionId, systemPayload("info", "$label from prepared image ${reuse.key} (prepared ${reuse.createdAt.iso()})"))
+            } else if (setup != null) {
                 val r = withContext(Dispatchers.IO) { rt.exec(name, shellCommand(setup), WORKDIR, execCapMs) }
                 logEvent(sessionId, "setup", setup, r, execCapMs, platformLabel(rs, def, key), rs.review)
                 if (r.timedOut || r.exitCode != 0) {
@@ -866,12 +982,14 @@ class SandboxManager(
                         runCatching { rt.exec(name, listOf("sh", "-c", HAND_OVER_SCRIPT, "agern-hand-over", eu.uid.toString()) + paths, WORKDIR, 600_000) }
                     }
                 }
+                box!!.startedFrom = STARTED_SETUP
             }
             val who = box!!.user?.let { ", commands as ${it.name} (uid ${it.uid})" } ?: ""
-            val label = if (rs.review) "Review sandbox" else if (key == DEFAULT) "Sandbox" else "Platform `$key`"
             val readOnly = if (rs.review) ", $WORKDIR read-only" + (if (rs.outputDir != null) ", output in $REVIEW_OUTPUT_HOST" else ", no output directory") else ""
+            val tookMs = System.currentTimeMillis() - started
+            box!!.createMs = tookMs
             publishSystem(sessionId, systemPayload("info", "$label ready in " +
-                "${(System.currentTimeMillis() - started) / 1000.0} s: $image, ${PodmanRuntime.formatCpus(def.cpus)} CPUs, " +
+                "${tookMs / 1000.0} s: $image, ${PodmanRuntime.formatCpus(def.cpus)} CPUs, " +
                 "${SandboxConfig.formatMemory(def.memoryBytes)} memory$who$readOnly."))
             if (rs.review) rs.parent?.let { noteReviewUsed(it) }
             return null
@@ -880,8 +998,166 @@ class SandboxManager(
             undo()
             publishSystem(sessionId, systemPayload("warn", "Could not create $what: ${e.message}"))
             return "Could not create $what: ${e.message}"
+        } finally {
+            held?.unlock()
         }
     }
+
+    /**
+     * Decides how a command container with a setup script starts (docs/ARCHITECTURE.md §5 "Prepared images"): computes
+     * the key from the local id of [image] (pulled first when the store lacks it), then reuses a prepared image no older
+     * than the max age, or takes the image name's lock to prepare it. When another sandbox holds that lock it waits for
+     * it (at most the command limit) and checks again: [Prep.Busy] after the wait.
+     */
+    private suspend fun resolvePrepared(rs: RunSandbox, plan: Plan.Available, key: String, image: String, sessionId: UUID): Prep {
+        val rt = runtime!!
+        val baseId = withContext(Dispatchers.IO) {
+            val found = rt.imageInfo(image) ?: run {
+                rt.pullImage(image)
+                rt.imageInfo(image) ?: throw SandboxRuntimeException("image $image is not in the local store after pulling it")
+            }
+            found.id
+        }
+        // The files mounted at /project-files: the run's snapshot (null: no snapshot mounted, nothing to key on).
+        val files = if (rs.projectFiles == null) emptyList() else withContext(Dispatchers.IO) { runs.get(rs.runId)?.projectFiles }
+            ?.files.orEmpty().map { it.name to it.sha256 }
+        val pkey = preparedKey(rs.repo, key, plan.sha256, baseId, projectFiles = files)
+        val name = preparedImageName(rs.repo, pkey)
+        fun usable(img: LocalImage?) = img != null && !preparedExpired(img.createdAt)
+        withContext(Dispatchers.IO) { rt.imageInfo(name) }?.let { if (usable(it)) return Prep.Reuse(pkey, name, it.createdAt) }
+        val lock = preparing.computeIfAbsent(name) { Mutex() }
+        if (!lock.tryLock()) {
+            publishSystem(sessionId, systemPayload("info", "Waiting for another sandbox to finish preparing image $pkey …"))
+            withTimeoutOrNull(execCapMs) { lock.lock() } ?: return Prep.Busy(pkey)
+        }
+        val current = try {
+            withContext(Dispatchers.IO) { rt.imageInfo(name) }
+        } catch (e: Exception) {
+            lock.unlock()
+            throw e
+        }
+        if (usable(current)) {
+            lock.unlock()
+            return Prep.Reuse(pkey, name, current!!.createdAt)
+        }
+        return Prep.Prepare(pkey, name, lock, current)
+    }
+
+    /** What [prepareImage] achieved. */
+    private sealed interface Prepared {
+        data class Stored(val createdAt: Instant) : Prepared
+        /** Setup passed but the commit failed: nothing stored. */
+        data object NotStored : Prepared
+        /** The error for the agent (setup, `user:` or the preparation container failed). */
+        data class Failed(val message: String) : Prepared
+    }
+
+    /**
+     * Prepares the image of [prep] in a **dedicated, throwaway container** (docs/ARCHITECTURE.md §5 "Prepared images"),
+     * never in the run's own: its `/workspace` is a clean, read-only export of the commit the approved definition was read
+     * from (only committed content of the base branch, nothing an agent wrote into a worktree), it has no cache volumes,
+     * none of the run's services and a network of its own. So nothing an agent controls can steer the root setup whose
+     * result later runs start from. Runs `prepare-user.sh` and setup there (the setup log goes to the transcript as
+     * before), hands the home over, commits the container and removes it, its network and the export, whatever happens.
+     */
+    private suspend fun prepareImage(
+        rs: RunSandbox, plan: Plan.Available, key: String, platform: SandboxPlatform?, image: String, setup: String, prep: Prep.Prepare,
+        generation: Int, sessionId: UUID,
+    ): Prepared {
+        val rt = runtime!!
+        val def = plan.definition
+        val name = if (rs.review) reviewPrepareName(rs.runId) else prepareName(rs.runId, key)
+        val ref = rs.definitionRef
+        val home = rs.gitHome
+        if (ref == null || home == null) return Prepared.Failed("Could not create the sandbox: the commit its definition came from is unknown.")
+        val export = cfg.dataDir.resolve("sandbox-prepare").resolve(UUID.randomUUID().toString())
+        fun gone() = rs.released || rs.generation.get() != generation
+        try {
+            val sha = try {
+                withContext(Dispatchers.IO) {
+                    java.nio.file.Files.createDirectories(export.parent)
+                    git.exportTree(rs.worktree, ref, export, home)
+                }
+            } catch (e: Exception) {
+                log.warn("Exporting {} of run {} to prepare a sandbox image failed: {}", ref, rs.runId, e.message)
+                return Prepared.Failed("Could not prepare the sandbox image: exporting $ref failed (${e.message}).")
+            }
+            rs.preparing += name
+            withContext(Dispatchers.IO) {
+                rt.createNetwork(name, labels(rs.runId, rs.repo, "prepare-network"))
+                rt.startContainer(prepareSpec(rs.runId, rs.repo, name, export, def, platform, image, rs.projectFiles))
+            }
+            if (gone()) return Prepared.NotStored
+            val u = def.user
+            var home2: String? = null
+            if (u != null) {
+                val r = withContext(Dispatchers.IO) {
+                    rt.exec(name, listOf("sh", "-c", PREPARE_USER_SCRIPT, "agern-user", u.uid.toString(), u.name.orEmpty()) + def.caches, WORKDIR, 120_000)
+                }
+                val line = r.output.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("AGERN_USER ") }?.split(' ')
+                if (r.timedOut || r.exitCode != 0 || line == null || line.size < 3) {
+                    return Prepared.Failed("Could not prepare the sandbox's user '${u.display}' (" + (if (r.timedOut) "timed out" else "exit ${r.exitCode}") + "): " +
+                        r.output.trim().takeLast(2000) + "\nThe definition comes from the default branch and needs an admin's approval to change; " +
+                        "report the problem in your summary.")
+                }
+                home2 = line.drop(2).joinToString(" ")
+            }
+            val r = withContext(Dispatchers.IO) { rt.exec(name, shellCommand(setup), WORKDIR, execCapMs) }
+            if (gone()) return Prepared.NotStored
+            logEvent(sessionId, "setup", setup, r, execCapMs, platformLabel(rs, def, key), rs.review)
+            if (r.timedOut || r.exitCode != 0) {
+                return Prepared.Failed("The ${if (rs.review) "review sandbox's" else if (key == DEFAULT) "sandbox's" else "platform `$key`'s"} setup script failed (" +
+                    (if (r.timedOut) "timed out" else "exit ${r.exitCode}") +
+                    "), so the container was removed. Output (tail):\n" + r.output.takeLast(4000) +
+                    "\nSetup runs in a clean, read-only copy of the definition's commit ($WORKDIR is read-only there, and it has no caches " +
+                    "and no services). The definition comes from the default branch and needs an admin's approval to change; report the problem in your summary.")
+            }
+            // Setup runs as root: hand what it left in the user's home to the user (the export is read-only).
+            if (u != null && home2 != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { rt.exec(name, listOf("sh", "-c", HAND_OVER_SCRIPT, "agern-hand-over", u.uid.toString(), home2), WORKDIR, 600_000) }
+                }
+            }
+            if (gone()) return Prepared.NotStored
+            val t0 = System.currentTimeMillis()
+            try {
+                withContext(Dispatchers.IO) { rt.commitContainer(name, prep.image, preparedLabels(prep.key, rs.repo, key, plan.sha256, image)) }
+            } catch (e: Exception) {
+                if (gone()) return Prepared.NotStored
+                log.warn("Storing prepared image {} for run {} failed: {}", prep.image, rs.runId, e.message)
+                publishSystem(sessionId, systemPayload("warn", "Could not store the prepared image ${prep.key}: ${e.message}. This sandbox works; " +
+                    "the next one runs the setup script again."))
+                return Prepared.NotStored
+            }
+            val createdAt = runCatching { withContext(Dispatchers.IO) { rt.imageInfo(prep.image)?.createdAt } }.getOrNull() ?: Instant.now()
+            log.info("Prepared image {} stored for {} ({}) from {} {} in {} ms", prep.image, rs.repo, key, ref, sha, System.currentTimeMillis() - t0)
+            publishSystem(sessionId, systemPayload("info", "Prepared image ${prep.key} stored in ${(System.currentTimeMillis() - t0) / 1000.0} s; " +
+                "later sandboxes of this project start from it."))
+            announce(rs, "prepared")
+            // The commit moved the name to the new image; the expired one is now unused (best-effort, never forced).
+            prep.stale?.let { old ->
+                withContext(Dispatchers.IO) {
+                    runCatching { if (rt.imageInfo(prep.image)?.id != old.id) rt.removeImage(old.id) }
+                        .onFailure { log.debug("Removing the replaced prepared image {} failed: {}", old.id, it.message) }
+                }
+            }
+            return Prepared.Stored(createdAt)
+        } catch (e: Exception) {
+            if (gone()) return Prepared.NotStored
+            log.warn("Preparing sandbox image {} for run {} failed: {}", prep.image, rs.runId, e.message)
+            return Prepared.Failed("Could not create ${if (rs.review) "the review sandbox" else if (key == DEFAULT) "the sandbox" else "platform `$key`"}: ${e.message}")
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { rt.removeContainers(listOf(name)) }.onFailure { log.warn("Removing preparation container {} failed: {}", name, it.message) }
+                runCatching { rt.removeNetwork(name) }.onFailure { log.warn("Removing preparation network {} failed: {}", name, it.message) }
+                runCatching { export.toFile().deleteRecursively() }
+            }
+            rs.preparing -= name
+        }
+    }
+
+    private fun preparedExpired(createdAt: Instant): Boolean =
+        sc.preparedMaxAgeDays <= 0 || createdAt.plus(java.time.Duration.ofDays(sc.preparedMaxAgeDays.toLong())).isBefore(Instant.now())
 
     /** Runs a service's readiness check until it passes; an error message (with the service's last log lines) or null. */
     private fun waitReady(rs: RunSandbox, s: SandboxService, ready: SandboxReady, generation: Int): String? {
@@ -985,6 +1261,7 @@ class SandboxManager(
         if (rs.created || rs.slotsHeld.get() > 0) {
             runCatching { rt.removeContainers(names(rs)) }.onFailure { log.warn("Removing the sandbox of run {} failed: {}", rs.runId, it.message) }
             runCatching { rt.removeNetwork(netName(rs)) }.onFailure { log.warn("Removing the network of run {} failed: {}", rs.runId, it.message) }
+            // A preparation's network goes when its preparation ends (prepareImage removes it whatever happens).
         }
         rs.boxes.clear()
         rs.infra = false
@@ -1001,7 +1278,7 @@ class SandboxManager(
     /**
      * Admin: removes run [runId]'s sandboxes now — the build sandbox and the review sandbox, whichever exist (all their
      * containers and networks; cache volumes stay) — and frees their slots. The run itself continues: the next
-     * `factory_sandbox_exec` of the builder or a reviewer creates a fresh one (setup runs again), a command running at
+     * `factory_sandbox_exec` of the builder or a reviewer creates a fresh one, a command running at
      * that moment ends with an error saying so. 404 when the run has neither right now.
      */
     suspend fun stop(admin: UserRecord, runId: UUID) {
@@ -1018,10 +1295,10 @@ class SandboxManager(
             rs.sessionId?.let {
                 publishSystem(it, systemPayload("warn", if (rs.review) {
                     "An admin (${admin.username}) stopped this run's review sandbox: its containers and network were removed (cache " +
-                        "volumes are kept). The review continues; the next review sandbox command creates it again and runs the setup script again."
+                        "volumes are kept). The review continues; the next review sandbox command creates a new review sandbox."
                 } else {
                     "An admin (${admin.username}) stopped this run's sandbox: its containers and network were removed " +
-                        "(cache volumes are kept). The run continues; the next sandbox command creates a new sandbox and runs the setup script again."
+                        "(cache volumes are kept). The run continues; the next sandbox command creates a new sandbox."
                 }))
             }
         }
@@ -1053,12 +1330,70 @@ class SandboxManager(
                 memoryTotal = SandboxConfig.formatMemory(d.memoryBytes * (containers.size + services).coerceAtLeast(1)),
             )
         }.sortedBy { it.createdAt }
+        val prepared = preparedImages()
         SandboxOverviewDto(
             enabled = enabled, runtime = if (enabled) sc.mode else "off", inUse = inUse(),
             limits = SandboxServerLimitsDto(sc.maxCpus, SandboxConfig.formatMemory(sc.maxMemoryBytes), sc.maxConcurrent, sc.execTimeoutMs / 60_000,
-                sc.registries, sc.maxPlatforms),
+                sc.registries, sc.maxPlatforms, sc.preparedMaxAgeDays),
             sandboxes = list,
+            prepared = prepared,
+            preparedBytes = prepared.sumOf { it.sizeBytes },
         )
+    }
+
+    /** The prepared images in the runtime's store, newest first; empty (and logged) when the runtime cannot list them. Blocking. */
+    private fun preparedImages(): List<PreparedImageDto> {
+        val rt = runtime?.takeIf { enabled } ?: return emptyList()
+        val images = try {
+            rt.listPreparedImages()
+        } catch (e: Exception) {
+            log.warn("Listing prepared sandbox images failed: {}", e.message)
+            return emptyList()
+        }
+        return images.sortedByDescending { it.createdAt }.map { img ->
+            val l = img.labels
+            PreparedImageDto(
+                repo = l["$LABEL_PREPARED.repo"].orEmpty(), platform = l["$LABEL_PREPARED.platform"] ?: DEFAULT,
+                key = l[LABEL_PREPARED].orEmpty(), definition = l["$LABEL_PREPARED.definition"].orEmpty(),
+                baseImage = l["$LABEL_PREPARED.base"].orEmpty(), createdAt = img.createdAt.iso(), sizeBytes = img.sizeBytes,
+                expired = preparedExpired(img.createdAt),
+            )
+        }
+    }
+
+    /**
+     * Admin: removes every prepared image no container uses (never forced); the next sandbox of each project runs its
+     * setup script again and stores a new one. Answers the overview, where images in use are still listed.
+     */
+    suspend fun removePrepared(admin: UserRecord): SandboxOverviewDto {
+        if (!admin.isAdmin) throw forbidden("Only an admin can remove prepared sandbox images")
+        val rt = runtime?.takeIf { enabled }
+        if (rt != null) {
+            val (removed, kept) = withContext(Dispatchers.IO) {
+                val images = try {
+                    rt.listPreparedImages()
+                } catch (e: Exception) {
+                    log.warn("Listing prepared sandbox images for removal failed: {}", e.message)
+                    throw dk.egernet.factory.ApiException(io.ktor.http.HttpStatusCode.BadGateway, "sandbox_runtime_error",
+                        "Could not list the prepared images; the server log has the details.")
+                }
+                var removed = 0
+                var kept = 0
+                for (img in images) {
+                    val ok = try {
+                        rt.removeImage(img.id)
+                    } catch (e: Exception) {
+                        log.warn("Removing prepared image {} failed: {}", img.id, e.message)
+                        false
+                    }
+                    if (ok) removed++ else kept++
+                }
+                removed to kept
+            }
+            log.info("{} removed {} prepared sandbox image(s); {} in use kept", admin.username, removed, kept)
+            emitFeed(FeedItem.Sandboxes("", "", "prepared"))
+        }
+        return overview(admin)
     }
 
     /**
@@ -1254,6 +1589,32 @@ class SandboxManager(
             keepIdUid = def.user?.uid, user = if (def.user != null) "0:0" else null,
         )
 
+        /** The throwaway container a prepared image is made in, and its network (same name): per run and platform. */
+        fun prepareName(runId: UUID, platform: String) = "agern-prepare-$runId-$platform"
+        /** The review sandbox's preparation container and network (the review prefix: removed like the review sandbox). */
+        fun reviewPrepareName(runId: UUID) = "${REVIEW_PREFIX}prepare-$runId"
+
+        /**
+         * The preparation container ([prepareName]): [image] with the definition's env, `user:` mapping and limits, on its
+         * own network [name], `/workspace` the read-only [export] of the definition's commit — no worktree, no cache volumes.
+         * The run's [projectFiles] snapshot is mounted read-only as in every command container, so setup can unpack from it
+         * (a bind mount: never part of the commit).
+         */
+        fun prepareSpec(
+            runId: UUID, repo: String, name: String, export: Path, def: SandboxDefinition, platform: SandboxPlatform?, image: String,
+            projectFiles: Path? = null,
+        ) = ContainerSpec(
+            name = name,
+            image = image,
+            labels = labels(runId, repo, "prepare").also { l -> platform?.let { l["agern.platform"] = it.name } },
+            network = name,
+            env = projectFilesEnv(def.env, projectFiles),
+            mounts = listOf(SandboxMount(export.toAbsolutePath().normalize().toString(), WORKDIR, volume = false, readOnly = true)) +
+                projectFilesMount(projectFiles),
+            workdir = WORKDIR, cpus = def.cpus, memoryBytes = def.memoryBytes, entrypoint = "sh", command = keepAlive,
+            keepIdUid = def.user?.uid, user = if (def.user != null) "0:0" else null,
+        )
+
         /** The run's project files snapshot, read-only at [PROJECT_FILES] (none when the run has no snapshot). */
         fun projectFilesMount(projectFiles: Path?): List<SandboxMount> =
             listOfNotNull(projectFiles?.let { SandboxMount(it.toAbsolutePath().normalize().toString(), PROJECT_FILES, volume = false, readOnly = true) })
@@ -1311,7 +1672,54 @@ class SandboxManager(
         /** Finished commands whose results a run keeps for `factory_sandbox_wait`. */
         const val KEPT_RESULTS = 20
         private const val STOPPED_WHILE_RUNNING = "An admin stopped this run's sandbox while the command ran, so it was killed. " +
-            "The next command creates a new sandbox (the setup script runs again)."
+            "The next command creates a new sandbox."
+        /** The end of a review sandbox's refusal: the reviewer goes on without it. */
+        private const val REVIEW_ON_HOST = "Review without it, on the host, as your role instructions describe; do not wait for a slot."
+
+        const val STARTED_REUSED = "reused"
+        const val STARTED_PREPARED = "prepared"
+        const val STARTED_SETUP = "setup"
+        const val STARTED_PLAIN = "plain"
+
+        /** Bumped when the key's parts or the commit change meaning, so older prepared images are never reused. */
+        private const val PREPARED_KEY_VERSION = "agern-prepared-v1"
+
+        /**
+         * A prepared image's key: the first 16 hex characters of SHA-256 over the format version, [repo], the platform
+         * key, the approved definition's hash, the base image's local id and the hashes of the server's preparation
+         * scripts (so a new Agern version with a changed `prepare-user.sh` prepares again).
+         */
+        fun preparedKey(
+            repo: String, platform: String, definitionSha256: String, baseImageId: String,
+            prepareUserScript: String = PREPARE_USER_SCRIPT, handOverScript: String = HAND_OVER_SCRIPT,
+            projectFiles: List<Pair<String, String>> = emptyList(),
+        ): String = SandboxDefinitions.sha256((listOf(
+            PREPARED_KEY_VERSION, repo, platform, definitionSha256, baseImageId,
+            SandboxDefinitions.sha256(prepareUserScript), SandboxDefinitions.sha256(handOverScript),
+        ) + projectFilesKeyPart(projectFiles)).joinToString("\n")).take(16)
+
+        /**
+         * The run's project files (name, sha256) as part of the key: setup sees them at [PROJECT_FILES] and may unpack them
+         * into the image, and replacing a file needs no new approval, so a changed file prepares the image again. Nothing
+         * (and so the same key as before project files existed) when the run has none.
+         */
+        private fun projectFilesKeyPart(files: List<Pair<String, String>>): List<String> =
+            if (files.isEmpty()) emptyList() else listOf("files " + files.sortedBy { it.first }.joinToString(",") { "${it.first}=${it.second}" })
+
+        /** `localhost/agern-prepared/<slug>:<key>`; the slug is [repo] lower-cased with runs of other characters as `-`. */
+        fun preparedImageName(repo: String, key: String): String {
+            val slug = repo.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(100).trim('-').ifEmpty { "repo" }
+            return "localhost/agern-prepared/$slug:$key"
+        }
+
+        /** The labels a prepared image is committed with ([LABEL_PREPARED] carries the key). */
+        fun preparedLabels(key: String, repo: String, platform: String, definitionSha256: String, baseImage: String) = linkedMapOf(
+            LABEL_PREPARED to key,
+            "$LABEL_PREPARED.repo" to repo,
+            "$LABEL_PREPARED.platform" to platform,
+            "$LABEL_PREPARED.definition" to definitionSha256,
+            "$LABEL_PREPARED.base" to baseImage,
+        )
         /** How much of a command's output the agent gets back (the end of it). */
         const val OUTPUT_TAIL_CHARS = 20_000
         /** How many of the builder's sandbox commands a run keeps on its record ([RunSandboxDto.commands]). */

@@ -253,6 +253,46 @@ class ProjectFilesRunTest {
     }
 
     @Test
+    fun `setup prepares the image with the project files mounted, and a replaced file prepares it again`() {
+        val w = world(sandbox = true)
+        val withSetup = definition + "setup: |\n  unzip \"\$AGERN_PROJECT_FILES/vendor/sdk.zip\" -d /opt/sdk\n"
+        w.sandboxFile(withSetup)
+        runBlocking { w.services.sandboxes.approve(w.user("root", admin = true), "demo-app", SandboxDefinitions.sha256(withSetup)) }
+        w.uploadProjectFile("demo-app", "vendor/sdk.zip", "zip v1".toByteArray())
+        w.launcher.stage = { p ->
+            if (p.spec.kind == "builder") call(w, p, "factory_sandbox_exec", buildJsonObject { put("command", "make") })
+            answer(p)
+        }
+        fun runOnce(issue: Int): UUID {
+            val run = start(w, issue)
+            val done = w.awaitRun(run.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN, 20_000)
+            assertEquals(RunStatus.MERGED, done.status, done.error)
+            return run.id
+        }
+        val rt = w.sandboxRuntime
+        val setups = { rt.execs.count { it.second.startsWith("unzip ") } }
+        val first = runOnce(1)
+        val prep = rt.started.single { it.name == "agern-prepare-$first-default" }
+        val snapshot = w.services.projectFiles.snapshotDir("demo-app", first).toAbsolutePath().normalize().toString()
+        assertTrue(prep.mounts.contains(dk.egernet.factory.sandbox.SandboxMount(snapshot, "/project-files", volume = false, readOnly = true)), prep.toString())
+        assertEquals("/project-files", prep.env[ProjectFiles.ENV])
+        assertEquals(1, setups())
+        val image1 = rt.started.single { it.name == SandboxManager.containerName(first) }.image
+
+        // Same files: the next run starts from the image without setup.
+        val second = runOnce(2)
+        assertEquals(image1, rt.started.single { it.name == SandboxManager.containerName(second) }.image)
+        assertEquals(1, setups())
+
+        // A replaced file needs no new approval, but what setup unpacked from it would be stale: a new key.
+        w.uploadProjectFile("demo-app", "vendor/sdk.zip", "zip v2".toByteArray())
+        val third = runOnce(3)
+        val image3 = rt.started.single { it.name == SandboxManager.containerName(third) }.image
+        assertTrue(image3 != image1 && image3.startsWith("localhost/agern-prepared/demo-app:"), image3)
+        assertEquals(2, setups())
+    }
+
+    @Test
     fun `an approved definition naming a file that is not uploaded fails the run before the spec-writer`() {
         val w = world(sandbox = true)
         w.sandboxFile(definition)
