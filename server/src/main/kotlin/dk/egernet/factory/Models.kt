@@ -80,6 +80,42 @@ data class ProjectDto(
 )
 
 /**
+ * `POST /api/projects` (docs/ARCHITECTURE.md §8 "New project"): creates a repository in the organization with the
+ * caller's own GitHub token. [visibility] is `private` (default), `internal` or `public`; [readme], [gitignore] and
+ * [license] apply without a [template] only.
+ */
+@Serializable
+data class CreateProjectReq(
+    val name: String,
+    val description: String? = null,
+    val visibility: String = "private",
+    val readme: Boolean = true,
+    val gitignore: String? = null,
+    val license: String? = null,
+    val template: String? = null,
+)
+
+/** A template repository of the organization the caller can read. */
+@Serializable data class ProjectTemplateDto(val name: String, val description: String?, val private: Boolean)
+
+/** One license of GitHub's list: [key] goes into [CreateProjectReq.license]. */
+@Serializable data class LicenseDto(val key: String, val name: String)
+
+/**
+ * `GET /api/project-options`: what the "New project" dialog offers. [existingNames]: every repository of the organization
+ * the caller's token lists (archived included), to refuse a taken name before submitting.
+ */
+@Serializable
+data class NewProjectOptionsDto(
+    val org: String,
+    val visibilities: List<String>,
+    val gitignoreTemplates: List<String>,
+    val licenses: List<LicenseDto>,
+    val templates: List<ProjectTemplateDto>,
+    val existingNames: List<String>,
+)
+
+/**
  * Per-project settings set by an admin (docs/ARCHITECTURE.md §6 "Merge policy", "Base branch"): the [MergePolicy] and,
  * used only with [MergePolicy.GITHUB], the GitHub logins and team slugs requested as reviewers on a run's pull request;
  * and the [baseBranch] new single runs start from and merge into.
@@ -1131,6 +1167,8 @@ data class GitHubLastErrorDto(
     val runId: String? = null,
     /** `sandboxes`: `created`, `removed` or `stopped`. */
     val change: String? = null,
+    /** `project`: a project (repository) created through Agern, in list shape. */
+    val project: ProjectDto? = null,
 )
 
 object RunStatus {

@@ -25,6 +25,9 @@ sealed class FeedItem(val repo: String, val alsoRepos: List<String> = emptyList(
     /** An issue created through Agern, in list shape (no body). */
     class Issue(repo: String, val issue: IssueDto) : FeedItem(repo)
 
+    /** A project (repository) created through Agern, in list shape (docs/ARCHITECTURE.md §8 "New project"). */
+    class Project(val project: dk.egernet.factory.ProjectDto) : FeedItem(project.name)
+
     /** A chat session that was closed (deleted). */
     class SessionClosed(repo: String, val sessionId: String) : FeedItem(repo)
 

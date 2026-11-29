@@ -581,6 +581,16 @@ private fun RoutingContext.uuidParam(name: String): UUID =
 
 private fun Route.projectRoutes(s: Services) {
     get("/projects") { call.respond(s.factory.listProjects(call.requireUser(s))) }
+    // New project (docs/ARCHITECTURE.md §8 "New project"): not under /projects/, where it would shadow a repository's name.
+    get("/project-options") { call.respond(s.factory.newProjectOptions(call.requireUser(s))) }
+    post("/projects") {
+        val u = call.requireUser(s)
+        val req = call.receive<dk.egernet.factory.CreateProjectReq>()
+        val created = s.factory.createProject(u, req)
+        s.twoFactorStore.audit(u.id, u.username, "project_created", created.auditDetail, call.remote())
+        log.info("User {} created the repository {}", u.username, created.auditDetail)
+        call.respond(HttpStatusCode.Created, created.project)
+    }
     get("/projects/{repo}") { call.respond(s.factory.getProject(call.requireUser(s), repoParam())) }
     get("/projects/{repo}/issues") {
         val u = call.requireUser(s)
@@ -1353,6 +1363,7 @@ private fun Route.wsRoutes(s: Services) {
                     is FeedItem.Session -> FeedFrame(type = "session", session = item.session)
                     is FeedItem.Run -> FeedFrame(type = "run", run = item.run)
                     is FeedItem.Issue -> FeedFrame(type = "issue", repo = item.repo, issue = item.issue)
+                    is FeedItem.Project -> FeedFrame(type = "project", repo = item.repo, project = item.project)
                     is FeedItem.SessionClosed -> FeedFrame(type = "session_closed", repo = item.repo, sessionId = item.sessionId)
                     // Per subscriber: a member repository they cannot read keeps its pull request details to itself.
                     is FeedItem.Release -> FeedFrame(

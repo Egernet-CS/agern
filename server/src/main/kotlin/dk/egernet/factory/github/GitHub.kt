@@ -16,8 +16,35 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 
-/** A GitHub answer that was not a success. [requestId]: GitHub's `x-github-request-id`, when it sent one. */
-class GitHubException(val status: Int, message: String, val requestId: String? = null) : RuntimeException(message)
+/**
+ * A GitHub answer that was not a success. [requestId]: GitHub's `x-github-request-id`, when it sent one. [details]: the
+ * texts of GitHub's `errors[]` (an object entry as `<field>: <message>`, or its `message` or `code`; a string entry as is),
+ * for answers below 500.
+ */
+class GitHubException(
+    val status: Int, message: String, val requestId: String? = null, val details: List<String> = emptyList(),
+) : RuntimeException(message)
+
+/** The texts of the `errors` array of a GitHub error body (see [GitHubException.details]); empty when there is none. */
+fun githubErrorDetails(body: String?): List<String> = runCatching {
+    val errors = (AppJson.parseToJsonElement(body ?: return emptyList()) as? JsonObject)?.get("errors")
+        as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+    errors.mapNotNull { e ->
+        when (e) {
+            is kotlinx.serialization.json.JsonPrimitive -> e.content.takeIf { e.isString && it.isNotBlank() }
+            is JsonObject -> {
+                fun str(k: String) = (e[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                val field = str("field")
+                val text = str("message") ?: str("code")
+                when {
+                    field != null && text != null -> "$field: $text"
+                    else -> text
+                }
+            }
+            else -> null
+        }
+    }.take(10)
+}.getOrDefault(emptyList())
 
 @Serializable
 data class GhUser(
@@ -56,7 +83,13 @@ data class GhRepo(
     /** Merge settings; GitHub may leave them out (e.g. for tokens without push access): null counts as allowed. */
     @SerialName("allow_rebase_merge") val allowRebaseMerge: Boolean? = null,
     @SerialName("allow_merge_commit") val allowMergeCommit: Boolean? = null,
+    /** `private`, `internal` or `public`; null when GitHub leaves it out. */
+    val visibility: String? = null,
+    @SerialName("is_template") val isTemplate: Boolean = false,
 )
+
+/** One license of GitHub's list (`GET /licenses`): its [key] (e.g. `mit`) and display [name]. */
+@Serializable data class GhLicense(val key: String, val name: String)
 
 @Serializable
 data class GhIssue(
@@ -321,6 +354,23 @@ interface GitHubClient {
      * (GitHub Enterprise) or the implementation does not know them.
      */
     fun rateLimit(): GhRateLimits? = null
+    /**
+     * Creates a repository in [org] (`POST /orgs/{org}/repos`): [visibility] `private`, `internal` or `public`; [autoInit]
+     * adds a README. Refusals surface as [GitHubException] with [GitHubException.details]. There is deliberately no call
+     * that deletes or renames a repository.
+     */
+    fun createOrgRepo(
+        org: String, name: String, description: String?, visibility: String, autoInit: Boolean,
+        gitignoreTemplate: String?, licenseTemplate: String?,
+    ): GhRepo
+    /** Creates [name] in [org] from the template repository [org]/[template] (`POST /repos/{org}/{template}/generate`). */
+    fun createRepoFromTemplate(org: String, template: String, name: String, description: String?, private: Boolean): GhRepo
+    /** GitHub's `.gitignore` template names (`GET /gitignore/templates`). */
+    fun gitignoreTemplates(): List<String> = emptyList()
+    /** GitHub's commonly used licenses (`GET /licenses`). */
+    fun licenses(): List<GhLicense> = emptyList()
+    /** Whether `GET /orgs/{org}` reports `members_can_create_internal_repositories == true`; false when unknown or refused. */
+    fun orgAllowsInternal(org: String): Boolean = false
 }
 
 /** The merge methods [GitHubClient.mergePull] accepts: never `squash`. */
@@ -411,7 +461,7 @@ class HttpGitHub(
             val requestId = GitHubHealth.validRequestId(headers.firstValue(GitHubHealth.REQUEST_ID_HEADER).orElse(null))
             if (status >= 500) return GitHubFailure.serverError(what, status, requestId, messageOf(body), health?.org ?: "")
             val msg = runCatching { AppJson.parseToJsonElement(body).let { (it as JsonObject)["message"].toString().trim('"') } }.getOrNull()
-            return GitHubException(status, "GitHub $what failed: $status ${msg ?: ""}".trim(), requestId)
+            return GitHubException(status, "GitHub $what failed: $status ${msg ?: ""}".trim(), requestId, githubErrorDetails(body))
         }
 
         private fun nextLink(r: HttpResponse<String>): String? =
@@ -673,6 +723,49 @@ class HttpGitHub(
             }
             return out
         }
+
+        override fun createOrgRepo(
+            org: String, name: String, description: String?, visibility: String, autoInit: Boolean,
+            gitignoreTemplate: String?, licenseTemplate: String?,
+        ): GhRepo {
+            val payload = buildJsonObject {
+                put("name", name)
+                if (description != null) put("description", description)
+                put("visibility", visibility)
+                put("private", visibility != "public")
+                put("auto_init", autoInit)
+                if (gitignoreTemplate != null) put("gitignore_template", gitignoreTemplate)
+                if (licenseTemplate != null) put("license_template", licenseTemplate)
+            }
+            return AppJson.decodeFromString(GhRepo.serializer(), ok(send("POST", "/orgs/${enc(org)}/repos", payload), "create repository"))
+        }
+
+        override fun createRepoFromTemplate(org: String, template: String, name: String, description: String?, private: Boolean): GhRepo {
+            val payload = buildJsonObject {
+                put("owner", org)
+                put("name", name)
+                if (description != null) put("description", description)
+                put("private", private)
+                put("include_all_branches", false)
+            }
+            return AppJson.decodeFromString(
+                GhRepo.serializer(), ok(send("POST", "/repos/${enc(org)}/${enc(template)}/generate", payload), "create repository from template"),
+            )
+        }
+
+        override fun gitignoreTemplates(): List<String> =
+            AppJson.decodeFromString(ListSerializer(kotlinx.serialization.serializer<String>()), ok(send("GET", "/gitignore/templates"), "GET gitignore templates"))
+
+        override fun licenses(): List<GhLicense> =
+            AppJson.decodeFromString(ListSerializer(GhLicense.serializer()), ok(send("GET", "/licenses?per_page=100"), "GET licenses"))
+
+        override fun orgAllowsInternal(org: String): Boolean = runCatching {
+            val r = send("GET", "/orgs/${enc(org)}")
+            if (r.statusCode() !in 200..299) return@runCatching false
+            val v = (AppJson.parseToJsonElement(r.body()) as? JsonObject)?.get("members_can_create_internal_repositories")
+                as? kotlinx.serialization.json.JsonPrimitive
+            v?.content == "true"
+        }.getOrDefault(false)
 
         override fun workflowRuns(org: String, repo: String, sha: String): List<GhWorkflowRun> {
             val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/actions/runs?head_sha=${enc(sha)}&per_page=100")
