@@ -283,6 +283,11 @@ export function announceIssue(repo: string, issue: Issue) {
   feed({ type: 'issue', repo, issue: listed });
 }
 
+/** Announces a project created through Agern, in list shape, like the server's `project` frame. */
+export function announceProject(project: Project) {
+  feed({ type: 'project', repo: project.name, project });
+}
+
 /** Appends (and broadcasts) a session event; exported for the image mock. */
 export function emitEvent(sessionId: string, type: FactoryEvent['type'], payload: unknown, ts: string, live = false) {
   emit(sessionId, type, payload, ts, live);

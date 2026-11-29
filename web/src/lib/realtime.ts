@@ -1,7 +1,7 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAsync } from './async';
 import { isThinkingTokens, isToolProgress } from '../components/chat/model';
-import { api, type AgentSession, type Channel, type FactoryEvent, type Issue, type Release, type Run, type SandboxApproval, type SandboxStatus } from '../api';
+import { api, type AgentSession, type Channel, type FactoryEvent, type Issue, type Project, type Release, type Run, type SandboxApproval, type SandboxStatus } from '../api';
 
 /** `closed`: the server ended the channel for good (e.g. the chat was closed); it is not reopened. */
 export type ConnState = 'connecting' | 'live' | 'reconnecting' | 'closed';
@@ -168,6 +168,7 @@ export function useSessionStream(sessionId: string | null): SessionStream {
 // ---------------------------------------------------------------- global feed
 
 type IssueListener = (repo: string, issue: Issue) => void;
+type ProjectListener = (project: Project) => void;
 type SandboxApprovalListener = (repo: string, approval: SandboxApproval | null) => void;
 type SandboxesListener = (runId: string, change: 'created' | 'removed' | 'stopped' | 'prepared') => void;
 type UsageListener = () => void;
@@ -181,6 +182,8 @@ type FeedState = {
   reconnects: number;
   /** Registers a listener for `issue` frames; returns the unsubscribe function. Stable identity. */
   subscribeIssues: (fn: IssueListener) => () => void;
+  /** Registers a listener for `project` frames (a project created through Agern); returns the unsubscribe function. Stable identity. */
+  subscribeProjects: (fn: ProjectListener) => () => void;
   /** Registers a listener for `sandbox_approval` frames; returns the unsubscribe function. Stable identity. */
   subscribeSandboxApprovals: (fn: SandboxApprovalListener) => () => void;
   /** Registers a listener for `sandboxes` frames (admins only: a sandbox container came or went); returns the unsubscribe function. */
@@ -212,6 +215,7 @@ const FeedContext = createContext<FeedState>({
   conn: 'connecting',
   reconnects: 0,
   subscribeIssues: () => () => {},
+  subscribeProjects: () => () => {},
   subscribeSandboxApprovals: () => () => {},
   subscribeSandboxes: () => () => {},
   subscribeUsage: () => () => {},
@@ -241,6 +245,13 @@ export function FeedProvider({ enabled, children }: { enabled: boolean; children
     issueListeners.current.add(fn);
     return () => {
       issueListeners.current.delete(fn);
+    };
+  }, []);
+  const projectListeners = useRef(new Set<ProjectListener>());
+  const subscribeProjects = useCallback((fn: ProjectListener) => {
+    projectListeners.current.add(fn);
+    return () => {
+      projectListeners.current.delete(fn);
     };
   }, []);
   const approvalListeners = useRef(new Set<SandboxApprovalListener>());
@@ -317,6 +328,10 @@ export function FeedProvider({ enabled, children }: { enabled: boolean; children
             for (const fn of issueListeners.current) fn(f.repo, f.issue);
             return;
           }
+          if (f.type === 'project') {
+            for (const fn of projectListeners.current) fn(f.project);
+            return;
+          }
           if (f.type === 'sandbox_approval') {
             for (const fn of approvalListeners.current) fn(f.repo, f.approval);
             return;
@@ -358,6 +373,7 @@ export function FeedProvider({ enabled, children }: { enabled: boolean; children
       conn,
       reconnects,
       subscribeIssues,
+      subscribeProjects,
       subscribeSandboxApprovals,
       subscribeSandboxes,
       subscribeUsage,
@@ -370,7 +386,7 @@ export function FeedProvider({ enabled, children }: { enabled: boolean; children
       releaseMark,
       releaseSeen: store.current.releaseSeen,
     }),
-    [version, conn, reconnects, subscribeIssues, subscribeSandboxApprovals, subscribeSandboxes, subscribeUsage, markSessionClosed, noteReleases, markReleaseDeleted, releaseMark],
+    [version, conn, reconnects, subscribeIssues, subscribeProjects, subscribeSandboxApprovals, subscribeSandboxes, subscribeUsage, markSessionClosed, noteReleases, markReleaseDeleted, releaseMark],
   );
   return createElement(FeedContext.Provider, { value }, children);
 }
@@ -392,6 +408,14 @@ export function useIssueFeed(repo: string, onIssue: (issue: Issue) => void) {
       }),
     [repo, subscribeIssues],
   );
+}
+
+/** Calls `onProject` for every project created through Agern while mounted. The latest callback is always used. */
+export function useProjectFeed(onProject: (project: Project) => void) {
+  const { subscribeProjects } = useFeed();
+  const cb = useRef(onProject);
+  cb.current = onProject;
+  useEffect(() => subscribeProjects((p) => cb.current(p)), [subscribeProjects]);
 }
 
 /** Calls `onChange` whenever an admin approves or revokes `repo`'s sandbox definition while mounted. */

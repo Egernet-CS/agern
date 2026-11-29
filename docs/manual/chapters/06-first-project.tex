@@ -1,8 +1,8 @@
 \chapter{Your first project}\label{ch:project}
 
-\emph{You want to find your way around a project: its issues, its chat and what its agents are
-doing.} This chapter is a tour of the projects page and of a project's page, on a desktop and on a
-phone.
+\emph{You want to find your way around a project, or start a new one: its issues, its chat and what
+its agents are doing.} This chapter is a tour of the projects page, of creating a project and of a
+project's page, on a desktop and on a phone.
 
 \section{The projects overview}\label{sec:projects}
 
@@ -20,6 +20,37 @@ phone.
 On a phone the cards are stacked in one column (figure~\ref{fig:projects-phone}).
 
 \phoneshot{06-projects-phone}{The projects overview on a phone.}{projects-phone}
+
+\section{Creating a project}\label{sec:new-project}
+
+A project is a repository in the organization. You can create one without leaving Agern; it is
+created with your own GitHub token.
+
+\begin{enumerate}
+  \item On the projects overview, choose \ui{New project} next to the filter
+    (figure~\ref{fig:new-project}). When you see no projects at all, the button is also in the
+    middle of the page.
+  \item Type a \ui{Name}: letters, digits, \texttt{-}, \texttt{\_} and \texttt{.}, at most 100
+    characters. A name that already exists is refused at once. Add a \ui{Description} if you like.
+  \item Choose the \ui{Visibility}: \ui{private} (the default), \ui{internal} when your organization
+    offers it, or \ui{public}.
+  \item Leave \ui{Add a README} on, and choose a \ui{.gitignore} and a \ui{License} if you want them.
+    Or choose a \ui{Template} to start from one of the organization's template repositories instead.
+    A repository without any of these has no branch yet, and agents cannot work in it until it has
+    a first commit.
+  \item Choose \ui{Create project}. You land on the new project's page, ready to chat and to create
+    issues. Everyone else who can see the repository finds it in their projects overview at once.
+\end{enumerate}
+
+\screenshot{53-new-project-desktop}{Creating a project.}{new-project}
+
+GitHub decides whether you may create repositories in the organization; Agern never uses another
+token for it. If GitHub refuses, Agern says why. Most often an organization owner has to allow
+members to create repositories (in the organization's settings under \ui{Member privileges}), or
+create the repository for you. A classic token needs the \texttt{repo} scope; a fine-grained token
+needs the organization as its resource owner, access to all repositories and the
+\ui{Administration} permission (read and write). Agern only creates repositories: it never renames
+or deletes them.
 
 \section{Project icons}\label{sec:icons}
 

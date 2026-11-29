@@ -13,6 +13,8 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhRepo
 import dk.egernet.factory.github.GitHubException
+import dk.egernet.factory.agent.REPO_NAME_RE
+import io.ktor.http.HttpStatusCode
 import dk.egernet.factory.pipeline.Orchestrator
 import dk.egernet.factory.workspace.WorkspaceState
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +44,7 @@ class FactoryService(
 ) {
     private val org get() = cfg.githubOrg
 
-    private suspend fun <T> gh(block: () -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> gh(block: () -> T): T = githubCall {
         try {
             block()
         } catch (e: GitHubException) {
@@ -52,6 +54,16 @@ class FactoryService(
                 422 -> throw unprocessable(e.message ?: "GitHub rejected the request")
                 else -> throw ApiException(io.ktor.http.HttpStatusCode.BadGateway, "github_error", e.message ?: "GitHub error")
             }
+        }
+    }
+
+    /**
+     * Runs a blocking GitHub [block] on the IO dispatcher and maps a network error or timeout to 502
+     * `github_unreachable`; a [GitHubException] passes through unchanged (callers map it).
+     */
+    private suspend fun <T> githubCall(block: () -> T): T = withContext(Dispatchers.IO) {
+        try {
+            block()
         } catch (e: java.nio.file.FileSystemException) {
             throw e
         } catch (e: java.io.FileNotFoundException) {
@@ -133,6 +145,113 @@ class FactoryService(
             }
         }
         return projectWithIcon(r).copy(workspace = ws)
+    }
+
+    /** A list GitHub gives everyone alike (gitignore templates, licenses), and when it was read. */
+    private class CachedList<T>(val value: List<T>, val fetchedAt: Long)
+    @Volatile private var gitignoreCache: CachedList<String>? = null
+    @Volatile private var licenseCache: CachedList<LicenseDto>? = null
+
+    /**
+     * [cached] when younger than 24 h, else [fetch]ed and kept; a failed fetch answers an empty list and is not kept,
+     * so the options never fail because of these lists.
+     */
+    private fun <T> listCached(cached: CachedList<T>?, keep: (CachedList<T>) -> Unit, fetch: () -> List<T>): List<T> {
+        val now = System.currentTimeMillis()
+        if (cached != null && now - cached.fetchedAt < OPTION_LISTS_TTL_MILLIS) return cached.value
+        return try {
+            fetch().also { keep(CachedList(it, now)) }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * `GET /api/project-options` (docs/ARCHITECTURE.md §8 "New project"): what the "New project" dialog offers [user].
+     * The organization's repositories are listed with [user]'s own token, so nothing they cannot see is revealed.
+     */
+    suspend fun newProjectOptions(user: UserRecord): NewProjectOptionsDto {
+        val client = access.requireClient(user)
+        val repos = gh { client.listOrgRepos(org) }
+        val internal = repos.any { it.visibility == "internal" } ||
+            withContext(Dispatchers.IO) { runCatching { client.orgAllowsInternal(org) }.getOrDefault(false) }
+        val gitignore = withContext(Dispatchers.IO) { listCached(gitignoreCache, { gitignoreCache = it }) { client.gitignoreTemplates() } }
+        val licenses = withContext(Dispatchers.IO) {
+            listCached(licenseCache, { licenseCache = it }) { client.licenses().map { LicenseDto(it.key, it.name) } }
+        }
+        return NewProjectOptionsDto(
+            org = org,
+            visibilities = if (internal) listOf("private", "internal", "public") else listOf("private", "public"),
+            gitignoreTemplates = gitignore,
+            licenses = licenses,
+            templates = repos.filter { it.isTemplate && !it.archived }.sortedBy { it.name.lowercase() }
+                .map { ProjectTemplateDto(it.name, it.description, it.private) },
+            existingNames = repos.map { it.name },
+        )
+    }
+
+    /** A project created by [createProject], and the detail of its audit row. */
+    class CreatedProject(val project: ProjectDto, val auditDetail: String)
+
+    /**
+     * `POST /api/projects` (docs/ARCHITECTURE.md §8 "New project"): creates a repository in the organization with
+     * [user]'s own GitHub token, never another one; GitHub decides whether they may. Everything is validated before
+     * any GitHub call; refusals are mapped by [repoCreateFailure]. On success the creator's visibility cache knows the
+     * repository at once and a `project` feed frame announces it. Agern only creates repositories.
+     */
+    suspend fun createProject(user: UserRecord, req: CreateProjectReq): CreatedProject {
+        val client = access.requireClient(user)
+        val name = req.name
+        if (!validNewRepoName(name)) throw unprocessable(INVALID_REPO_NAME, "invalid_repo_name")
+        val description = req.description?.trim()?.takeIf { it.isNotEmpty() }
+        if (description != null && (description.length > 350 || description.any { it.isISOControl() })) {
+            throw badRequest("The description must be one line of at most 350 characters.")
+        }
+        val visibility = req.visibility
+        if (visibility !in VISIBILITIES) throw badRequest("visibility must be private, internal or public")
+        val gitignore = req.gitignore?.takeIf { it.isNotEmpty() }
+        if (gitignore != null && !GITIGNORE_RE.matches(gitignore)) throw badRequest("Invalid .gitignore template")
+        val license = req.license?.takeIf { it.isNotEmpty() }
+        if (license != null && !LICENSE_RE.matches(license)) throw badRequest("Invalid license")
+        val template = req.template?.takeIf { it.isNotEmpty() }
+        if (template != null) {
+            val notFound = unprocessable("'$template' is not a template repository you can read in $org.", "template_not_found")
+            if (!REPO_NAME_RE.matches(template) || template == "." || template == "..") throw notFound
+            if (visibility == "internal") {
+                throw unprocessable("A repository created from a template can be private or public, not internal.", "visibility_not_allowed")
+            }
+            if (gitignore != null || license != null) {
+                throw badRequest("A repository created from a template takes its files from the template: no .gitignore or license.")
+            }
+            val t = githubCall { access.visibleRepo(user, template) }
+            if (t == null || !t.isTemplate) throw notFound
+        }
+
+        val created = try {
+            githubCall {
+                if (template != null) client.createRepoFromTemplate(org, template, name, description, visibility != "public")
+                else client.createOrgRepo(org, name, description, visibility, req.readme, gitignore, license)
+            }
+        } catch (e: GitHubException) {
+            val scopeMissing = (e.status == 403 || e.status == 404) && withContext(Dispatchers.IO) { scopeMissing(client, visibility) }
+            throw repoCreateFailure(e, org, name, visibility, scopeMissing)
+        }
+        access.forgetRepo(created.name)
+        access.remember(user, listOf(created))
+        val dto = projectWithIcon(created).copy(workspace = null)
+        bus.emitFeed(FeedItem.Project(dto))
+        val shown = created.visibility ?: if (!created.private) "public" else if (visibility == "internal") "internal" else "private"
+        return CreatedProject(dto, "$org/${created.name} ($shown${template?.let { ", from template $it" } ?: ""})")
+    }
+
+    /**
+     * Whether [client]'s token is a classic token without the scope creating a [visibility] repository needs (`repo`,
+     * or `public_repo` for a public one), read fresh. A failed read counts as "not missing".
+     */
+    private fun scopeMissing(client: dk.egernet.factory.github.GitHubClient, visibility: String): Boolean {
+        val scopes = runCatching { client.currentUser().scopes }.getOrNull() ?: return false
+        if ("repo" in scopes) return false
+        return !(visibility == "public" && "public_repo" in scopes)
     }
 
     /**
@@ -758,5 +877,73 @@ class FactoryService(
             |To steer a running spec-writer or builder, select it on the run page and type below its transcript,
             |or ask the chat agent to pass a message on (it uses the factory_send_to_agent tool).
         """.trimMargin()
+    }
+}
+
+/** How long the gitignore template and license lists of `GET /api/project-options` are kept. */
+private const val OPTION_LISTS_TTL_MILLIS = 24 * 60 * 60 * 1000L
+private val VISIBILITIES = setOf("private", "internal", "public")
+private val GITIGNORE_RE = Regex("^[A-Za-z0-9+#._ -]{1,100}$")
+private val LICENSE_RE = Regex("^[A-Za-z0-9.+-]{1,50}$")
+
+/** The message of 422 `invalid_repo_name`. */
+internal const val INVALID_REPO_NAME =
+    "A repository name may contain letters, digits, '-', '_' and '.', be at most 100 characters, and not be '.', '..' or end in '.git'."
+
+/** Whether [name] is a valid name for a new repository: [REPO_NAME_RE], not `.`/`..`, not ending in `.git`. */
+internal fun validNewRepoName(name: String): Boolean =
+    REPO_NAME_RE.matches(name) && name != "." && name != ".." && !name.endsWith(".git", ignoreCase = true)
+
+private val GITHUB_FAILED_PREFIX = Regex("^GitHub .{1,80}? failed: \\d{3}\\s*")
+private val VISIBILITY_WORDS = listOf("visibility", "internal repositor", "public repositor", "private repositor")
+
+/**
+ * GitHub's text of a refusal for the user: the top-level message (without the client's `GitHub <what> failed: <status>`
+ * prefix) and the `errors[]` texts, scrubbed and at most 300 characters; null when there is none.
+ */
+internal fun githubText(e: GitHubException, org: String): String? {
+    val message = e.message?.replace(GITHUB_FAILED_PREFIX, "")?.trim()?.takeIf { it.isNotEmpty() }
+    val all = (listOfNotNull(message) + e.details).distinct().joinToString("; ")
+    if (all.isBlank()) return null
+    return dk.egernet.factory.github.GitHubHealth.scrub(all, org).take(300).takeIf { it.isNotBlank() }
+}
+
+/**
+ * Maps GitHub's refusal to create repository [name] with [visibility] in [org] to the API error the user sees
+ * (docs/ARCHITECTURE.md §8 "New project"). [scopeMissing]: the token is classic and lacks the scope this needs.
+ */
+internal fun repoCreateFailure(e: GitHubException, org: String, name: String, visibility: String, scopeMissing: Boolean): ApiException {
+    val text = githubText(e, org)
+    val haystack = ((e.message ?: "") + " " + e.details.joinToString(" ")).lowercase()
+    val status = e.status
+    fun withText(msg: String) = if (text != null) "$msg (GitHub: $text)" else msg
+    return when {
+        status >= 500 -> ApiException(HttpStatusCode.BadGateway, "github_error", e.message ?: "GitHub failed")
+        (status == 403 || status == 429) && "rate limit" in haystack ->
+            ApiException(HttpStatusCode.BadGateway, "github_error", e.message ?: "GitHub's rate limit was reached")
+        status == 401 -> unprocessable("GitHub rejected your token", "github_token_invalid")
+        status == 422 && "already exists" in haystack ->
+            conflict("A repository called '$name' already exists in $org. Choose another name.", "repo_name_taken")
+        status == 422 && e.details.any { it.startsWith("name:", ignoreCase = true) } ->
+            unprocessable(withText(INVALID_REPO_NAME), "invalid_repo_name")
+        (status == 422 || status == 403) && VISIBILITY_WORDS.any { it in haystack } -> ApiException(
+            HttpStatusCode.Forbidden, "visibility_not_allowed",
+            withText("$org does not allow you to create $visibility repositories. Choose another visibility or ask an organization owner."),
+        )
+        (status == 403 || status == 404) && scopeMissing -> ApiException(
+            HttpStatusCode.Forbidden, "github_scope_missing",
+            "Your GitHub token lacks the `repo` scope, which creating a repository needs. Replace it in Settings with a classic token that has `repo`.",
+        )
+        status == 403 || status == 404 -> ApiException(
+            HttpStatusCode.Forbidden, "repo_create_forbidden",
+            withText(
+                "GitHub did not let you create a repository in $org. Ask an organization owner to allow members to create " +
+                    "repositories (Organization settings › Member privileges › Repository creation) or to create it for you. " +
+                    "A fine-grained token needs the organization as resource owner, access to all repositories and the " +
+                    "Administration permission (read and write).",
+            ),
+        )
+        status == 422 -> unprocessable("GitHub rejected the repository: ${text ?: "no reason given"}", "repo_create_rejected")
+        else -> ApiException(HttpStatusCode.BadGateway, "github_error", e.message ?: "GitHub error")
     }
 }
