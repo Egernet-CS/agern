@@ -472,10 +472,12 @@ class TestWorld(
     )
 
     init {
-        // The fake GitHub has no checks: without this, every run would wait out the settle period before it merges.
-        // Tests of the checks before a merge set their own values; release tests set the release merger's period.
+        // The fake GitHub has no checks: without this, every run would wait out the settle period before it merges, and
+        // every release approval would wait for checks to appear (docs/ARCHITECTURE.md §6 "Approved, waiting for checks").
+        // Tests of the checks before a merge, and of the settle period, set their own values.
         services.orchestrator.checksSettleSeconds = 0
         services.orchestrator.checksPollMillis = 50
+        services.releaseMerger.checksSettleSeconds = 0
     }
 
     /** Puts `.agern/sandbox.yml` on the default branch (GitHub API and git alike); null removes it. */

@@ -6,7 +6,13 @@ import dk.egernet.factory.ReleaseDto
 import dk.egernet.factory.ReleaseIssueDto
 import dk.egernet.factory.ReleaseIssueState
 import dk.egernet.factory.ReleaseRepoDto
+import dk.egernet.factory.ReleaseApprovalDto
 import dk.egernet.factory.ReleaseChecksDto
+import dk.egernet.factory.ReleaseChecksInfo
+import dk.egernet.factory.ReleaseEventDto
+import dk.egernet.factory.ReleaseGateDto
+import dk.egernet.factory.ReleaseGateState
+import dk.egernet.factory.AppJson
 import dk.egernet.factory.ReleaseChecksState
 import dk.egernet.factory.ReleaseMergeState
 import dk.egernet.factory.ReleaseMode
@@ -51,9 +57,32 @@ data class ReleaseRepoRecord(
     val mergeState: String = ReleaseMergeState.UNKNOWN, val mergeMethod: String? = null,
     val checksState: String = ReleaseChecksState.UNKNOWN, val checksSha: String? = null, val checksDetail: String? = null,
     val checksFailureSha: String? = null, val mergedAt: Instant? = null, val mergeSha: String? = null,
+    val checksInfo: ReleaseChecksInfo? = null,
 ) {
     val merged: Boolean get() = mergedAt != null
 }
+
+/** One entry of a release's approval history ([ReleaseEventDto]). */
+data class ReleaseEventRecord(val at: Instant, val kind: String, val actor: String?, val text: String)
+
+/** The stored checks of one unmerged, open release pull request, as [ReleaseRecord.gate] judges them. */
+data class GateSlot(
+    val repo: String, val member: Boolean, val prNumber: Int, val target: String?, val state: String, val detail: String?,
+    val sha: String?, val info: ReleaseChecksInfo?,
+) {
+    /** "#n", or "repo#n" for a member repository. */
+    val ref: String get() = if (member) "$repo#$prNumber" else "#$prNumber"
+}
+
+private fun ReleaseChecksInfo?.encode(): JsonbParam? =
+    this?.let { JsonbParam(AppJson.encodeToString(ReleaseChecksInfo.serializer(), it)) }
+
+private fun decodeInfo(json: String?): ReleaseChecksInfo? =
+    json?.let { runCatching { AppJson.decodeFromString(ReleaseChecksInfo.serializer(), it) }.getOrNull() }
+
+private fun checksDto(state: String, detail: String?, sha: String?, info: ReleaseChecksInfo?) = ReleaseChecksDto(
+    state, detail, sha, passed = info?.passed ?: 0, total = info?.total ?: 0, items = info?.items.orEmpty(), ruleBlockers = info?.ruleBlockers.orEmpty(),
+)
 
 data class ReleaseRecord(
     val id: UUID, val repo: String, val name: String, val description: String, val status: String,
@@ -90,6 +119,15 @@ data class ReleaseRecord(
     val migrationConflict: Boolean = false,
     /** The latest run that brought the release up to date (docs/ARCHITECTURE.md §6 "Bringing a release up to date"). */
     val sync: RunRecord? = null,
+    /** What the project repository's checks add up to besides their state. */
+    val checksInfo: ReleaseChecksInfo? = null,
+    /** The owner's approval that waits for the checks (docs/ARCHITECTURE.md §6 "Releasing"): who, when, for which head. */
+    val approvedById: UUID? = null, val approvedByUsername: String? = null, val approvedByDisplayName: String? = null,
+    val approvedAt: Instant? = null, val approvedKey: String? = null,
+    /** The head key GitHub last refused to merge because of its required checks, and when (§6 "GitHub refuses the merge"). */
+    val mergeBlockedKey: String? = null, val mergeBlockedAt: Instant? = null,
+    /** The approval history, newest first (only [ReleaseStore.get] loads it). */
+    val events: List<ReleaseEventRecord> = emptyList(),
 ) {
     val automatic: Boolean get() = mode == ReleaseMode.AUTOMATIC
 
@@ -132,6 +170,97 @@ data class ReleaseRecord(
     val syncNeeded: Boolean
         get() = status == ReleaseStatus.READY && !multiRepo && branch != null &&
             (mergeState == ReleaseMergeState.CONFLICT || (behindBy ?: 0) > 0 || migrationConflict)
+
+    /**
+     * The release pull requests that are not merged yet, each with its stored checks; null when one of them is not open
+     * (no pull request), or there is none.
+     */
+    val gateSlots: List<GateSlot>?
+        get() {
+            val members = touchedRepos.filter { !it.merged }.map {
+                GateSlot(it.repo, true, it.prNumber ?: return null, it.baseBranch, it.checksState, it.checksDetail, it.checksSha, it.checksInfo)
+            }
+            val project = if (projectTouched && prMergedAt == null) {
+                listOf(GateSlot(repo, false, prNumber ?: return null, targetBranch, checksState, checksDetail, checksSha, checksInfo))
+            } else emptyList()
+            return (members + project).takeIf { it.isNotEmpty() }
+        }
+
+    /**
+     * The head key an approval holds for: the head commit of the release pull request, or for a release of several
+     * repositories the SHA-256 over the sorted `<repo>:<head>` of its unmerged pull requests. Null when not known.
+     */
+    val headKey: String?
+        get() {
+            val slots = gateSlots ?: return null
+            if (slots.any { it.sha == null }) return null
+            if (!multiRepo) return slots.single().sha
+            val text = slots.map { "${it.repo}:${it.sha}" }.sorted().joinToString("\n")
+            return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+        }
+
+    /** The approval waits for checks and holds (a pending approval). */
+    val approvalPending: Boolean get() = approvedAt != null && status == ReleaseStatus.READY
+
+    /**
+     * The gate of a `ready`, complete release (docs/ARCHITECTURE.md §6 "Releasing"), from the stored checks of every
+     * unmerged release pull request: `blocked` by a rule blocker or failed or unreadable checks, else `waiting` for
+     * pending checks (or a head GitHub refused for its required checks, unless [ignoreMergeBlock]), else `clear`. Null
+     * unless ready, complete and every unmerged release pull request is open.
+     */
+    fun gate(ignoreMergeBlock: Boolean = false): ReleaseGateDto? {
+        if (status != ReleaseStatus.READY || !complete) return null
+        val slots = gateSlots ?: return null
+        val passed = slots.sumOf { it.info?.passed ?: 0 }
+        val total = slots.sumOf { it.info?.total ?: 0 }
+        var reason: String? = null
+        var blocked = false
+        var blockedByRules = false
+        var waiting = false
+        var waitingByRules = false
+        for (s in slots) {
+            val target = s.target ?: "the default branch"
+            val items = s.info?.items.orEmpty()
+            val ruleBlocker = s.info?.ruleBlockers.orEmpty().firstOrNull()
+            when {
+                ruleBlocker != null -> {
+                    blocked = true
+                    blockedByRules = true
+                    if (reason == null) reason = ruleBlocker
+                }
+                s.state == ReleaseChecksState.FAILED -> {
+                    blocked = true
+                    val failed = items.filter { it.state == "failed" }
+                    val required = failed.any { it.required }
+                    if (required) blockedByRules = true
+                    if (reason == null) {
+                        val names = failed.joinToString(", ") { it.name + (it.conclusion?.let { c -> " ($c)" } ?: "") }
+                            .ifEmpty { s.detail?.removePrefix("Failed: ") ?: "unknown" }
+                        reason = if (required) {
+                            "Required checks failed on pull request ${s.ref}: $names. (required by the repository's rules on `$target`)"
+                        } else "Checks failed on pull request ${s.ref}: $names."
+                    }
+                }
+                s.state == ReleaseChecksState.UNKNOWN && s.detail != null -> {
+                    blocked = true
+                    if (reason == null) reason = "${s.detail.trimEnd('.')} (pull request ${s.ref})."
+                }
+                s.state == ReleaseChecksState.PENDING || s.state == ReleaseChecksState.AWAITING || s.state == ReleaseChecksState.UNKNOWN -> {
+                    waiting = true
+                    if (items.any { it.state == "pending" && (it.required || it.expected) }) waitingByRules = true
+                }
+            }
+        }
+        if (!ignoreMergeBlock && mergeBlockedKey != null && mergeBlockedKey == headKey) {
+            waiting = true
+            waitingByRules = true
+        }
+        return when {
+            blocked -> ReleaseGateDto(ReleaseGateState.BLOCKED, blockedByRules, passed, total, reason)
+            waiting -> ReleaseGateDto(ReleaseGateState.WAITING, waitingByRules, passed, total, null)
+            else -> ReleaseGateDto(ReleaseGateState.CLEAR, false, passed, total, null)
+        }
+    }
 
     /** [dk.egernet.factory.ReleaseSyncState] of the latest sync run, or null when there is none. */
     val syncState: String?
@@ -177,7 +306,7 @@ data class ReleaseRecord(
         releasedBy = if (releasedById != null && releasedByUsername != null) OwnerDto(releasedByUsername, releasedByDisplayName ?: releasedByUsername) else null,
         mergeCommit = mergeSha,
         mode = mode, releasedAutomatically = releasedAutomatically,
-        checks = if (prNumber != null || checksSha != null) ReleaseChecksDto(checksState, checksDetail, checksSha) else null,
+        checks = if (prNumber != null || checksSha != null) checksDto(checksState, checksDetail, checksSha, checksInfo) else null,
         repositories = repositoriesDto(),
         behindBy = behindBy, migrationConflict = migrationConflict, syncNeeded = syncNeeded,
         sync = sync?.let { s ->
@@ -186,6 +315,11 @@ data class ReleaseRecord(
                 s.syncPushedSha, s.error,
             )
         },
+        gate = gate(),
+        approval = if (approvalPending && approvedByUsername != null) {
+            ReleaseApprovalDto(OwnerDto(approvedByUsername, approvedByDisplayName ?: approvedByUsername), approvedAt!!.iso())
+        } else null,
+        history = events.take(ReleaseEventDto.MAX).map { ReleaseEventDto(it.at.iso(), it.kind, it.actor, it.text) },
     )
 
     /** [dk.egernet.factory.ReleaseDto.repositories]: empty unless multi-repository. */
@@ -203,7 +337,7 @@ data class ReleaseRecord(
                     else -> "none"
                 },
                 prNumber = m.prNumber, prUrl = m.prUrl, mergeState = m.mergeState, mergeMethod = m.mergeMethod,
-                checks = if (m.prNumber != null || m.checksSha != null) ReleaseChecksDto(m.checksState, m.checksDetail, m.checksSha) else null,
+                checks = if (m.prNumber != null || m.checksSha != null) checksDto(m.checksState, m.checksDetail, m.checksSha, m.checksInfo) else null,
                 mergedAt = m.mergedAt?.iso(), mergeCommit = m.mergeSha,
                 issues = merged.filter { it.targetRepo == m.repo }.map { it.number },
             )
@@ -217,7 +351,7 @@ data class ReleaseRecord(
                 else -> "none"
             },
             prNumber = prNumber, prUrl = prUrl, mergeState = mergeState, mergeMethod = mergeMethod,
-            checks = if (prNumber != null || checksSha != null) ReleaseChecksDto(checksState, checksDetail, checksSha) else null,
+            checks = if (prNumber != null || checksSha != null) checksDto(checksState, checksDetail, checksSha, checksInfo) else null,
             mergedAt = (prMergedAt ?: releasedAt?.takeIf { projectMerged })?.iso(), mergeCommit = mergeSha,
             issues = merged.filter { it.targetRepo == null }.map { it.number },
         )
@@ -250,8 +384,10 @@ class ReleaseStore(private val db: Db) {
     private val select = """SELECT r.*, u.username AS created_by_username, u.display_name AS created_by_display_name,
           o.username AS owner_username, o.display_name AS owner_display_name,
           fo.username AS start_failed_owner_username, fo.display_name AS start_failed_owner_display_name,
-          w.name AS waiting_for_name, rb.username AS released_by_username, rb.display_name AS released_by_display_name
+          w.name AS waiting_for_name, rb.username AS released_by_username, rb.display_name AS released_by_display_name,
+          ap.username AS approved_by_username, ap.display_name AS approved_by_display_name
         FROM releases r JOIN users u ON u.id = r.created_by
+        LEFT JOIN users ap ON ap.id = r.approved_by
         LEFT JOIN users o ON o.id = r.owner_id
         LEFT JOIN users rb ON rb.id = r.released_by
         LEFT JOIN users fo ON fo.id = r.start_failed_owner
@@ -284,6 +420,11 @@ class ReleaseStore(private val db: Db) {
         prMergedAt = rs.instantOrNull("pr_merged_at"), branchDeleted = rs.getBoolean("branch_deleted"),
         networkSince = rs.instantOrNull("network_since"), networkAttempts = rs.getInt("network_attempts"),
         behindBy = rs.intOrNull("behind_by"), migrationConflict = rs.getBoolean("migration_conflict"),
+        checksInfo = decodeInfo(rs.getString("checks_info")),
+        approvedById = rs.uuidOrNull("approved_by"), approvedByUsername = rs.getString("approved_by_username"),
+        approvedByDisplayName = rs.getString("approved_by_display_name"), approvedAt = rs.instantOrNull("approved_at"),
+        approvedKey = rs.getString("approved_key"), mergeBlockedKey = rs.getString("merge_blocked_key"),
+        mergeBlockedAt = rs.instantOrNull("merge_blocked_at"),
     )
 
     private fun mapRepo(rs: ResultSet) = ReleaseRepoRecord(
@@ -293,6 +434,7 @@ class ReleaseStore(private val db: Db) {
         mergeState = rs.getString("merge_state"), mergeMethod = rs.getString("merge_method"),
         checksState = rs.getString("checks_state"), checksSha = rs.getString("checks_sha"), checksDetail = rs.getString("checks_detail"),
         checksFailureSha = rs.getString("checks_failure_sha"), mergedAt = rs.instantOrNull("merged_at"), mergeSha = rs.getString("merge_sha"),
+        checksInfo = decodeInfo(rs.getString("checks_info")),
     )
 
     private fun reposOf(ids: List<UUID>): Map<UUID, List<ReleaseRepoRecord>> {
@@ -368,6 +510,40 @@ class ReleaseStore(private val db: Db) {
     }
 
     fun get(id: UUID): ReleaseRecord? = db.queryOne("$select WHERE r.id = ?", id, map = ::mapRow)?.let { withIssues(listOf(it)).first() }
+        ?.let { it.copy(events = events(id)) }
+
+    /** The approval history of release [id], newest first (at most [ReleaseEventDto.MAX]). */
+    fun events(id: UUID): List<ReleaseEventRecord> = db.query(
+        "SELECT at, kind, actor, text FROM release_events WHERE release_id = ? ORDER BY id DESC LIMIT ${ReleaseEventDto.MAX}", id,
+    ) { ReleaseEventRecord(it.instant("at"), it.getString("kind"), it.getString("actor"), it.getString("text")) }
+
+    /** Adds an entry to the approval history of release [id] ([at] null: now). [text] is capped at 2000 characters. */
+    fun addEvent(id: UUID, kind: String, actor: String?, text: String, at: Instant? = null) = db.update(
+        "INSERT INTO release_events(release_id, at, kind, actor, text) VALUES (?, COALESCE(CAST(? AS timestamptz), now()), ?, ?, ?)",
+        id, at, kind, actor, text.take(2000),
+    )
+
+    /** Records the approval of a `ready` release by [by] for head key [key]; false when it is not ready. */
+    fun setApproval(id: UUID, by: UUID, at: Instant, key: String): Boolean = db.update(
+        "UPDATE releases SET approved_by = ?, approved_at = ?, approved_key = ? WHERE id = ? AND status = 'ready'", by, at, key, id,
+    ) == 1
+
+    /** Clears a pending approval; true when there was one. */
+    fun clearApproval(id: UUID): Boolean = db.update(
+        "UPDATE releases SET approved_by = NULL, approved_at = NULL, approved_key = NULL WHERE id = ? AND approved_at IS NOT NULL", id,
+    ) == 1
+
+    /** GitHub refused to merge head key [key] because of its required checks, at [at]; null clears it. */
+    fun setMergeBlocked(id: UUID, key: String?, at: Instant?) =
+        db.update("UPDATE releases SET merge_blocked_key = ?, merge_blocked_at = ? WHERE id = ?", key, at, id)
+
+    /** Runs [change]; when it changed the release and an approval was pending, the history records that it ended ([text]). */
+    private fun endingApproval(id: UUID, text: String, change: () -> Boolean): Boolean {
+        val had = db.queryOne("SELECT approved_at FROM releases WHERE id = ?", id) { it.instantOrNull("approved_at") } != null
+        val changed = change()
+        if (changed && had) addEvent(id, dk.egernet.factory.ReleaseEventKind.APPROVAL_WITHDRAWN, null, text)
+        return changed
+    }
 
     /** Newest first. */
     fun list(repo: String): List<ReleaseRecord> =
@@ -438,11 +614,14 @@ class ReleaseStore(private val db: Db) {
     ) == 1
 
     /** `building`, `paused` or `ready` → `cancelled`. False otherwise. */
-    fun cancel(id: UUID): Boolean = db.update(
-        """UPDATE releases SET status = 'cancelled', ended_at = now(), pause_reason = NULL, pause_note = NULL, resume_at = NULL,
-             network_since = NULL, network_attempts = 0, behind_by = NULL, migration_conflict = false
-           WHERE id = ? AND status IN ('building', 'paused', 'ready')""", id,
-    ) == 1
+    fun cancel(id: UUID): Boolean = endingApproval(id, "The approval ended: the release was cancelled.") {
+        db.update(
+            """UPDATE releases SET status = 'cancelled', ended_at = now(), pause_reason = NULL, pause_note = NULL, resume_at = NULL,
+                 network_since = NULL, network_attempts = 0, behind_by = NULL, migration_conflict = false,
+                 approved_by = NULL, approved_at = NULL, approved_key = NULL
+               WHERE id = ? AND status IN ('building', 'paused', 'ready')""", id,
+        ) == 1
+    }
 
     /** A start failed transiently: the network streak began at [since] and has [attempts] failed starts. */
     fun noteNetworkFailure(id: UUID, since: Instant, attempts: Int) = db.update(
@@ -468,9 +647,12 @@ class ReleaseStore(private val db: Db) {
      * `release_already_building` when another release of the project holds it. False when the release is not ready.
      */
     fun reopen(id: UUID): Boolean = try {
-        db.update(
-            "UPDATE releases SET status = 'building', ready_at = NULL, behind_by = NULL, migration_conflict = false WHERE id = ? AND status = 'ready'", id,
-        ) == 1
+        endingApproval(id, "The approval ended: the release is building again.") {
+            db.update(
+                """UPDATE releases SET status = 'building', ready_at = NULL, behind_by = NULL, migration_conflict = false,
+                   approved_by = NULL, approved_at = NULL, approved_key = NULL WHERE id = ? AND status = 'ready'""", id,
+            ) == 1
+        }
     } catch (e: SQLException) {
         if (e.sqlState == "23505") throw slotTaken()
         throw e
@@ -486,11 +668,12 @@ class ReleaseStore(private val db: Db) {
     fun setPull(id: UUID, number: Int, url: String, bodySha: String, targetBranch: String, memberRepo: String? = null) =
         if (memberRepo == null) db.update(
             """UPDATE releases SET pr_number = ?, pr_url = ?, pr_body_sha = ?, target_branch = ?, merge_state = 'unknown',
-               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL WHERE id = ?""",
+               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL, checks_info = NULL,
+               merge_blocked_key = NULL, merge_blocked_at = NULL WHERE id = ?""",
             number, url, bodySha, targetBranch, id,
         ) else db.update(
             """UPDATE release_repos SET pr_number = ?, pr_url = ?, pr_body_sha = ?, merge_state = 'unknown',
-               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL
+               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL, checks_info = NULL
                WHERE release_id = ? AND repo = ?""",
             number, url, bodySha, id, memberRepo,
         )
@@ -498,11 +681,12 @@ class ReleaseStore(private val db: Db) {
     /** Forgets a release pull request that was closed on GitHub without being merged (the announcement is due again). */
     fun clearPull(id: UUID, memberRepo: String? = null) = if (memberRepo == null) db.update(
         """UPDATE releases SET pr_number = NULL, pr_url = NULL, pr_body_sha = NULL, merge_state = 'unknown', ready_announced = false,
-           checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL WHERE id = ?""", id,
+           checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL, checks_info = NULL,
+               merge_blocked_key = NULL, merge_blocked_at = NULL WHERE id = ?""", id,
     ) else db.tx { c ->
         c.prepare(
             """UPDATE release_repos SET pr_number = NULL, pr_url = NULL, pr_body_sha = NULL, merge_state = 'unknown',
-               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL
+               checks_state = 'unknown', checks_sha = NULL, checks_detail = NULL, checks_head_seen_at = NULL, checks_info = NULL
                WHERE release_id = ? AND repo = ?""", arrayOf<Any?>(id, memberRepo),
         ).use { it.executeUpdate() }
         c.prepare("UPDATE releases SET ready_announced = false WHERE id = ?", arrayOf<Any?>(id)).use { it.executeUpdate() }
@@ -522,13 +706,18 @@ class ReleaseStore(private val db: Db) {
 
     private fun slotArgs(id: UUID, memberRepo: String?): Array<Any?> = if (memberRepo == null) arrayOf(id) else arrayOf(id, memberRepo)
 
-    /** The checks on the pull request's head commit [sha] as last read; true when the state or detail changed. */
-    fun setChecks(id: UUID, state: String, sha: String?, detail: String?, memberRepo: String? = null): Boolean {
+    /**
+     * The checks on the pull request's head commit [sha] as last read, with what they add up to ([info]); true when the
+     * state, detail or info changed.
+     */
+    fun setChecks(id: UUID, state: String, sha: String?, detail: String?, memberRepo: String? = null, info: ReleaseChecksInfo? = null): Boolean {
         val (table, where) = slot(memberRepo)
+        val json = info.encode()
         return db.update(
-            """UPDATE $table SET checks_state = ?, checks_sha = ?, checks_detail = ? WHERE $where
-               AND (checks_state <> ? OR checks_sha IS DISTINCT FROM ? OR checks_detail IS DISTINCT FROM ?)""",
-            state, sha, detail, *slotArgs(id, memberRepo), state, sha, detail,
+            """UPDATE $table SET checks_state = ?, checks_sha = ?, checks_detail = ?, checks_info = CAST(? AS jsonb) WHERE $where
+               AND (checks_state <> ? OR checks_sha IS DISTINCT FROM ? OR checks_detail IS DISTINCT FROM ?
+                    OR checks_info IS DISTINCT FROM CAST(? AS jsonb))""",
+            state, sha, detail, json, *slotArgs(id, memberRepo), state, sha, detail, json,
         ) == 1
     }
 
@@ -637,7 +826,7 @@ class ReleaseStore(private val db: Db) {
         """UPDATE releases SET status = 'released', released_at = now(), ended_at = now(), released_by = CAST(? AS uuid),
            released_automatically = ?,
            merge_method = COALESCE(CAST(? AS text), merge_method), merge_sha = ?, merge_state = 'clean', notice = NULL, cleanup_pending = true,
-           behind_by = NULL, migration_conflict = false
+           behind_by = NULL, migration_conflict = false, approved_by = NULL, approved_at = NULL, approved_key = NULL
            WHERE id = ? AND status = 'ready'""",
         by, automatic, method, sha, id,
     ) == 1
@@ -655,7 +844,8 @@ class ReleaseStore(private val db: Db) {
      * the checks and pull requests of its member repositories count too.
      */
     fun periodicIds(): List<UUID> = db.query(
-        "SELECT id FROM releases r WHERE status = 'ready' AND (release_mode = 'automatic' OR checks_state IN ('pending', 'awaiting') " +
+        "SELECT id FROM releases r WHERE status = 'ready' AND (release_mode = 'automatic' OR approved_at IS NOT NULL " +
+            "OR checks_state IN ('pending', 'awaiting') " +
             "OR pr_number IS NOT NULL OR EXISTS (SELECT 1 FROM release_repos rr WHERE rr.release_id = r.id AND rr.merged_at IS NULL " +
             "AND (rr.pr_number IS NOT NULL OR rr.checks_state IN ('pending', 'awaiting')))) ORDER BY ready_at, id",
     ) { it.uuid("id") }

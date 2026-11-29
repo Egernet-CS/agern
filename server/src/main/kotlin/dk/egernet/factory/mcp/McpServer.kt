@@ -141,7 +141,8 @@ class McpServer(
         Tool("factory_approve_release", "Merge a release that is ready to release into the default branch (one commit per " +
             "issue), close its issues and delete its branch. Only the release's owner may do this. Call it only when the person " +
             "explicitly tells you to release that specific release. In a workspace this merges one pull request per touched " +
-            "repository, members first, then the workspace repository with its submodule pointers.",
+            "repository, members first, then the workspace repository with its submodule pointers. While checks on the release " +
+            "pull request are still running, the approval is recorded and Agern merges once they pass; failed checks refuse it.",
             schema(Triple("release", "string", "Release name or id"), required = listOf("release"))),
         Tool("factory_sandbox_info", "Whether this run has a sandbox (a container with the project's toolchain and services, " +
             "defined in .agern/sandbox.yml and approved by an admin) and, if not, why. When it has one: image, platforms (other " +

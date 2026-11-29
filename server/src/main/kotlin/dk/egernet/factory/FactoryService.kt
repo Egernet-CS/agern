@@ -765,6 +765,14 @@ class FactoryService(
 
         /** The reply to an approval (`/factory release approve`, `factory_approve_release`). */
         fun approvedReply(r: dk.egernet.factory.db.ReleaseRecord): String {
+            if (r.approvalPending) {
+                // Approved, waiting for checks (docs/ARCHITECTURE.md §6): the pull request whose checks it waits for.
+                val slots = r.gateSlots.orEmpty()
+                val s = slots.firstOrNull { it.state !in ReleaseChecksState.GREEN } ?: slots.firstOrNull()
+                val ref = s?.let { if (it.member) "${it.repo}#${it.prNumber}" else "#${it.prNumber}" } ?: "#${r.prNumber}"
+                return "Release \"${r.name}\" is approved and waits for checks on pull request $ref (${s?.detail ?: "checks pending"}); " +
+                    "Agern merges it when they pass."
+            }
             val closed = r.merged.size
             val target = r.targetBranch ?: "the default branch"
             val issues = "$closed issue${if (closed == 1) "" else "s"} closed."

@@ -470,4 +470,71 @@ class RunChecksTest {
             assertFailsWith<IllegalArgumentException> { Config.fromEnv(base + ("FACTORY_RUN_CHECKS_WAIT_MINUTES" to bad)) }
         }
     }
+    // ------------------------------------------------------------ GitHub's rules on the base branch (issue #145)
+
+    private fun requireOnMain(vararg checks: String) =
+        gh.setRules("demo-app", "main", dk.egernet.factory.github.GhBranchRules(checks.toSet()))
+
+    @Test
+    fun `a required check that has not reported keeps the approver's merge waiting, and it merges once it reports`() {
+        requireOnMain("ci/required")
+        val run = await(start(issue("Required by rules")).id, RunStatus.WAITING_FOR_CHECKS)
+        val checks = s.runs.toDto(run).checks!!
+        assertEquals("pending", checks.state)
+        assertTrue(checks.byRules)
+        assertEquals("main", checks.base)
+        assertEquals(listOf(RunCheckItemDto("ci/required", "pending", required = true, expected = true)), checks.items)
+        assertEquals(0, gh.mergeCallsOf(run.prNumber!!))
+        // Never merged anyway over the rules.
+        assertEquals(409 to "rules_block_merge", code { s.orchestrator.mergeAnyway(alice, run.id, checks.sha) })
+        gh.setStatus("demo-app", run.branch!!, "ci/required", "success")
+        val done = ended(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals(1, gh.mergeCallsOf(done.prNumber!!))
+    }
+
+    @Test
+    fun `the owner's approval of a needs_human run waits for a required check too`() {
+        requireOnMain("ci/required")
+        approverVerdict = "ESCALATE"
+        val run = ended(start(issue("Escalated, rules")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        val approved = runBlocking { s.orchestrator.approve(alice, run.id) }
+        assertEquals(RunStatus.WAITING_FOR_CHECKS, approved.status)
+        assertTrue(s.runs.toDto(approved).checks!!.byRules)
+        gh.setStatus("demo-app", run.branch!!, "ci/required", "success")
+        assertEquals(RunStatus.MERGED, ended(run.id).status)
+    }
+
+    @Test
+    fun `a 405 for required checks Agern could not read waits instead of needing a human`() {
+        requireOnMain("ci/required")
+        gh.rulesHidden = true
+        s.orchestrator.ruleRetryMillis = 60_000
+        val run = await(start(issue("Hidden rules")).id, RunStatus.WAITING_FOR_CHECKS)
+        val pr = run.prNumber!!
+        eventually("refused once") { gh.mergeCallsOf(pr) == 1 }
+        val checks = s.runs.toDto(s.runs.get(run.id)!!).checks!!
+        assertEquals("pending", checks.state)
+        assertTrue(checks.byRules)
+        assertEquals("GitHub's rules on `main` require 1 status checks; 1 have not succeeded yet (1 have not reported).", checks.detail)
+        Thread.sleep(200)
+        assertEquals(1, gh.mergeCallsOf(pr), "not tried again within the interval")
+        gh.setStatus("demo-app", run.branch!!, "ci/required", "success")
+        clock.advance(Duration.ofSeconds(61))
+        val done = ended(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals(2, gh.mergeCallsOf(pr))
+    }
+
+    @Test
+    fun `another rule violation is explained once, on one line, and needs a human`() {
+        gh.setRules("demo-app", "main", dk.egernet.factory.github.GhBranchRules(requiredApprovals = 1))
+        gh.rulesHidden = true
+        val run = ended(start(issue("Needs a review")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        val expected = "GitHub's rules on `main` require an approving review of pull request #${run.prNumber}. Ask a reviewer to approve it on GitHub, then approve again."
+        assertTrue(run.error!!.startsWith(expected), run.error)
+        assertFalse(run.error!!.contains("\n"), run.error)
+    }
 }

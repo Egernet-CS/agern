@@ -47,6 +47,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhPullInfo
 import dk.egernet.factory.github.ChecksSummary
+import dk.egernet.factory.github.MergeRefusal
 import dk.egernet.factory.github.GitHubClient
 import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.ReleaseChecksState
@@ -179,6 +180,15 @@ class Orchestrator(
 
     /** Pause between evaluations of the checks while a run is `waiting_for_checks` (tests shorten it). */
     @Volatile var checksPollMillis = 30_000L
+
+    /**
+     * After GitHub refused a run's merge because its required checks had not succeeded (rules Agern could not read), how
+     * long before the merge of that head is tried again (docs/ARCHITECTURE.md §6 "Checks before a merge"; tests shorten it).
+     */
+    @Volatile var ruleRetryMillis = 5 * 60_000L
+
+    /** Per run: the head commit GitHub last refused for its required checks, when, and the explained refusal. */
+    private val ruleRefusals = ConcurrentHashMap<UUID, Triple<String, java.time.Instant, String>>()
 
     /** How long a run waits for its checks before it needs a human (FACTORY_RUN_CHECKS_WAIT_MINUTES; tests shorten it). */
     @Volatile var checksWaitLimit: java.time.Duration = java.time.Duration.ofMinutes(cfg.runChecksWaitMinutes)
@@ -837,6 +847,13 @@ class Orchestrator(
             c == null || c.state !in BLOCKING_CHECKS
         ) {
             throw conflict("Run ${run.id} cannot be merged anyway: only a run whose checks blocked its merge can", "run_not_overridable")
+        }
+        if (c.byRules) {
+            // Never over GitHub's rules (docs/ARCHITECTURE.md §6 "Checks before a merge", "Merge anyway").
+            throw conflict(
+                "GitHub's rules on `${c.base ?: run.baseBranch ?: "the base branch"}` require checks that have not passed; Agern cannot merge over them.",
+                "rules_block_merge",
+            )
         }
         if (c.sha != headSha) {
             throw conflict(
@@ -3468,9 +3485,23 @@ class Orchestrator(
             }
             read = null
             val sha = info.head.sha
-            val ev = evaluateChecks(run, client, sha)
-            val checks = recordChecks(runId, ev.summary, sha)
+            // The rules of the pull request's base branch (docs/ARCHITECTURE.md §6 "Checks").
+            val base = info.base.ref.takeIf { it.isNotEmpty() } ?: run.baseBranch
+                ?: runCatching { client.getRepo(org, prRepo(run))?.defaultBranch }.getOrNull() ?: "main"
+            val ev = evaluateChecks(run, client, sha, base, pr)
+            // GitHub refused this head for its required checks a moment ago: wait before trying it again.
+            val refusedAt = ruleRefusals[run.id]?.takeIf { it.first == sha && now().isBefore(it.second.plusMillis(ruleRetryMillis)) }
+            if (refusedAt != null && ev.summary.state in ReleaseChecksState.GREEN && ev.summary.ruleBlockers.isEmpty()) {
+                recordChecks(runId, ev.summary.copy(state = ReleaseChecksState.PENDING, detail = refusedAt.third), sha, base, byRules = true)
+                return MergeStep.Wait
+            }
+            val checks = recordChecks(runId, ev.summary, sha, base)
             when {
+                ev.summary.ruleBlockers.isNotEmpty() -> {
+                    runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
+                    needsHuman(run, owner, "${ev.summary.ruleBlockers.first()} Agern did not merge pull request ${prRef(run, pr)}.")
+                    return MergeStep.Done
+                }
                 ev.summary.state in ReleaseChecksState.GREEN -> {
                     try {
                         client.squashMerge(org, prRepo(run), pr, prTitle(run, run.issueTitle), expectedHeadSha = sha)
@@ -3481,11 +3512,20 @@ class Orchestrator(
                             continue
                         }
                         if (rethrowTransient && Transient.isTransient(e)) throw e
+                        val c = MergeRefusal.classify(e.message, base, prRef(run, pr))
+                        if (c.kind == MergeRefusal.Kind.REQUIRED_CHECKS) {
+                            // Rules Agern could not read (e.g. classic branch protection): wait for the checks, not a human.
+                            log.info("Run {}: GitHub refused the merge of {} for its required checks; waiting", run.id, sha.take(7))
+                            ruleRefusals[run.id] = Triple(sha, now(), c.text)
+                            recordChecks(runId, ev.summary.copy(state = ReleaseChecksState.PENDING, detail = c.text), sha, base, byRules = true)
+                            return MergeStep.Wait
+                        }
                         return refused(run, owner, pr, e, auto)
                     } catch (e: Exception) {
                         if (rethrowTransient && Transient.isTransient(e)) throw e
                         return refused(run, owner, pr, e, auto)
                     }
+                    ruleRefusals.remove(run.id)
                     afterMerge(run, client, pr, approvalText(runId))
                     return MergeStep.Done
                 }
@@ -3596,12 +3636,23 @@ class Orchestrator(
      * The checks on [sha] of the run's pull request, with the rules of releases ([ChecksSummary.read]): "no checks" is
      * `awaiting` until the head has been known for [checksSettleSeconds]. Blocking; never throws.
      */
-    private fun evaluateChecks(run: RunRecord, client: GitHubClient, sha: String): Evaluated {
+    private fun evaluateChecks(run: RunRecord, client: GitHubClient, sha: String, base: String, pr: Int): Evaluated {
         val now = now()
         val seen = runs.headSeenAt(run.id, sha, now)
         val summary = try {
-            ChecksSummary.read(client, org, prRepo(run), sha) { e ->
+            ChecksSummary.read(
+                client, org, prRepo(run), sha, base = base, pr = pr, prRef = prRef(run, pr),
+                onRulesError = { e -> log.info("Run {}: the rules of {} could not be read, judging without them: {}", run.id, base, e.message) },
+            ) { e ->
                 log.info("Run {}: workflow runs of {} could not be read, judging statuses and check runs only: {}", run.id, sha.take(7), e.message)
+            }.let { s ->
+                // Agern squash-merges a run's pull request: rules that do not allow it block the merge.
+                if (s.rules?.allows("squash") == false) {
+                    s.copy(
+                        ruleBlockers = s.ruleBlockers + ("GitHub's rules on `$base` do not allow squash merging, which is how Agern merges a run's " +
+                            "pull request. ${ChecksSummary.byRulesOn(base)}"),
+                    )
+                } else s
             }
         } catch (e: GitHubException) {
             val msg = e.message ?: "GitHub answered ${e.status}"
@@ -3615,9 +3666,9 @@ class Orchestrator(
         val settled = seen.plusSeconds(checksSettleSeconds)
         if (summary.state == ReleaseChecksState.NONE && now.isBefore(settled)) {
             return Evaluated(
-                ChecksSummary(
-                    ReleaseChecksState.AWAITING,
-                    "No checks yet; waiting for them to appear until ${settled.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)} " +
+                summary.copy(
+                    state = ReleaseChecksState.AWAITING,
+                    detail = "No checks yet; waiting for them to appear until ${settled.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)} " +
                         "(after that, no checks counts as green)",
                 ),
             )
@@ -3625,14 +3676,17 @@ class Orchestrator(
         return Evaluated(summary)
     }
 
-    /** Stores [summary] for [sha] on the run and publishes it when its state, commit or detail changed. Returns it. */
-    private fun recordChecks(runId: UUID, summary: ChecksSummary, sha: String): RunChecksDto {
-        val items = (summary.failing.map { RunCheckItemDto(it.name.take(200), "failed", it.conclusion, safeUrl(it.url)) } +
-            summary.pending.map { RunCheckItemDto(it.name.take(200), "pending", null, safeUrl(it.url)) }).take(RunChecksDto.MAX_ITEMS)
-        val dto = RunChecksDto(summary.state, sha, summary.detail, items)
+    /**
+     * Stores [summary] for [sha] on the run and publishes it when its state, commit, detail, items or rules changed.
+     * Returns it. [byRules]: GitHub's rules on [base] enforce these checks even when the summary does not say so (a refusal).
+     */
+    private fun recordChecks(runId: UUID, summary: ChecksSummary, sha: String, base: String? = null, byRules: Boolean = false): RunChecksDto {
+        val items = (summary.failing.map { RunCheckItemDto(it.name.take(200), "failed", it.conclusion, safeUrl(it.url), it.required, it.expected) } +
+            summary.pending.map { RunCheckItemDto(it.name.take(200), "pending", null, safeUrl(it.url), it.required, it.expected) }).take(RunChecksDto.MAX_ITEMS)
+        val dto = RunChecksDto(summary.state, sha, summary.detail.take(500), items, byRules = byRules || summary.byRules, base = base)
         val before = runs.get(runId)?.checks
         if (before == null || before.state != dto.state || before.sha != dto.sha || before.detail != dto.detail ||
-            before.items != dto.items || before.overriddenBy != null
+            before.items != dto.items || before.overriddenBy != null || before.byRules != dto.byRules || before.base != dto.base
         ) {
             runs.setChecks(runId, dto)
             publish(runId)
@@ -3651,7 +3705,10 @@ class Orchestrator(
     private fun checksFailed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int, summary: ChecksSummary, checks: RunChecksDto) {
         val incomplete = summary.failing.any { it.conclusion in ChecksSummary.INCOMPLETE_CONCLUSIONS }
         val reason = "Checks failed on `${checks.sha.take(7)}` of ${prRef(run, pr)}, so Agern did not merge it: ${failedList(summary)}. " +
-            if (incomplete) {
+            if (summary.byRules) {
+                "They are required by the repository's rules on `${checks.base ?: "the base branch"}`: push a fix to the branch or re-run " +
+                    "them, then approve again."
+            } else if (incomplete) {
                 "Some checks did not run to completion (for example a startup failure or a cancellation on GitHub's side). " +
                     "Re-run them on GitHub, then approve again."
             } else {
@@ -3705,7 +3762,9 @@ class Orchestrator(
     private fun mergeFailed(run: RunRecord, owner: UserRecord, pr: Int, why: String) {
         // A retry of the run can retry the merge (docs/ARCHITECTURE.md §6 "Retrying a run"); so can the owner's approval.
         runs.setFailure(run.id, null, FailedStep.MERGE)
-        needsHuman(run, owner, "Merging pull request ${prRef(run, pr)} failed: $why")
+        // GitHub's refusal explained, on one line (docs/ARCHITECTURE.md §6 "GitHub refuses the merge").
+        val base = run.checks?.base ?: run.baseBranch ?: "the base branch"
+        needsHuman(run, owner, MergeRefusal.classify(why, base, prRef(run, pr)).text)
     }
 
     /** Who approved the merge, for the merged comment on the issue. */
