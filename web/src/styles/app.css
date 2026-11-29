@@ -1038,6 +1038,35 @@ input[type='checkbox'] {
 .search {
   max-width: 260px;
 }
+/* The projects overview: filter and "New project" on the right, wrapping under the heading when narrow. */
+.section-head--projects {
+  flex-wrap: wrap;
+}
+.section-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.section-head-actions .search {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.empty-action {
+  margin: 14px 0 0;
+}
+/* The "New project" dialog's hint lines sit close under their control. */
+.np-hint {
+  margin: 0;
+}
+.np-warn {
+  border-left: 2px solid var(--line-3);
+  padding-left: 10px;
+}
+.np-check {
+  min-height: 36px;
+}
 .crumb {
   font-family: var(--font-mono);
   font-size: 0.82rem;

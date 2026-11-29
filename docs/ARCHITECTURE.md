@@ -237,7 +237,8 @@ user's own ChatGPT login instead of an API key.
 **Visibility.** A user may see a project, its issues, runs, sessions and transcripts if and only if
 their own GitHub token can read that repository (`GET /repos/{org}/{repo}` → 200; cached 60 s per
 user+repo). All GitHub calls made for a user use that user's token, so GitHub itself enforces
-access. A user without a GitHub token sees no projects. A project's files (§5 "Project files") follow the
+access. A user without a GitHub token sees no projects. Besides reading and the pipeline's work, a user's token
+creates repositories (only on request, "New project", §8; never deletes or renames them). A project's files (§5 "Project files") follow the
 repository's visibility: every project-file route under `/api/projects/{repo}/` answers 404 for a repository the caller
 cannot see, exactly like an unknown project, before any rights or the request body are checked (only the admin
 clean-up, §8, works without it).
@@ -3735,6 +3736,20 @@ type Project = { name: string; fullName: string; description: string | null; pri
   workspace: Workspace | null;  // §5 "Workspace projects"; filled by GET /api/projects/{repo} only (null in the list)
   settings: ProjectSettings };  // §6 "Merge policy", "Base branch"; defaults without a stored row, in the list and the detail
 
+type RepoVisibility = 'private' | 'internal' | 'public';
+type NewProjectOptions = { org: string;          // "New project" (below)
+  visibilities: RepoVisibility[];               // always private and public; internal when a listed repository is
+                                                // internal or GET /orgs/{org} says members may create internal ones
+  gitignoreTemplates: string[];                 // GitHub's list, cached 24 h server-wide (empty when GitHub failed)
+  licenses: { key: string; name: string }[];    // likewise
+  templates: { name: string; description: string | null; private: boolean }[];  // org templates the caller can read
+  existingNames: string[] };                    // every repository the caller's token lists, archived included
+type CreateProjectBody = { name: string; description?: string | null;
+  visibility?: RepoVisibility;                  // default private
+  readme?: boolean;                             // default true; ignored with a template
+  gitignore?: string | null; license?: string | null;  // GitHub's template name / license key; not with a template
+  template?: string | null };                   // a template repository of the organization
+
 type MergePolicy = 'automatic' | 'owner_approves' | 'github';
 type ProjectSettings = { mergePolicy: MergePolicy;   // default 'automatic'
   reviewers: string[];         // GitHub logins requested on a `github` run's pull request
@@ -4251,6 +4266,8 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/me/preferences` | → `Preferences` | the caller's own model / fix-round choices and the effective values |
 | `PUT /api/me/preferences` | `PreferenceOverrides` → `Preferences` | replaces the caller's choices; 400 for an invalid model or unknown role, 422 `max_fix_rounds_out_of_range` |
 | `GET /api/projects` | → `Project[]` | repos of the org visible to the user |
+| `GET /api/project-options` | → `NewProjectOptions` | needs a GitHub token (403 `forbidden`); what the "New project" dialog offers, read with the caller's token. Not under `/api/projects/`, where it would shadow a repository's name. A failing listing: 502 `github_error` / `github_unreachable`, 422 `github_token_invalid` |
+| `POST /api/projects` | `CreateProjectBody` → 201 `Project` | creates a repository in the organization with the **caller's own** GitHub token (`POST /orgs/{org}/repos`, or `POST /repos/{org}/{template}/generate`); see "New project" below. 403 `forbidden` (no token), 422 `invalid_repo_name`, 400 `bad_request` (description, visibility, gitignore, license, a template with a gitignore or license), 422 `template_not_found` / `visibility_not_allowed` (template + internal), 409 `repo_name_taken`, 403 `visibility_not_allowed` / `github_scope_missing` / `repo_create_forbidden`, 422 `repo_create_rejected` / `github_token_invalid`, 502 `github_error` / `github_unreachable`. There is no endpoint that renames or deletes a repository |
 | `GET /api/projects/{repo}` | → `Project` | with `workspace` (read with the caller's token; members' `accessible` per caller) |
 | `PUT /api/projects/{repo}/icon` | raw image bytes (PNG, JPEG, WebP, GIF or SVG) → `Project` | admin (403 before the body is read; 404 when the admin cannot see the project). Sets or replaces the icon; 400 `empty_icon`, 413 `icon_too_large`, 415 `unsupported_icon_type`, 422 `invalid_icon` (also every refused SVG) / `icon_dimensions_too_large`; see "Project icons" below |
 | `POST /api/projects/{repo}/icon/from-repository` | `{path}` → `Project` | admin (403; 404 as above). Sets the icon from a file on the repository's default branch, read once with the admin's own GitHub token; 400 `bad_request` for an invalid path, 404 `icon_file_not_found`, then the upload's 400/413/415/422; see "Project icons" below |
@@ -4489,6 +4506,35 @@ card and in the project header (§10). Agern stores it, since GitHub has no per-
   shows icons only through `<img>` (never inline SVG, `<object>`, `<embed>` or `<iframe>`), where browsers run no
   script and load nothing external anyway.
 
+### New project
+
+`POST /api/projects` validates everything before any GitHub call: the name unaltered against
+`^[A-Za-z0-9._-]{1,100}$`, not `.`/`..`, not ending in `.git` (case-insensitive; 422 `invalid_repo_name`); the
+description trimmed, at most 350 characters, no control characters; `visibility` one of the three; `gitignore`
+`^[A-Za-z0-9+#._ -]{1,100}$` and `license` `^[A-Za-z0-9.+-]{1,50}$` (GitHub checks the actual value). A `template` must be
+a repository name the caller can read in the configured organization with `is_template` (the owner is always the
+organization; 422 `template_not_found`), cannot be combined with `internal` (GitHub's generate call knows only
+private/public) and takes no gitignore or license (400). Creation uses only the caller's token, so GitHub decides whether
+they may create repositories. GitHub's refusals are mapped (`repoCreateFailure`) by status and case-insensitive text
+(GitHub's `message` plus its `errors[]`, which may be objects or strings, scrubbed and at most 300 characters):
+
+| GitHub answers | Agern answers |
+|---|---|
+| 422 containing "already exists" | 409 `repo_name_taken` |
+| 422 with an `errors` entry for `name` | 422 `invalid_repo_name` |
+| 422/403 mentioning visibility or internal/public/private repositories | 403 `visibility_not_allowed` |
+| 403/404, and the token (scopes read fresh) is classic without `repo` (or `public_repo` for a public one) | 403 `github_scope_missing`, naming `repo` |
+| any other 403/404 | 403 `repo_create_forbidden`: what to ask an organization owner for (member privileges › repository creation), and what a fine-grained token needs |
+| any other 422 | 422 `repo_create_rejected` with GitHub's text |
+| 401 | 422 `github_token_invalid` |
+| ≥ 500, a 403/429 about the rate limit, anything else | 502 `github_error` |
+| network error or timeout | 502 `github_unreachable` |
+
+On success the caller's visibility cache knows the repository at once (`Access.forgetRepo`, then `remember`), a
+`project` feed frame announces it, and an audit row `project_created` (`<org>/<name> (<visibility>[, from template
+<t>])`) is written. A failed creation emits and audits nothing. Workspaces are out of scope: a new project is one
+repository. A generated repository's content arrives shortly after GitHub answers; Agern does not wait for it.
+
 ### WebSockets (cookie-authenticated)
 
 - `GET /api/ws/sessions/{id}?after=<seq>` — replays persisted events with `seq > after`, then
@@ -4504,6 +4550,9 @@ card and in the project header (§10). Agern stores it, since GitHub has no per-
   list shape (no `body`), and the frame passes the same per-user visibility filter as the others. The
   feed is live only (no replay), so clients reload their issue lists and the project's open-issue count
   after a reconnect. Issues created, edited or closed directly on GitHub are not announced.
+  `{ type: 'project', repo: string, project: Project }` announces a project created through Agern (`POST /api/projects`),
+  in list shape, with the same visibility filter (a private repository reaches only users whose token can read it).
+  Live only; repositories created directly on GitHub are not announced.
   `{ type: 'session_closed', repo: string, sessionId: string }` announces a closed (deleted) chat, with
   the same visibility filter; clients drop it from their lists and never show it again.
   `{ type: 'release', repo: string, release: Release }` is sent after every change to a release (created, edited,
@@ -4813,6 +4862,24 @@ and lease, below), `/p/:repo/files` (the project's files, below), `/agents` (eve
 role and fix rounds, with presets — *Default* clears every choice, *Economy* picks Sonnet for chat and spec,
 Haiku for the four reviewers and one fix round), `/admin` ("Factory settings": the default models and the
 default and maximum fix rounds; installing software stays admin-only).
+
+**New project.** With a GitHub token, the "Projects" section head of `/` holds, on the right, the filter (more than 4
+projects) and a primary "New project" button; the group wraps under the heading when narrow. Without a token there is
+no button (the "Add your GitHub token" notice explains). The empty state "No repositories visible" also offers the
+button ("You can also create a new project.") when the token could create one (fine-grained or unknown, or a classic
+token with `repo` or `public_repo`). Both open `NewProjectDialog`: it loads `GET /api/project-options` on every open
+(loading line; an error box with Retry), titled "New project in <org>". Fields: Name (focused; validated live with
+`lib/repoName.ts` by the server's rules and against `existingNames`, case-insensitively, the message linked with
+`aria-describedby`; hint "Becomes github.com/<org>/<name>"), Description (optional, one line), Visibility (segmented:
+private by default, internal only when offered and no template is chosen, public; one muted line explains the choice),
+Template (only when there are templates), and without a template "Add a README" (on), .gitignore and License (each
+only with a non-empty list; with neither and no README a muted warning that an empty repository has no branch for
+agents yet). A classic token without `repo`/`public_repo` gets a warning with a link to Settings and cannot submit.
+"Create project" ("Creating…") submits, also with Enter; while it is in flight Cancel, Esc and ✕ do nothing. A server
+error is shown inline (`role="alert"`) and the input kept; for `repo_name_taken` and `invalid_repo_name` focus returns
+to Name (a taken name is remembered so the field shows it). On success the project is prepended to the list and the
+browser goes to `/p/<name>`. `project` feed frames prepend projects others create (unless listed already); the hero's
+project count follows.
 
 **GitHub status.** `/github-status` (every logged-in user; user-menu item "GitHub status" between "Credentials &
 security" and "Sign out", suffixed " — degraded" / " — down" while GitHub is not working) shows, polled every 60 s

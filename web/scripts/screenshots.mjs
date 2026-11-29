@@ -258,6 +258,15 @@ await shot('41-new-release', D, async (p) => {
   await p.fill('#rn', '1.5');
 });
 
+// New project (the dialog on the projects overview).
+await shot('53-new-project', D, async (p) => {
+  await go('/')(p);
+  await p.locator('.section-head').getByRole('button', { name: 'New project' }).click();
+  await p.waitForSelector('#np-name');
+  await p.fill('#np-name', 'returns-portal');
+  await p.fill('#np-desc', 'Self-service returns for egernet.dk');
+});
+
 // Sandboxes.
 await shot('42-sandbox-approved', D, go('/p/web-shop/sandbox'), { full: true });
 await shot('43-sandbox-pending', D, go('/p/data-pipeline/sandbox'), { full: true });

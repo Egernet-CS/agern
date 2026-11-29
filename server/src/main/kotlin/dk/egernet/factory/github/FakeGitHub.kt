@@ -17,7 +17,11 @@ class FakeGitHub(private val org: String) : GitHub {
                     /** Binary files on the default branch, by path (only what tests put there); they take precedence. */
                     val byteFiles: MutableMap<String, ByteArray> = mutableMapOf(),
                     /** Labels created through [Client.createLabel], by lower-case name (labels on issues exist too). */
-                    val labels: MutableMap<String, GhLabel> = mutableMapOf())
+                    val labels: MutableMap<String, GhLabel> = mutableMapOf(),
+                    /** A template repository (GitHub's "Use this template"). */
+                    val isTemplate: Boolean = false,
+                    /** `private`, `internal` or `public`; null: from [private]. */
+                    val visibility: String? = null)
 
     val repos = mutableMapOf<String, Repo>()
     val actions = CopyOnWriteArrayList<String>()
@@ -109,6 +113,14 @@ class FakeGitHub(private val org: String) : GitHub {
         failNextMerges[repo] = n - 1
         return true
     }
+
+    /**
+     * Logins for which creating a repository fails with 403, as for an organization member without permission to
+     * create repositories.
+     */
+    val createRepoForbiddenFor: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Whether the organization allows internal repositories (an enterprise organization). */
+    @Volatile var internalSupported = false
 
     /** Lets tests make label creation fail with this HTTP status (e.g. 403 for a token without push access). */
     @Volatile var createLabelFailure: Int? = null
@@ -281,8 +293,9 @@ class FakeGitHub(private val org: String) : GitHub {
     override val isFake = true
     override fun cloneUrl(org: String, repo: String) = cloneUrls[repo] ?: "fake://$org/$repo"
 
-    fun addRepo(name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null): Repo =
-        synchronized(this) { Repo(name, description, private, visibleTo).also { repos[name] = it } }
+    fun addRepo(
+        name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null, isTemplate: Boolean = false,
+    ): Repo = synchronized(this) { Repo(name, description, private, visibleTo, isTemplate = isTemplate).also { repos[name] = it } }
 
     fun addIssue(repo: String, title: String, body: String, labels: List<String> = emptyList(), author: String = "someone"): GhIssue =
         synchronized(this) {
@@ -343,7 +356,8 @@ class FakeGitHub(private val org: String) : GitHub {
         /** The request id of every 5xx the fake's failure knobs throw. */
         const val FAKE_REQUEST_ID = "FAKE:0000:0000"
         fun seeded(org: String): FakeGitHub = FakeGitHub(org).apply {
-            addRepo("demo-app", "A small demo web app used to try Agern without GitHub", private = false)
+            // Also a template repository, to create new projects from (docs/ARCHITECTURE.md §8 "New project").
+            addRepo("demo-app", "A small demo web app used to try Agern without GitHub", private = false, isTemplate = true)
             // A second branch to choose as the project's base branch (docs/ARCHITECTURE.md §6 "Base branch").
             synchronized(this) { branches.getOrPut("demo-app") { mutableSetOf() } += "dev" }
             addRepo("private-lab", "Only visible to alice", private = true, visibleTo = setOf("alice"))
@@ -447,7 +461,71 @@ class FakeGitHub(private val org: String) : GitHub {
             pushedAt = Instant.now().toString(), htmlUrl = "https://github.com/$org/${r.name}", cloneUrl = cloneUrl(org, r.name),
             allowRebaseMerge = if (hideMergeSettings) null else allowRebaseMerge,
             allowMergeCommit = if (hideMergeSettings) null else allowMergeCommit,
+            visibility = r.visibility ?: if (r.private) "private" else "public", isTemplate = r.isTemplate,
         )
+
+        /**
+         * The checks GitHub makes before creating [name] with [visibility]: the token's scope, the organization's
+         * permission and a free name (case-insensitive, also among repositories the caller cannot see).
+         */
+        private fun checkCreate(org: String, name: String, visibility: String, takenText: String?) {
+            if (org != this@FakeGitHub.org) throw GitHubException(404, "Not Found")
+            val canCreate = "repo" in scopes || ("public_repo" in scopes && visibility == "public")
+            if (!canCreate) throw GitHubException(404, "Not Found")
+            if (login in createRepoForbiddenFor) {
+                throw GitHubException(403, "You need admin access to the organization before adding a repository to it.")
+            }
+            if (repos.keys.any { it.equals(name, ignoreCase = true) }) {
+                throw GitHubException(
+                    422, "Repository creation failed.", details = listOf(takenText ?: "name: name already exists on this account"),
+                )
+            }
+            if (visibility == "internal" && !internalSupported) {
+                throw GitHubException(422, "Repository creation failed.", details = listOf("visibility: internal repositories are not available for this organization"))
+            }
+        }
+
+        override fun createOrgRepo(
+            org: String, name: String, description: String?, visibility: String, autoInit: Boolean,
+            gitignoreTemplate: String?, licenseTemplate: String?,
+        ): GhRepo = synchronized(this@FakeGitHub) {
+            outage()
+            checkCreate(org, name, visibility, null)
+            val r = Repo(name, description, visibility != "public", visibility = visibility)
+            if (autoInit) r.files["README.md"] = "# $name\n" + (description?.let { "\n$it\n" } ?: "")
+            if (gitignoreTemplate != null) r.files[".gitignore"] = "# $gitignoreTemplate\n"
+            if (licenseTemplate != null) r.files["LICENSE"] = "$licenseTemplate license\n"
+            repos[name] = r
+            actions += "create-repo $name $visibility"
+            ghRepo(r)
+        }
+
+        override fun createRepoFromTemplate(org: String, template: String, name: String, description: String?, private: Boolean): GhRepo =
+            synchronized(this@FakeGitHub) {
+                outage()
+                val visibility = if (private) "private" else "public"
+                checkCreate(org, name, visibility, "Could not clone: Name already exists on this account")
+                val t = repo(org, template)
+                if (!t.isTemplate) throw GitHubException(404, "Not Found")
+                val r = Repo(name, description, private, visibility = visibility)
+                r.files += t.files
+                r.byteFiles += t.byteFiles
+                repos[name] = r
+                actions += "create-repo $name from $template"
+                ghRepo(r)
+            }
+
+        override fun gitignoreTemplates(): List<String> {
+            outage()
+            return listOf("Go", "Java", "Kotlin", "Node", "Python", "Swift")
+        }
+
+        override fun licenses(): List<GhLicense> {
+            outage()
+            return listOf(GhLicense("apache-2.0", "Apache License 2.0"), GhLicense("gpl-3.0", "GNU General Public License v3.0"), GhLicense("mit", "MIT License"))
+        }
+
+        override fun orgAllowsInternal(org: String): Boolean = internalSupported
 
         override fun rateLimit(): GhRateLimits {
             outage()

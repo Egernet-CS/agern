@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { api, isRunWorking, isSessionActive } from '../api';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { api, isRunWorking, isSessionActive, type Project } from '../api';
+import { NewProjectDialog, tokenCanCreate } from '../components/ui/NewProjectDialog';
 import { Art, Empty, ErrorBox, Loading, Notice, ProjectIcon } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
 import { timeAgo } from '../lib/format';
-import { useLiveRuns, useLiveSessions } from '../lib/realtime';
+import { useLiveRuns, useLiveSessions, useProjectFeed } from '../lib/realtime';
 
 export function SetupNotices() {
   const me = useMe();
@@ -35,6 +36,20 @@ export function ProjectsPage() {
   const activeRuns = runs.filter(isRunWorking);
   const waiting = runs.filter((r) => r.status === 'needs_human');
   const [q, setQ] = useState('');
+  const [creating, setCreating] = useState(false);
+  const navigate = useNavigate();
+  const setProjects = projects.setData;
+  // A project created through Agern (by anyone who can see it, or by this user): prepended unless already listed.
+  const addProject = useCallback(
+    (p: Project) => setProjects((list) => (list && !list.some((x) => x.name === p.name) ? [p, ...list] : list)),
+    [setProjects],
+  );
+  useProjectFeed(addProject);
+  const onCreated = (p: Project) => {
+    addProject(p);
+    setCreating(false);
+    navigate(`/p/${encodeURIComponent(p.name)}`);
+  };
 
   useEffect(() => {
     document.title = 'Projects · Agern';
@@ -95,18 +110,35 @@ export function ProjectsPage() {
       )}
 
       {me.hasGithubToken && (
-      <div className="section-head">
+      <div className="section-head section-head--projects">
         <h2>Projects</h2>
-        {(projects.data?.length ?? 0) > 4 && (
-          <input className="search" type="search" placeholder="Filter projects" aria-label="Filter projects" value={q} onChange={(e) => setQ(e.target.value)} />
-        )}
+        <div className="section-head-actions">
+          {(projects.data?.length ?? 0) > 4 && (
+            <input className="search" type="search" placeholder="Filter projects" aria-label="Filter projects" value={q} onChange={(e) => setQ(e.target.value)} />
+          )}
+          <button type="button" className="btn btn--primary" onClick={() => setCreating(true)}>
+            New project
+          </button>
+        </div>
       </div>
       )}
 
       {projects.loading && !projects.data && <Loading />}
       {projects.error && <ErrorBox error={projects.error} retry={projects.reload} />}
       {projects.data && projects.data.length === 0 && me.hasGithubToken && (
-        <Empty title="No repositories visible">Your GitHub token can’t read any repository in the organization. Ask an owner to grant you access.</Empty>
+        <Empty title="No repositories visible">
+          Your GitHub token can’t read any repository in the organization. Ask an owner to grant you access.
+          {tokenCanCreate(me.githubTokenScopes) && (
+            <>
+              {' '}You can also create a new project.
+              <p className="empty-action">
+                <button type="button" className="btn btn--primary" onClick={() => setCreating(true)}>
+                  New project
+                </button>
+              </p>
+            </>
+          )}
+        </Empty>
       )}
       {me.hasGithubToken && projects.data && !projects.data.some((p) => p.private) && (
         <p className="muted small token-hint">
@@ -146,6 +178,7 @@ export function ProjectsPage() {
           );
         })}
       </ul>
+      {me.hasGithubToken && <NewProjectDialog open={creating} onClose={() => setCreating(false)} onCreated={onCreated} />}
     </div>
   );
 }

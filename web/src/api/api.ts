@@ -21,6 +21,8 @@ import type {
   LoginStep,
   IssueKind,
   Project,
+  NewProjectOptions,
+  CreateProjectBody,
   ProjectFile,
   ProjectFiles,
   ProjectFileUpload,
@@ -99,6 +101,14 @@ export interface Api {
 
   projects(): Promise<Project[]>;
   project(repo: string): Promise<Project>;
+  /** What the "New project" dialog offers (403 `forbidden` without a GitHub token). */
+  newProjectOptions(): Promise<NewProjectOptions>;
+  /**
+   * Creates a repository in the organization with the caller's GitHub token; answers the new project (201). Errors:
+   * 409 `repo_name_taken`, 422 `invalid_repo_name` / `template_not_found` / `repo_create_rejected`, 403
+   * `repo_create_forbidden` / `github_scope_missing` / `visibility_not_allowed` / `forbidden`, 502 `github_error` / `github_unreachable`.
+   */
+  createProject(body: CreateProjectBody): Promise<Project>;
   /** Sets or replaces the project's icon (raw image bytes). Admin only; answers the updated project. */
   setProjectIcon(repo: string, file: File): Promise<Project>;
   /** Sets the project's icon from an image file on its default branch (copied once). Admin only; answers the updated project. */

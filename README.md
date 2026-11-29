@@ -159,7 +159,8 @@ network.
 **GitHub token.** A classic token needs:
 
 - `repo` (required): clone, push branches, open and merge pull requests, read and write issues,
-  including in private repositories. Agern warns when a classic token lacks it.
+  including in private repositories, and create new projects (repositories) in the organization.
+  Agern warns when a classic token lacks it.
 - `workflow`: needed when a run changes files under `.github/workflows/`; GitHub refuses such a push
   without it, and the run fails at its push step.
 - `read:org` (recommended): the Settings page asks for it because the `gh` CLI that agents use
@@ -170,10 +171,14 @@ should work on, with Contents, Issues and Pull requests read & write and Metadat
 read & write if runs may change workflow files; Commit statuses (and Checks, where GitHub offers it)
 read if releases should be released automatically. The organization may have to approve the token.
 Limiting it to selected repositories is the way to narrow what Agern and its agents can touch.
+Creating a project from Agern ("New project") needs a fine-grained token with access to all
+repositories of the organization and Administration read & write. With either kind of token the
+organization must allow the user to create repositories; Agern never uses another token for it.
 
 With the token, Agern clones and pushes run branches; opens, edits and merges pull requests;
 comments; creates and closes issues; sets and creates labels; and creates and deletes run and
-`release/…` branches. Agents can do everything the token permits.
+`release/…` branches; and creates repositories when you ask for a new project (it never renames or
+deletes them). Agents can do everything the token permits.
 
 **What Agern does without asking, and how to restrict it.**
 
