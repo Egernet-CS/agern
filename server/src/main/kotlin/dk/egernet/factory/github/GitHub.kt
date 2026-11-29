@@ -186,17 +186,90 @@ private data class GhWorkflowRunPage(
 @Serializable
 private data class GhCheckRunPage(@SerialName("total_count") val totalCount: Int = 0, @SerialName("check_runs") val checkRuns: List<GhCheckRun> = emptyList())
 
-/** One check that has not passed: its [name], where it links to (untrusted) and, for a failed one, its conclusion. */
-data class CheckItem(val name: String, val url: String? = null, val conclusion: String? = null)
+/**
+ * One check that has not passed: its [name], where it links to (untrusted) and, for a failed one, its conclusion.
+ * [required]: the target branch's rules require it (docs/ARCHITECTURE.md §6 "Checks"); [expected]: a required check that
+ * has not reported on the commit at all (pending).
+ */
+data class CheckItem(
+    val name: String, val url: String? = null, val conclusion: String? = null,
+    val required: Boolean = false, val expected: Boolean = false,
+)
+
+/**
+ * What GitHub's rules for one branch (`GET /repos/{o}/{r}/rules/branches/{branch}`, rulesets) demand of a merge into it
+ * (docs/ARCHITECTURE.md §6 "Checks"): [requiredChecks] by context, [requiredApprovals] approving reviews (the highest of
+ * all rules), [allowedMergeMethods] (the intersection; null: no rule limits them), [linearHistory] (no merge commits) and
+ * [mergeQueue] (merges go through a merge queue, which Agern cannot use). Other rule types are ignored.
+ */
+data class GhBranchRules(
+    val requiredChecks: Set<String> = emptySet(), val requiredApprovals: Int = 0, val allowedMergeMethods: Set<String>? = null,
+    val linearHistory: Boolean = false, val mergeQueue: Boolean = false,
+) {
+    /** Whether the rules let a pull request be merged with [method] (`merge`, `squash` or `rebase`). */
+    fun allows(method: String): Boolean =
+        (allowedMergeMethods == null || method in allowedMergeMethods) && !(method == "merge" && linearHistory)
+
+    companion object {
+        val NONE = GhBranchRules()
+
+        /** The rules of a `rules/branches` answer (an array of rule objects); lenient: what it cannot read it skips. */
+        fun parse(rules: List<JsonObject>): GhBranchRules {
+            val checks = linkedSetOf<String>()
+            var approvals = 0
+            var methods: Set<String>? = null
+            var linear = false
+            var queue = false
+            fun str(e: kotlinx.serialization.json.JsonElement?) = (e as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            for (rule in rules) {
+                val params = rule["parameters"] as? JsonObject
+                when (str(rule["type"])) {
+                    "required_status_checks" -> (params?.get("required_status_checks") as? kotlinx.serialization.json.JsonArray)?.forEach { c ->
+                        str((c as? JsonObject)?.get("context"))?.takeIf { it.isNotBlank() }?.let { checks += it }
+                    }
+                    "pull_request" -> {
+                        val n = (params?.get("required_approving_review_count") as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
+                        approvals = maxOf(approvals, n)
+                        (params?.get("allowed_merge_methods") as? kotlinx.serialization.json.JsonArray)?.let { arr ->
+                            val these = arr.mapNotNull { str(it) }.toSet()
+                            methods = methods?.intersect(these) ?: these
+                        }
+                    }
+                    "required_linear_history" -> linear = true
+                    "merge_queue" -> queue = true
+                }
+            }
+            return GhBranchRules(checks, approvals, methods, linear, queue)
+        }
+
+        /**
+         * How many users approve a pull request, from its reviews (login, state) in the order GitHub lists them (oldest
+         * first): a user counts when their latest review among `APPROVED`, `CHANGES_REQUESTED` and `DISMISSED` is `APPROVED`.
+         */
+        fun approvals(reviews: List<Pair<String, String>>): Int {
+            val latest = linkedMapOf<String, String>()
+            for ((login, state) in reviews) if (state in setOf("APPROVED", "CHANGES_REQUESTED", "DISMISSED")) latest[login] = state
+            return latest.values.count { it == "APPROVED" }
+        }
+    }
+}
 
 /**
  * What the checks on one commit add up to (docs/ARCHITECTURE.md §6 "Checks"); [failing] and [pending] name the checks
- * behind a `failed` or `pending` state.
+ * behind a `failed` or `pending` state. [passed] and [total] count the checks (total: passed plus the distinct failing and
+ * pending ones, required checks that have not reported included). [ruleBlockers]: other rules of the target branch the
+ * merge would violate, one sentence each. [rules]: the rules the summary was made with (null: none could be read).
  */
 data class ChecksSummary(
     val state: String, val detail: String,
     val failing: List<CheckItem> = emptyList(), val pending: List<CheckItem> = emptyList(),
+    val passed: Int = 0, val total: Int = 0, val ruleBlockers: List<String> = emptyList(),
+    val rules: GhBranchRules? = null,
 ) {
+    /** GitHub's rules would refuse the merge: a rule blocker, or a failing or pending check they require. */
+    val byRules: Boolean
+        get() = ruleBlockers.isNotEmpty() || failing.any { it.required } || pending.any { it.required || it.expected }
+
     companion object {
         private val PASSING_CONCLUSIONS = setOf("success", "neutral", "skipped")
 
@@ -205,23 +278,27 @@ data class ChecksSummary(
 
         /**
          * `failed` if any status is `failure`/`error`, any completed check run did not pass or any completed workflow run
-         * did not pass; else `pending` if any status is `pending` or any check run or workflow run is not completed; else
+         * did not pass; else `pending` if any status is `pending`, any check run or workflow run is not completed or a
+         * check [rules] require has not reported (a commit status with that context or a check run with that name); else
          * `passed`, or `none` when there are no checks. Of [workflowRuns], only the latest (highest id) per workflow and
-         * event counts.
+         * event counts; a workflow run is never a required check.
          */
-        fun of(status: GhCombinedStatus, runs: List<GhCheckRun>, workflowRuns: List<GhWorkflowRun> = emptyList()): ChecksSummary {
+        fun of(
+            status: GhCombinedStatus, runs: List<GhCheckRun>, workflowRuns: List<GhWorkflowRun> = emptyList(), rules: GhBranchRules? = null,
+        ): ChecksSummary {
+            val required = rules?.requiredChecks.orEmpty()
             val failing = mutableListOf<CheckItem>()
             val pending = mutableListOf<CheckItem>()
             var passed = 0
             for (st in status.statuses) when (st.state) {
                 "success" -> passed++
-                "failure", "error" -> failing += CheckItem(st.context, st.targetUrl, st.state)
-                else -> pending += CheckItem(st.context, st.targetUrl)
+                "failure", "error" -> failing += CheckItem(st.context, st.targetUrl, st.state, required = st.context in required)
+                else -> pending += CheckItem(st.context, st.targetUrl, required = st.context in required)
             }
             for (run in runs) when {
-                run.status != "completed" -> pending += CheckItem(run.name, run.htmlUrl)
+                run.status != "completed" -> pending += CheckItem(run.name, run.htmlUrl, required = run.name in required)
                 run.conclusion in PASSING_CONCLUSIONS -> passed++
-                else -> failing += CheckItem(run.name, run.htmlUrl, run.conclusion ?: "unknown")
+                else -> failing += CheckItem(run.name, run.htmlUrl, run.conclusion ?: "unknown", required = run.name in required)
             }
             val latest = workflowRuns.groupBy { it.workflowId to it.event }.values.map { l -> l.maxBy { it.id } }.sortedBy { it.id }
             for (wr in latest) {
@@ -237,24 +314,37 @@ data class ChecksSummary(
                 "failure", "error" -> if (failing.isEmpty()) failing += CheckItem("commit status", null, status.state)
                 "pending" -> if (pending.isEmpty()) pending += CheckItem("commit status")
             }
-            fun names(l: List<CheckItem>) = l.map { it.name }.distinct().joinToString(", ").take(500)
+            // A required check that has not reported on this commit at all: pending, never "none".
+            val reported = status.statuses.map { it.context }.toSet() + runs.map { it.name }
+            for (c in required) if (c !in reported) pending += CheckItem(c, required = true, expected = true)
+            fun names(l: List<CheckItem>) =
+                l.map { if (it.expected) "${it.name} (not reported yet)" else it.name }.distinct().joinToString(", ").take(500)
             fun distinct(l: List<CheckItem>) = l.distinctBy { it.name to it.conclusion }
+            val f = distinct(failing)
+            val p = distinct(pending)
+            val total = passed + f.size + p.size
             return when {
-                failing.isNotEmpty() -> ChecksSummary("failed", "Failed: ${names(failing)}", distinct(failing), distinct(pending))
-                pending.isNotEmpty() -> ChecksSummary("pending", "Pending: ${names(pending)}", pending = distinct(pending))
-                passed == 0 -> ChecksSummary("none", "No checks")
-                else -> ChecksSummary("passed", "$passed check${if (passed == 1) "" else "s"} passed")
+                f.isNotEmpty() -> ChecksSummary("failed", "Failed: ${names(f)}", f, p, passed, total, rules = rules)
+                p.isNotEmpty() -> ChecksSummary("pending", "Pending: ${names(p)}", pending = p, passed = passed, total = total, rules = rules)
+                passed == 0 -> ChecksSummary("none", "No checks", rules = rules)
+                else -> ChecksSummary("passed", "$passed check${if (passed == 1) "" else "s"} passed", passed = passed, total = total, rules = rules)
             }
         }
 
         /**
          * Reads the checks on [sha] of [repo] (commit statuses, check runs and GitHub Actions workflow runs) and sums them
-         * up with [of]: the one rule set for runs and releases. A refused or failed read of the statuses or check runs
-         * throws; a refused or failed read of the workflow runs alone is passed to [onWorkflowRunsError] and ignored (a
-         * token without Actions access still sees statuses and check runs). Blocking.
+         * up with [of]: the one rule set for runs and releases. With [base] (the pull request's base branch) the branch's
+         * rules are read too ([GitHubClient.branchRules]); a failed read of them is passed to [onRulesError] and the
+         * checks are judged without rules (GitHub's own refusal of the merge covers that case). With [pr] and rules that
+         * require approving reviews, its reviews are counted, and a merge queue is a blocker too ([ruleBlockers]).
+         * A refused or failed read of the statuses or check runs throws; a refused or failed read of the workflow runs
+         * alone is passed to [onWorkflowRunsError] and ignored (a token without Actions access still sees statuses and
+         * check runs). Blocking.
          */
         fun read(
-            client: GitHubClient, org: String, repo: String, sha: String, onWorkflowRunsError: (Exception) -> Unit = {},
+            client: GitHubClient, org: String, repo: String, sha: String,
+            base: String? = null, pr: Int? = null, prRef: String = "#$pr", onRulesError: (Exception) -> Unit = {},
+            onWorkflowRunsError: (Exception) -> Unit = {},
         ): ChecksSummary {
             val status = client.combinedStatus(org, repo, sha)
             val runs = client.checkRuns(org, repo, sha)
@@ -264,7 +354,85 @@ data class ChecksSummary(
                 onWorkflowRunsError(e)
                 emptyList()
             }
-            return of(status, runs, workflowRuns)
+            val rules = base?.let {
+                try {
+                    client.branchRules(org, repo, it)
+                } catch (e: Exception) {
+                    onRulesError(e)
+                    null
+                }
+            }
+            val summary = of(status, runs, workflowRuns, rules)
+            if (rules == null || base == null) return summary
+            val blockers = mutableListOf<String>()
+            if (rules.requiredApprovals > 0 && pr != null) {
+                val have = try {
+                    client.approvingReviews(org, repo, pr)
+                } catch (e: Exception) {
+                    onRulesError(e)
+                    null
+                }
+                if (have != null && have < rules.requiredApprovals) {
+                    blockers += "Pull request $prRef needs ${rules.requiredApprovals} approving review${if (rules.requiredApprovals == 1) "" else "s"} " +
+                        "and has $have. ${byRulesOn(base)}"
+                }
+            }
+            if (rules.mergeQueue) blockers += "`$base` uses a merge queue, which Agern cannot merge through. ${byRulesOn(base)}"
+            return summary.copy(ruleBlockers = blockers)
+        }
+
+        /** "(required by the repository's rules on `<base>`)": how every rule blocker ends. */
+        fun byRulesOn(base: String) = "(required by the repository's rules on `$base`)"
+    }
+}
+
+/**
+ * What a merge GitHub refused means (docs/ARCHITECTURE.md §6 "GitHub refuses the merge"): every refusal that becomes a
+ * notice, a run error, a comment or an API message goes through [classify], after the callers' own handling of 409,
+ * conflicts, "not allowed" and "can't be rebased".
+ */
+object MergeRefusal {
+    enum class Kind { REQUIRED_CHECKS, REVIEW, RULE, OTHER }
+
+    /** [text]: what to show; [cleaned]: GitHub's message on one line without the client's prefix. */
+    data class Classified(val kind: Kind, val text: String, val cleaned: String)
+
+    private val PREFIX = Regex("""^GitHub\b.*?\bfailed:\s*\d{3}\s*""")
+    private val COUNTS = Regex("""(\d+)\s+of\s+(\d+)\s+required status checks? (?:have|has) not succeeded""", RegexOption.IGNORE_CASE)
+    private val REVIEW = Regex("""approving review|reviews? (is |are )?required|changes requested""", RegexOption.IGNORE_CASE)
+    private val EXPECTED = Regex("""(\d+)\s+expected""", RegexOption.IGNORE_CASE)
+
+    /** [message] on one line: whitespace (and literal `\n`, `\r`, `\t` sequences) collapsed, the `GitHub … failed: <status> ` prefix dropped. */
+    fun clean(message: String?): String {
+        val oneLine = (message ?: "").replace(Regex("""\\[nrt]"""), " ").replace(Regex("""\s+"""), " ").trim()
+        return oneLine.replaceFirst(PREFIX, "").trim().ifEmpty { oneLine }
+    }
+
+    /** Classifies GitHub's refusal [message] of a merge of pull request [prRef] into [base] and explains it. */
+    fun classify(message: String?, base: String, prRef: String): Classified {
+        val cleaned = clean(message)
+        val lower = cleaned.lowercase()
+        return when {
+            "required status check" in lower -> {
+                val counts = COUNTS.find(cleaned)
+                val text = if (counts != null) {
+                    val (n, m) = counts.destructured
+                    val k = EXPECTED.find(cleaned)?.groupValues?.get(1)
+                    "GitHub's rules on `$base` require $m status checks; $n have not succeeded yet" +
+                        (k?.let { " ($it have not reported)" } ?: "") + "."
+                } else "GitHub's rules on `$base` require status checks that have not succeeded yet."
+                Classified(Kind.REQUIRED_CHECKS, text, cleaned)
+            }
+            // Not "Review and try the merge again" (the base moved): only a missing approving review.
+            REVIEW.containsMatchIn(cleaned) -> Classified(
+                Kind.REVIEW,
+                "GitHub's rules on `$base` require an approving review of pull request $prRef. Ask a reviewer to approve it on GitHub, then approve again.",
+                cleaned,
+            )
+            "rule violations" in lower || "protected branch" in lower -> Classified(
+                Kind.RULE, "GitHub's rules on `$base` refused the merge of pull request $prRef: ${cleaned.trimEnd('.')}. Ask a repository admin.", cleaned,
+            )
+            else -> Classified(Kind.OTHER, "Merging pull request $prRef failed: $cleaned", cleaned)
         }
     }
 }
@@ -322,6 +490,13 @@ interface GitHubClient {
     fun checkRuns(org: String, repo: String, sha: String): List<GhCheckRun>
     /** The GitHub Actions workflow runs of head commit [sha] (at most 100, newest first). */
     fun workflowRuns(org: String, repo: String, sha: String): List<GhWorkflowRun>
+    /**
+     * The rules that apply to [branch] (`GET /repos/{o}/{r}/rules/branches/{branch}`); [GhBranchRules.NONE] when there
+     * are none (404 included). Other refusals surface as [GitHubException].
+     */
+    fun branchRules(org: String, repo: String, branch: String): GhBranchRules = GhBranchRules.NONE
+    /** How many users approve pull request [number] ([GhBranchRules.approvals] over its reviews). */
+    fun approvingReviews(org: String, repo: String, number: Int): Int = 0
     /** Whether commit [sha] exists in [repo] (`GET /repos/{o}/{r}/commits/{sha}`: 404 and 422 mean it does not). */
     fun commitExists(org: String, repo: String, sha: String): Boolean
     /** The commit the gitlink (submodule pointer) at [path] points at on [ref]; null when [path] is no gitlink there. */
@@ -460,7 +635,8 @@ class HttpGitHub(
         private fun failure(status: Int, body: String, what: String, headers: java.net.http.HttpHeaders): GitHubException {
             val requestId = GitHubHealth.validRequestId(headers.firstValue(GitHubHealth.REQUEST_ID_HEADER).orElse(null))
             if (status >= 500) return GitHubFailure.serverError(what, status, requestId, messageOf(body), health?.org ?: "")
-            val msg = runCatching { AppJson.parseToJsonElement(body).let { (it as JsonObject)["message"].toString().trim('"') } }.getOrNull()
+            // The decoded string: its JSON encoding would keep newlines as a literal backslash-n.
+            val msg = messageOf(body)
             return GitHubException(status, "GitHub $what failed: $status ${msg ?: ""}".trim(), requestId, githubErrorDetails(body))
         }
 
@@ -770,6 +946,23 @@ class HttpGitHub(
         override fun workflowRuns(org: String, repo: String, sha: String): List<GhWorkflowRun> {
             val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/actions/runs?head_sha=${enc(sha)}&per_page=100")
             return AppJson.decodeFromString(GhWorkflowRunPage.serializer(), ok(r, "GET workflow runs")).workflowRuns
+        }
+
+        override fun branchRules(org: String, repo: String, branch: String): GhBranchRules = try {
+            GhBranchRules.parse(paged("/repos/${enc(org)}/${enc(repo)}/rules/branches/${encBranch(branch)}?per_page=100", JsonObject.serializer()))
+        } catch (e: GitHubException) {
+            if (e.status == 404) GhBranchRules.NONE else throw e
+        }
+
+        override fun approvingReviews(org: String, repo: String, number: Int): Int {
+            val reviews = paged("/repos/${enc(org)}/${enc(repo)}/pulls/$number/reviews?per_page=100", JsonObject.serializer())
+            fun str(o: JsonObject, k: String) = (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            return GhBranchRules.approvals(
+                reviews.mapNotNull { r ->
+                    val login = (r["user"] as? JsonObject)?.let { str(it, "login") } ?: return@mapNotNull null
+                    login to (str(r, "state") ?: return@mapNotNull null)
+                },
+            )
         }
     }
 }
