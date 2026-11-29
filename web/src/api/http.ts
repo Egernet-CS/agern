@@ -137,6 +137,8 @@ export const httpApi: Api = {
 
   projects: () => get('/api/projects'),
   project: (repo) => get(`/api/projects/${enc(repo)}`),
+  newProjectOptions: () => get('/api/project-options'),
+  createProject: (body) => post('/api/projects', body),
   setProjectIcon: (repo, file) => upload(`/api/projects/${enc(repo)}/icon`, file, { method: 'PUT' }),
   setProjectIconFromRepository: (repo, path) => post(`/api/projects/${enc(repo)}/icon/from-repository`, { path }),
   deleteProjectIcon: (repo) => del(`/api/projects/${enc(repo)}/icon`),

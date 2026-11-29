@@ -3,6 +3,10 @@
 // nosandbox: FACTORY_SANDBOX=off; usage-*: alice's Claude usage without data, at 86 % or at a reached limit).
 // GitHub status: ?mock=github-degraded (several 5xx on issues and releases while GitHub's own page says all is well) and
 // ?mock=github-down (only network errors, githubstatus.com unreachable); any other scenario: GitHub is working.
+// New project (createProject), with the server's codes and messages: a name starting with `forbidden` → 403
+// repo_create_forbidden, `noscope` → 403 github_scope_missing, `novisibility` → 403 visibility_not_allowed,
+// `unavailable` → 502 github_error; `internal-tools` (a repository alice cannot see, so not in existingNames) and any
+// existing mock project → 409 repo_name_taken; an invalid name → 422 invalid_repo_name. Scenario `fresh`: 403 forbidden.
 import { ApiError, type Api, type Channel } from '../api/api';
 import * as deploy from './deploy';
 import * as projectFiles from './files';
@@ -30,9 +34,10 @@ const SCREENSHOT_SVG =
       '<rect x="210" y="164" width="100" height="22" rx="4" fill="#2d6a4f"/><text x="260" y="179" font-size="8" font-weight="700" text-anchor="middle" fill="#ffffff">Checkout</text>' +
       '</svg>',
   );
-import { isRunActive, isSessionActive, type AgentSession, type Attachment, type ClientConfig, type Issue, type LoginStep, type McpToken, type Preferences, type Release, type Run, type StageRole, type User } from '../api/types';
+import { isRunActive, isSessionActive, type AgentSession, type CreateProjectBody, type NewProjectOptions, type Project, type Attachment, type ClientConfig, type Issue, type LoginStep, type McpToken, type Preferences, type Release, type Run, type StageRole, type User } from '../api/types';
 import {
   announceIssue,
+  announceProject,
   assignIssues,
   cancelReleaseSchedule,
   createRelease,
@@ -188,6 +193,87 @@ function project(repo: string) {
   const runs = [...db.runs.values()].filter((r) => r.repo === repo && isRunActive(r));
   return { ...p, activeAgents: sessions.length, activeRuns: runs.length, openIssues: (db.issues[repo] ?? []).filter((i) => i.state === 'open').length, workspace: null };
 }
+// ---- new project (docs/ARCHITECTURE.md §8 "New project"): the same validation, codes and messages as the server
+
+const INVALID_REPO_NAME = "A repository name may contain letters, digits, '-', '_' and '.', be at most 100 characters, and not be '.', '..' or end in '.git'.";
+/** A repository that exists in the organization but that the mock user cannot see. */
+const HIDDEN_REPO = 'internal-tools';
+const MOCK_TEMPLATES = ['design-system'];
+
+function newProjectOptions(): NewProjectOptions {
+  needGithub();
+  return {
+    org: ORG,
+    visibilities: ['private', 'internal', 'public'],
+    gitignoreTemplates: ['Go', 'Java', 'Kotlin', 'Node', 'Python', 'Swift'],
+    licenses: [
+      { key: 'apache-2.0', name: 'Apache License 2.0' },
+      { key: 'gpl-3.0', name: 'GNU General Public License v3.0' },
+      { key: 'mit', name: 'MIT License' },
+    ],
+    templates: db.projects.filter((p) => MOCK_TEMPLATES.includes(p.name)).map((p) => ({ name: p.name, description: p.description, private: p.private })),
+    existingNames: db.projects.map((p) => p.name),
+  };
+}
+
+function createProject(body: CreateProjectBody): Project {
+  needGithub();
+  const name = body.name;
+  if (!/^[A-Za-z0-9._-]{1,100}$/.test(name) || name === '.' || name === '..' || name.toLowerCase().endsWith('.git')) {
+    throw new MockError(422, 'invalid_repo_name', INVALID_REPO_NAME);
+  }
+  const description = body.description?.trim() || null;
+  if (description && (description.length > 350 || /\p{Cc}/u.test(description))) throw new MockError(400, 'bad_request', 'The description must be one line of at most 350 characters.');
+  const visibility = body.visibility ?? 'private';
+  if (!['private', 'internal', 'public'].includes(visibility)) throw new MockError(400, 'bad_request', 'visibility must be private, internal or public');
+  const template = body.template || null;
+  if (template) {
+    if (!MOCK_TEMPLATES.includes(template)) throw new MockError(422, 'template_not_found', `'${template}' is not a template repository you can read in ${ORG}.`);
+    if (visibility === 'internal') throw new MockError(422, 'visibility_not_allowed', 'A repository created from a template can be private or public, not internal.');
+    if (body.gitignore || body.license) throw new MockError(400, 'bad_request', 'A repository created from a template takes its files from the template: no .gitignore or license.');
+  }
+  const lower = name.toLowerCase();
+  if (lower.startsWith('unavailable')) {
+    throw new MockError(502, 'github_error', 'GitHub failed: create repository returned HTTP 503 (request id MOCK:0000). This is a problem at GitHub, not with Agern or your token. See the GitHub status page in Agern (/github-status).');
+  }
+  if (lower === HIDDEN_REPO || db.projects.some((p) => p.name.toLowerCase() === lower)) {
+    throw new MockError(409, 'repo_name_taken', `A repository called '${name}' already exists in ${ORG}. Choose another name.`);
+  }
+  if (lower.startsWith('novisibility')) {
+    throw new MockError(403, 'visibility_not_allowed', `${ORG} does not allow you to create ${visibility} repositories. Choose another visibility or ask an organization owner. (GitHub: Repository creation failed.; visibility: can't be ${visibility})`);
+  }
+  if (lower.startsWith('noscope')) {
+    throw new MockError(403, 'github_scope_missing', 'Your GitHub token lacks the `repo` scope, which creating a repository needs. Replace it in Settings with a classic token that has `repo`.');
+  }
+  if (lower.startsWith('forbidden')) {
+    throw new MockError(
+      403,
+      'repo_create_forbidden',
+      `GitHub did not let you create a repository in ${ORG}. Ask an organization owner to allow members to create repositories (Organization settings › Member privileges › Repository creation) or to create it for you. A fine-grained token needs the organization as resource owner, access to all repositories and the Administration permission (read and write). (GitHub: You need admin access to the organization before adding a repository to it.)`,
+    );
+  }
+  const p: Project = {
+    name,
+    fullName: `${ORG}/${name}`,
+    description,
+    private: visibility !== 'public',
+    defaultBranch: 'main',
+    language: null,
+    openIssues: 0,
+    pushedAt: new Date().toISOString(),
+    htmlUrl: `https://github.com/${ORG}/${name}`,
+    activeAgents: 0,
+    activeRuns: 0,
+    iconUrl: null,
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null },
+  };
+  db.projects.unshift(p);
+  db.issues[name] = [];
+  const listed = project(name);
+  announceProject(listed);
+  return listed;
+}
+
 /** A release the caller can see (404 before any 403, like the server). */
 function withRelease<T>(id: string, fn: (r: Release) => T): T {
   const r = getRelease(id);
@@ -402,6 +488,8 @@ export const mockApi: Api = {
     }),
   projects: () => ok(() => (visible() ? db.projects.map((p) => project(p.name)) : [])),
   project: (repo) => ok(() => ({ ...project(repo), workspace: workspaceOf(repo, me()) })),
+  newProjectOptions: () => ok(newProjectOptions),
+  createProject: (body) => ok(() => createProject(body)),
   setProjectIcon: (repo, file) =>
     ok(() => {
       needAdmin();

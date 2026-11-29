@@ -176,9 +176,14 @@ export function ErrorBox({ error, retry }: { error: Error; retry?: () => void })
   );
 }
 
-/** Native <dialog> with focus management and Esc to close. */
-export function Dialog({ open, onClose, title, children, wide }: { open: boolean; onClose: () => void; title: string; children: ReactNode; wide?: boolean }) {
+/**
+ * Native <dialog> with focus management and Esc to close. While `locked` (e.g. a request is in flight whose answer
+ * must not be lost), Esc and ✕ do nothing.
+ */
+export function Dialog({ open, onClose, title, children, wide, locked }: { open: boolean; onClose: () => void; title: string; children: ReactNode; wide?: boolean; locked?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
@@ -190,12 +195,25 @@ export function Dialog({ open, onClose, title, children, wide }: { open: boolean
     if (!open && d.open) d.close();
   }, [open]);
   return (
-    <dialog ref={ref} className={`dialog ${wide ? 'dialog--wide' : ''}`} onClose={onClose} onCancel={onClose} aria-label={title}>
+    <dialog
+      ref={ref}
+      className={`dialog ${wide ? 'dialog--wide' : ''}`}
+      onClose={() => {
+        // A browser may close the dialog despite a cancelled Esc (repeated Esc without user activation): reopen it.
+        if (lockedRef.current && open) ref.current?.showModal();
+        else onClose();
+      }}
+      onCancel={(e) => {
+        if (lockedRef.current) e.preventDefault();
+        else onClose();
+      }}
+      aria-label={title}
+    >
       {open && (
         <div className="dialog-inner">
           <header className="dialog-head">
             <h2>{title}</h2>
-            <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+            <button type="button" className="icon-btn" onClick={() => !locked && onClose()} aria-label="Close" aria-disabled={locked || undefined}>✕</button>
           </header>
           {children}
         </div>

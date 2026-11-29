@@ -1311,7 +1311,36 @@ export type FeedFrame =
   /** Admins only: a container of a run's sandbox was created or removed, or an admin stopped the sandbox. */
   | { type: 'sandboxes'; runId: string; change: 'created' | 'removed' | 'stopped' }
   /** Private to the receiving user: their own Claude usage changed; reload `GET /api/me/usage`. */
-  | { type: 'usage' };
+  | { type: 'usage' }
+  /** A project (repository) created through Agern, in list shape. Event only: not replayed, not sent for repositories created on GitHub. */
+  | { type: 'project'; repo: string; project: Project };
+
+/** A repository visibility on GitHub. */
+export type RepoVisibility = 'private' | 'internal' | 'public';
+
+/** `GET /api/project-options` (ARCHITECTURE §8 "New project"): what the "New project" dialog offers. */
+export type NewProjectOptions = {
+  org: string;
+  /** Always private and public; internal when the organization appears to support it. */
+  visibilities: RepoVisibility[];
+  gitignoreTemplates: string[];
+  licenses: { key: string; name: string }[];
+  /** The organization's template repositories the caller can read, by name. */
+  templates: { name: string; description: string | null; private: boolean }[];
+  /** Every repository name the caller's token lists (archived included), to refuse a taken name before submitting. */
+  existingNames: string[];
+};
+
+/** `POST /api/projects`: readme, gitignore and license apply without a template only. */
+export type CreateProjectBody = {
+  name: string;
+  description?: string | null;
+  visibility?: RepoVisibility;
+  readme?: boolean;
+  gitignore?: string | null;
+  license?: string | null;
+  template?: string | null;
+};
 
 /** `GET /api/github/status` (docs/ARCHITECTURE.md §6 "GitHub status"): whether GitHub works for this Agern. */
 export type GitHubVerdictState = 'working' | 'degraded' | 'down';
