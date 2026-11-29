@@ -313,6 +313,20 @@ export interface Api {
    */
   setRunPartial(id: string, partial: boolean): Promise<Run>;
   /**
+   * Owner only (403, admins included), at `needs_human` (409 `run_not_waiting`); 404 `blocker_not_found`. `resolved`
+   * with an optional note (at most 2000 characters); a decision blocker needs the decision as `note` (422
+   * `decision_required`) and becomes `confirmed`. `open` reopens it and clears the note.
+   */
+  setBlocker(id: string, n: number, state: 'resolved' | 'open', note?: string): Promise<Run>;
+  /**
+   * "Run in sandbox": runs blocker `n`'s stored commands in a sandbox created for the check (answers with the check
+   * `running`). After the common refusals: 409 `blocker_has_no_commands` / `review_in_progress` / `agent_busy` /
+   * `check_running` / `sandbox_unavailable` / `run_worktree_missing`.
+   */
+  startBlockerCheck(id: string, n: number): Promise<Run>;
+  /** Stops blocker `n`'s running check (it ends `stopped`); 409 `check_not_running`. */
+  stopBlockerCheck(id: string, n: number): Promise<Run>;
+  /**
    * "Update from base branch", owner only: an update round on the same run (now `building`). 409 `update_unavailable` /
    * `base_not_moved` / `review_in_progress` / `agent_busy` / `run_worktree_missing` / `active_run_exists` /
    * `pull_request_closed`; 422 `claude_credential_required`.

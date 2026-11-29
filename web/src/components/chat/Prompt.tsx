@@ -34,6 +34,11 @@ type Props = {
   hasAttachments?: boolean;
   /** Why sending is not possible right now (uploads in flight, failed uploads). */
   blocked?: string | null;
+  /**
+   * Text put into the composer without sending it (e.g. a quoted blocker); a new [key] puts it in again. The owner can
+   * edit it before sending.
+   */
+  draft?: { text: string; key: number };
 };
 
 export function Prompt({
@@ -49,6 +54,7 @@ export function Prompt({
   onFiles,
   hasAttachments = false,
   blocked = null,
+  draft,
 }: Props) {
   const [value, setValue] = useState('');
   const [sel, setSel] = useState(0);
@@ -78,6 +84,21 @@ export function Prompt({
   useEffect(() => {
     ta.current?.focus({ preventScroll: true });
   }, []);
+
+  // A draft replaces what is typed; the cursor goes to its end.
+  const draftKey = draft?.key;
+  useEffect(() => {
+    if (!draft) return;
+    setValue(draft.text);
+    setHistIdx(null);
+    setTimeout(() => {
+      const el = ta.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(draft.text.length, draft.text.length);
+    }, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
 
   const complete = (i: number) => {
     const c = suggestions[i];
