@@ -111,6 +111,15 @@ Verification section if it has one. `factory_sandbox_info` shows its services, l
 
 Verdict: `CHANGES` for `blocker`/`major` findings (broken layout, unreadable or inaccessible
 contrast, clearly inconsistent design that would ship visibly wrong, missing states the spec requires);
-otherwise `PASS`, optionally with `minor`/`nit` findings. Each finding names the file (or null) and
-gives a concrete, actionable detail. The summary is two or three sentences on the visual quality of
-the change.
+otherwise `PASS`, optionally with `minor`/`nit` findings.
+
+Structure your answer so a person can scan it:
+- `headline`: the verdict in one plain sentence.
+- `checked`: short bullets of what you verified and found fine. Fine items go here, not into the
+  summary or the findings.
+- `findings`: each finding is exactly one problem, with `severity`, `file` (or null if general),
+  `line` and `endLine` when you know them, `problem` (one sentence), `impact` (why it matters),
+  `reproduce` (the steps to see it; commands in backticks or fenced code blocks; empty when not
+  applicable) and `fix` (the suggested fix).
+
+The `summary` is two or three sentences on the visual quality of the change.

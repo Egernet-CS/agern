@@ -206,7 +206,14 @@ class UpdateAndMergeTest {
         assertTrue(issue.updateAvailable && issue.updateRounds == 1 && issue.maxUpdateRounds == 2, issue.toString())
 
         // The owner's update in the issue's turn: the same run, and the issue ends merged.
-        onUpdateBuilder = { git.headSha = "fixed-0000000000000000000000000000000000"; clash({ false }) }
+        // An escalation of the earlier approver is cleared when the round creates its stages (docs/ARCHITECTURE.md §6
+        // "Escalation blockers"): the builder of the round no longer sees it.
+        s.runs.setEscalation(run.id, RunEscalationDto("Earlier escalation", blockers = listOf(RunBlockerDto("A blocker"))))
+        var seenEscalation: RunEscalationDto? = RunEscalationDto("unset")
+        onUpdateBuilder = {
+            seenEscalation = s.runs.get(run.id)!!.escalation
+            git.headSha = "fixed-0000000000000000000000000000000000"; clash({ false })
+        }
         val opts = runBlocking { s.releases.retryOptions(alice, r.id, n) }
         assertEquals(RetryMode.UPDATE, opts.recommended, opts.reason)
         runBlocking { s.releases.retry(alice, r.id, n, RetryMode.UPDATE) }
@@ -214,6 +221,8 @@ class UpdateAndMergeTest {
         assertEquals(run.id, done.issue(n).runId)
         assertEquals(2, s.runs.get(run.id)!!.updateRounds)
         assertEquals(listOf(UpdateTrigger.RELEASE, UpdateTrigger.OWNER), s.runs.updates(run.id).map { it.trigger })
+        assertNull(seenEscalation)
+        assertNull(s.runs.get(run.id)!!.escalation)
     }
 
     @Test

@@ -185,6 +185,11 @@ export type ReleaseIssue = {
   maxUpdateRounds?: number;
   /** The one-line summary of its run's latest update round, if it had one. */
   updateSummary?: string | null;
+  /**
+   * Open blockers of its run's structured escalation while that run needs a human; null otherwise or without blockers
+   * (docs/ARCHITECTURE.md §6 "Escalation blockers").
+   */
+  openBlockers?: number | null;
 };
 
 /**
@@ -397,7 +402,25 @@ export type AgentSession = {
 
 export type StageStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Verdict = 'PASS' | 'CHANGES' | 'APPROVE' | 'ESCALATE';
-export type Finding = { severity: string; file: string | null; detail: string };
+/**
+ * A reviewer's finding (docs/ARCHITECTURE.md §6 "Verdicts"). `detail` is always set: the old free text, or composed from
+ * the structured parts. `problem` is set for the structured format. `previous`: the 1-based number of the same finding
+ * in the role's previous verdict. `diffAnchor`: `diff-<sha256(file)>`, for a link into the pull request's files.
+ * All text is untrusted agent output: Markdown through the Markdown component, or plain text.
+ */
+export type Finding = {
+  severity: string;
+  file: string | null;
+  detail: string;
+  line?: number | null;
+  endLine?: number | null;
+  problem?: string | null;
+  impact?: string | null;
+  reproduce?: string[];
+  fix?: string | null;
+  previous?: number | null;
+  diffAnchor?: string | null;
+};
 
 export type Stage = {
   id: string;
@@ -422,6 +445,13 @@ export type Stage = {
    * on the ux and ui-design stages of a round (docs/ARCHITECTURE.md §6 "Screenshots"). Null or absent: none.
    */
   warning?: string | null;
+  /** A structured verdict's one-sentence headline; null or absent for the old format. */
+  headline?: string | null;
+  /** Reviewers: what was verified and found fine. */
+  checked?: string[];
+  /** The approver: what was run or checked, and non-blocking remarks. */
+  evidence?: string[];
+  notes?: string[];
 };
 
 /** A warning on a run: the stage warnings of one round, by the roles that carry it. Never fails the run. */
@@ -594,6 +624,57 @@ export type Run = {
   delivery?: RunDelivery | null;
   /** The project files the run got, fixed when it starts; null for older runs. */
   projectFiles?: RunProjectFiles | null;
+  /** The approver's structured escalation with the owner's progress on its blockers; null without one. Kept after the run ends. */
+  escalation?: RunEscalation | null;
+};
+
+/** A structured escalation of the approver (docs/ARCHITECTURE.md §6 "Escalation blockers"). Agent text is untrusted. */
+export type RunEscalation = {
+  headline: string;
+  evidence: string[];
+  notes: string[];
+  blockers: RunBlocker[];
+};
+
+export type BlockerState = 'open' | 'resolved' | 'confirmed';
+
+export type RunBlocker = {
+  title: string;
+  why: string | null;
+  resolve: string | null;
+  commands: string[];
+  /** A judgement only a person can make: confirmed with the decision's text. */
+  decision: boolean;
+  state: BlockerState;
+  /** The owner's note, or the decision text. */
+  note: string | null;
+  /** Username and time of the last state change. */
+  by: string | null;
+  at: string | null;
+  /** The latest "Run in sandbox". */
+  check: BlockerCheck | null;
+};
+
+export type BlockerCheckState = 'running' | 'passed' | 'failed' | 'error' | 'stopped';
+
+export type BlockerCheck = {
+  state: BlockerCheckState;
+  by: string;
+  startedAt: string;
+  endedAt: string | null;
+  /** Why it could not run, or was stopped. */
+  message: string | null;
+  results: BlockerCheckResult[];
+};
+
+/** One command of a check; `output` is the last 4000 characters of its output. */
+export type BlockerCheckResult = {
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  output: string;
+  truncated: boolean;
 };
 
 /** A spec's Delivery plan: what this run delivers and the steps that remain. */

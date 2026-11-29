@@ -78,8 +78,32 @@ existing helper or to say what to leave alone.
 \section{When a run needs a human}\label{sec:needs-human}
 
 When the approver escalates, or a step needs a decision, the run stops in \ui{needs human}. The
-page says why, in a red box under the header (figure~\ref{fig:run-needs-human}). The projects
-page lists it under \ui{needs human} as well.
+page says why under the header (figure~\ref{fig:run-needs-human}). The projects page lists it
+under \ui{needs human} as well.
+
+When the approver escalated, the page shows a short checklist instead of one block of text: a
+one-sentence headline, then the numbered \emph{blockers}, each with why it blocks, what to do
+about it and, where it helps, the commands to run. Evidence (what the approver ran) and minor
+notes are folded away under \ui{Evidence} and \ui{Minor notes}, and the approver's whole text
+under \ui{Show full text}. The same list is posted on the issue and on the pull request.
+
+\begin{itemize}
+  \item \ui{Run in sandbox} runs a blocker's commands, in order, in a fresh sandbox of the run
+    (only when the project has an approved sandbox). Each command's exit code and the end of its
+    output appear next to the blocker; the run stops at the first command that fails, and the
+    sandbox is removed afterwards. \ui{Stop} ends a check early. After a passing run you can choose
+    \ui{Mark resolved} directly.
+  \item \ui{Mark resolved} closes a blocker, with an optional note. A blocker marked as a
+    \emph{decision} needs \ui{Confirm} instead: write down what you decided. \ui{Reopen} undoes
+    either.
+  \item \ui{Ask the agent} puts the blocker into the message box of the conversation with the agent
+    (below), so you can ask about it; nothing is sent until you send it.
+\end{itemize}
+
+The reviewers' verdicts read the same way: a headline, what they checked (folded away), and each
+finding with its location (linked to the pull request's changes), why it matters, how to reproduce
+it and a suggested fix. In a fix round each finding says whether it is new or still open, and the
+earlier round's findings whether they were resolved.
 
 \begin{enumerate}
   \item Read the reason, the reviewers' findings and the pull request on GitHub.
@@ -89,7 +113,10 @@ page lists it under \ui{needs human} as well.
     conversation is not posted on GitHub.
   \item When you are satisfied, choose \ui{Approve \& merge}. If the approver advised against it,
     Agern asks once more (\ui{Merge against the approver's advice?}); \ui{Merge anyway} squash-merges
-    the pull request, \ui{Don't merge} keeps waiting. \cmd{/factory approve} in the chat does the same.
+    the pull request, \ui{Don't merge} keeps waiting. Next to the button the page counts the open
+    blockers; while some are open the question lists them by title, and once all are resolved or
+    confirmed the button merges without asking. The pull request then gets a comment listing each
+    blocker, who resolved it and the note. \cmd{/factory approve} in the chat merges without asking.
   \item If the run delivers only part of the issue, choose \ui{Merge \& keep issue open} instead: the
     pull request is merged, and the issue stays open for the rest of the work. Agern comments on the
     issue with what was delivered and what remains. A run the spec-writer already split into steps is

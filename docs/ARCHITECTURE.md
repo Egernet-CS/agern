@@ -694,7 +694,10 @@ containers also `agern.platform=<name>`). The sandbox is
 removed (all containers and network, never the cache volumes) as soon as no builder round can follow: before
 the approver starts, before the run goes to `needs_human`, and before it is marked `failed` (stage error,
 stage time limit) or `cancelled`. A `needs_human` run keeps its worktree (§6 "Worktrees and branches") but has no
-sandbox, and nothing creates one again: only a builder or a pipeline review round can, and none follows. Names and
+sandbox; no agent creates one again. The one exception is the owner's **blocker check** ("Run in sandbox", §6
+"Escalation blockers"): it makes the sandbox decision again as an update round does, creates the sandbox for the
+check, runs the blocker's stored commands in it as `factory_sandbox_exec` does (same limits, logged in the approver
+stage's transcript, counted in `Run.sandbox.commands`) and removes it when the check ends, however it ends. Names and
 labels use the run id, never the run's branch name.
 
 *Sandbox before worktree.* The sandbox bind-mounts the run's worktree, so its containers are always removed
@@ -1337,7 +1340,10 @@ reaches the default branch only through the owner's approval of the release (§6
   into and the rule for migration versions (§6 "Database migrations").
 - **reviewers** run in parallel, cannot edit files (`--disallowedTools Edit,Write,NotebookEdit`),
   and answer through `--json-schema` with
-  `{ "verdict": "PASS" | "CHANGES", "summary": string, "findings": [{ "severity", "file", "detail" }] }`.
+  `{ "verdict": "PASS" | "CHANGES", "summary": string, "findings": [{ "severity", "file", "detail" }] }` — the old
+  format, still accepted — or the structured one (§6 "Verdicts"): a one-sentence `headline`, `checked` (what was
+  verified and found fine) and findings with separate parts (`line`/`endLine`, `problem`, `impact`, `reproduce`, `fix`,
+  `previous`). The role prompts (`security.md`, `ux.md`, `ui-design.md`, `code.md`) ask for the structured format.
 - If any reviewer says `CHANGES`, the **same** builder conversation is resumed with all findings:
   each fix round is a **new** builder `AgentSession` (own transcript, `parentSessionId` = the previous
   builder session) whose CLI is launched with `--resume <claudeSessionId of the previous builder>`.
@@ -1368,7 +1374,9 @@ reaches the default branch only through the owner's approval of the release (§6
     "continue from the commits" a stage that runs out of time no longer loses its work, which was the main cost of a
     limit that is too short for a large issue; a per-project override (e.g. in `.agern/`) can be added later if a real
     project needs one, and is a configuration change only (`AgentManager.runStageAgent` takes the limit from `Config`).
-- **approver** answers `{ "verdict": "APPROVE" | "ESCALATE", "summary": string }`. Under the project's merge policy
+- **approver** answers `{ "verdict": "APPROVE" | "ESCALATE", "summary": string }`, optionally with a `headline`,
+  `blockers`, `evidence` and `notes` (§6 "Verdicts"; `approver.md` asks for them). A structured `ESCALATE` becomes the
+  run's escalation with a checklist of blockers (§6 "Escalation blockers"). Under the project's merge policy
   `automatic` (the default, §6 "Merge policy") `APPROVE` squash-merges the PR and closes the issue once the checks on
   the pull request's head commit allow it (§6 "Checks before a merge"), unless its database migrations collide with
   the target's (§6 "Database migrations") or GitHub refuses the merge because the branch conflicts with its target or
@@ -1478,6 +1486,119 @@ reaches the default branch only through the owner's approval of the release (§6
     (`git worktree prune`); at server start, after unfinished runs are failed and leftover sandboxes removed (§5
     "Sandbox before worktree"), the same is done for every clone on disk. The worktree of a live run, `needs_human`
     included, is never touched. A run's sandbox, which bind-mounts its worktree, is always removed first.
+
+#### Verdicts
+
+Reviewer and approver verdicts come in two formats; both are valid, and the server never re-parses older stages.
+The schemas (`Verdicts.REVIEW`, `Verdicts.APPROVAL`, handed to `--json-schema`) keep `additionalProperties: false`
+and the old `required` lists (`verdict`, `summary`, and `findings` for reviewers); a finding requires only `severity`.
+
+```json
+{ "verdict": "ESCALATE", "summary": "two to five sentences, for the git history",
+  "headline": "one sentence: why a human is needed",
+  "blockers": [ { "title": "…", "why": "…", "resolve": "what the person should do",
+                  "commands": ["./gradlew build"], "decision": false } ],
+  "evidence": ["what was run or checked, and the result"], "notes": ["non-blocking remark"] }
+
+{ "verdict": "CHANGES", "summary": "two or three sentences",
+  "headline": "the verdict in plain words", "checked": ["verified and fine"],
+  "findings": [ { "severity": "major", "file": "path or null", "line": 120, "endLine": 134,
+                  "problem": "one sentence", "impact": "why it matters",
+                  "reproduce": ["step; commands in code"], "fix": "suggested fix", "previous": 1 } ] }
+```
+
+- **Parsing** (`Verdicts.parse`, pure). A verdict is valid exactly when `verdict` is in the allowed set, as before;
+  no structured field can make it invalid. Fields of the wrong type are ignored, invalid list entries dropped one by
+  one, strings trimmed and blank ones treated as absent. Longer text is cut and ends with `…`:
+
+  | Field | Cap |
+  |---|---|
+  | `headline` | 300 characters |
+  | blockers | 10; `title` 200, `why` and `resolve` 1000 characters each |
+  | blocker `commands` | 5 per blocker, 1000 characters each; blank or NUL-containing ones dropped |
+  | `evidence`, `notes`, `checked` | 20 entries of 500 characters each |
+  | finding `problem` | 500 characters |
+  | finding `impact`, `fix` | 2000 characters each |
+  | finding `reproduce` | 10 steps of 2000 characters each |
+  | finding `line`, `endLine` | integers 1..10 000 000 |
+
+  A blocker without a `title` is dropped; `decision` defaults to false. `endLine` is dropped when `line` is absent or
+  `endLine < line`. A finding is kept when it has a `problem` or a `detail`; without `detail`, `detail` is composed
+  from the parts (`<problem>\n\n**Why it matters:** <impact>\n\n**How to reproduce:**\n1. <step>…\n\n**Suggested
+  fix:** <fix>`, absent parts left out), so every consumer of `detail` keeps working. A finding with a `file` gets
+  `diffAnchor` = `diff-` + lowercase hex SHA-256 of the path (GitHub's anchor in a pull request's files view).
+- **Previous findings.** A review prompt for a round in which the same role already has a verdict on the run (fix
+  rounds, update rounds, follow-up reviews, sync fix rounds) carries `<your_previous_findings>`: that role's findings
+  from its latest earlier verdict, numbered (`1. [major] path:120 — <problem, or the first line of detail>`), or
+  `(none)`, and asks the reviewer to set `previous` to the number of the same problem and not to repeat fixed ones.
+  `previous` is kept only within 1..(the number listed), else null. The run page compares rounds only through it.
+- **Storage.** `stages.details` (JSONB, V37) holds what `summary` and `findings` do not: reviewers `{ headline,
+  checked }`, the approver `{ headline, blockers, evidence, notes }` as parsed; null for old stages and unstructured
+  verdicts. The findings' new fields live in `stages.findings`; old rows decode with the defaults.
+- **Text for agents.** One helper (`Verdicts.findingLine`) writes a finding in the fix prompts, the approver's
+  `<reviews>` and the advisor's context: `- [sev] <file[:line[-endLine]] or (general)>: <detail>` (identical to
+  before without `line`), with the reviewer's headline before its summary when there is one.
+- **Structured escalation.** An approver verdict is structured when it is `ESCALATE` and has a headline or at least
+  one blocker (without a headline, the first blocker's title is the headline). A structured `APPROVE` stores
+  headline, evidence and notes on its stage, never blockers, and never escalates.
+
+#### Escalation blockers
+
+A structured escalation is stored on the run (`runs.escalation`, JSONB, V37; `Run.escalation`) when the approver
+stage finishes, under every merge policy, with every blocker `open`; any other approver result stores NULL, and an
+update round clears it when it creates its stages. It is kept after the run ends, as the record. Both approver paths
+(the pipeline's and the update round's) share `Orchestrator.concludeApproval`.
+
+- **`run.error`** is `The approver escalated: <headline>` for a structured escalation, `The approver escalated:
+  <summary>` for an unstructured one; the `owner_approves` + `APPROVE` text is unchanged.
+- **Comments.** `Verdicts.escalationMarkdown` renders `**Blockers**` (numbered: `**<title>**`, ` (decision)`, ` —
+  <why>`, an indented `To resolve: <resolve>` line, the commands in one indented `sh` code fence whose backticks are one
+  longer than the longest backtick run in them, at least three), `**Evidence**` and `**Minor notes**` (bullets); empty
+  sections are omitted. Policies `automatic` and `owner_approves`: the issue comment is `**Agern: needs a human.** The
+  approver escalated: <headline>`, the block, then the `Pull request: …` paragraph and the approval sentence as
+  before; the pull request gets one comment with the same first line and the block (best effort). Policy `github`: see
+  §6 "Merge policy". Unstructured escalations produce exactly the comments from before, and nothing on the pull request.
+- **States.** `open`, `resolved` (with an optional note) and `confirmed` (decision blockers: the note is the decision
+  text). Each change records `by` (username) and `at`. A check never changes a blocker's state.
+- **Routes** (owner only; everyone else 403, admins included). Common refusals, in order: 404 run not found or not
+  visible; 403 `forbidden`; 409 `run_not_waiting` unless `needs_human`; 404 `blocker_not_found` without an escalation
+  or for a number (1-based) out of range.
+  - `PUT /api/runs/{id}/blockers/{n}` `{ state: 'resolved' | 'open', note? }`: then 400 for another `state` or a note
+    over 2000 characters. `resolved` on a non-decision blocker stores the trimmed note (blank → null); on a decision
+    blocker it needs a non-blank note (422 `decision_required`, "Write the decision to confirm this blocker") and the
+    state becomes `confirmed`. `open` reopens and clears the note. The escalation is read and written under
+    `SELECT … FOR UPDATE` (`RunStore.updateEscalation`), so a check's result and a resolve never overwrite each other.
+  - `POST /api/runs/{id}/blockers/{n}/check` ("Run in sandbox") → 202 with the check `running`; then, under the run's
+    conversation lock, 409 `blocker_has_no_commands`, `review_in_progress`, `agent_busy`, `check_running` (any check
+    of the run running), `sandbox_unavailable` (sandboxes off or the run's decision not `approved`; the message is
+    "This run has no sandbox: <stored reason>"), `run_worktree_missing`.
+  - `DELETE /api/runs/{id}/blockers/{n}/check` stops that blocker's running check ("Stopped by <username>"); 409
+    `check_not_running` otherwise.
+  Every route answers the updated `Run`, publishes it and, for a release run, its release (the held row's count).
+- **The check** is a job of the run in its own map (not the pipeline's jobs) on the orchestrator's scope. It makes
+  the sandbox decision again exactly as an update round does (`runContext`, `sandboxDefinitionRef`,
+  `sandboxes.prepare` with the run's worktree, run directory and project files), then runs the blocker's **stored**
+  commands in order with `SandboxManager.exec` (build scope, default platform, foreground, the server's time limit and
+  output tail) on the latest approver stage's session, so each command's full log is in that transcript. It stops at
+  the first command that exits non-zero, times out or cannot be run; each result is recorded (`output`: the last 4000
+  characters of the returned tail) and published as it arrives. It always releases the sandbox (in a `finally` under
+  `NonCancellable`) and ends `passed` (all exited 0), `failed` (a non-zero exit or a timeout), `error` (the decision
+  is no longer `approved`, the sandbox could not be created, a tool error; `message` at most 2000 characters) or
+  `stopped`. No request carries command text: the server runs only commands stored in the escalation, addressed by
+  blocker number.
+- **Other paths during a check.** Approve, merge anyway, update and cancel stop the check first (it ends `stopped`,
+  "The run's sandbox was removed", its sandbox removed) and then behave as before; a message to the advisor is 409
+  `check_running`. Server shutdown cancels the job; at start, every check still `running` becomes `stopped` ("The
+  server restarted"), where `needs_human` runs are repaired (`RunStore.recoverConversationsAfterRestart`).
+- **Approval is not refused** because of open blockers (`POST …/approve`, `/factory approve`, `factory_approve_run`);
+  the confirmation is the run page's (§10). When a run with at least one blocker is merged with a person's approval
+  (`mergeApprovedBy`, or "Merge anyway"), `afterMerge` posts once on the pull request:
+  ``**Agern:** merged with the approval of @<approver> after the approver escalated. Blockers:`` and one numbered line
+  per blocker — `✅ **<title>** — resolved by @<by>: <note>`, `✅ **<title>** — decision confirmed by @<by>: <note>` or
+  `⚠️ **<title>** — open when merged` (`: <note>` omitted without a note; ` (commands passed in the sandbox)` appended
+  when its latest check passed).
+- **Release.** `ReleaseIssue.openBlockers` counts the `open` blockers of the linked run's escalation while that run is
+  `needs_human` (null otherwise or without blockers); the held row's note is the run's error, i.e. the headline form.
 
 #### Checks before a merge
 
@@ -2115,7 +2236,9 @@ from base branch" on the `ready` or `needs_human` run), and an approved round en
   the issue gets ``**Agern: ready for review.** Pull request <url> passed all reviewers. Approver's assessment
   (<VERDICT>): <summary>`` + ``This project merges on GitHub: review and merge the pull request there. Agern does not
   merge it and follows it until it is merged or closed.`` + `` Reviewers requested: @a, team `x`.`` or `` Requesting
-  reviewers failed: <message>.`` (a workspace member run: the same text on the pull request too); the `needs-human`
+  reviewers failed: <message>.`` (a workspace member run: the same text on the pull request too). For a structured
+  escalation (§6 "Escalation blockers") the assessment is the headline instead of the summary, the blockers' Markdown
+  block follows after the last paragraph, and the text is always posted on the pull request too; the `needs-human`
   label is removed; the worktree is removed; the run becomes `ready` (error and failure cleared, `endedAt` set). The
   issue stays open and nothing is merged. Agern's pull requests are never drafts, so "ready for review" needs no
   GitHub call. When reviewers still request changes after the last fix round the run goes to `needs_human` as usual;
@@ -2502,15 +2625,17 @@ or cancel. Talking never changes the run's status and never approves anything. M
   the owner's effective `builder` model, and records the worktree's `HEAD` as the run's *reviewed commit*. One message
   is in flight at a time: a message while the agent answers (or while the run is reconciled after its turn) is 409
   `agent_busy`. Refusals, in this order: 404, 403 `forbidden`, 409 `run_not_waiting`, 400 (blank or over 100 000
-  characters), 409 `review_in_progress`, 409 `agent_busy`, 422 `claude_credential_required`, 409 `too_many_agents`
+  characters), 409 `review_in_progress`, 409 `agent_busy`, 409 `check_running` (a blocker check runs, §6 "Escalation
+  blockers"), 422 `claude_credential_required`, 409 `too_many_agents`
   (no live process and no free slot), 409 `run_worktree_missing`.
 - **Context.** Every new process (fresh or resumed) gets, before the owner's first message to it, a `<run_context>`
   block rebuilt from the database and GitHub: run id, repository, issue, why it needs a human (`run.error`), branch,
   base ref, pull request, merge target and the release note; how to inspect the change (`git diff <base>...HEAD`,
   `git log <base>..HEAD`); the issue text (the stored title when GitHub cannot be read); `<spec>` (the spec-writer's
   final text), `<builder_summary>` (the latest builder's), `<reviews>` (each reviewer's latest verdict with round,
-  summary and findings), `<approver>` (verdict and summary, or that it did not run), and that the run has no sandbox
-  now. Then `Message from the run owner (<username>):` and the text; later messages to the same process carry only
+  summary and findings), `<approver>` (verdict and summary, or that it did not run; with an escalation its headline and each blocker as
+  `n. [open|resolved|confirmed] <title> — <why>; to resolve: <resolve>; commands: …; note: …`), and that the run has
+  no sandbox now. Then `Message from the run owner (<username>):` and the text; later messages to the same process carry only
   that prefix. The transcript's `user` event holds the owner's text as written; a `system` info event at each launch
   says the agent was given the run's context. The prompt marks the context as data, not instructions.
 - **Changes.** The advisor may change code when asked, and must commit; it never pushes, merges or comments on
@@ -3781,7 +3906,8 @@ type ReleaseIssue = { number: number; title: string; kind: IssueKind;   // title
   prNumber: number | null; prUrl: string | null;     // that run's pull request into the release branch
   retryMode: 'continue' | 'step' | null;    // a waiting issue retried from runId (§6 "Retrying a run")
   targetRepo: string | null; targetDir: string | null;  // the member its run targets; null: project repository / no run
-  waiting: RunWait | null };                // while running and its run waits for the network (§6 "Transient failures")
+  waiting: RunWait | null;                  // while running and its run waits for the network (§6 "Transient failures")
+  openBlockers: number | null };            // open blockers of its run's structured escalation while that run needs a human
 type RunWait = { reason: 'network'; since: string; nextAttemptAt: string;  // ISO instants
   attempt: number;                          // failed attempts of the current streak (≥ 1)
   detail: string };                         // what failed (≤ 500 characters)
@@ -3850,11 +3976,23 @@ type Stage = { id: string; role: StageRole;
   model: string;             // the model the stage runs (or ran) with; set when the stage is created
   status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
   verdict: 'PASS' | 'CHANGES' | 'APPROVE' | 'ESCALATE' | null; summary: string | null;
-  findings: { severity: string; file: string | null; detail: string }[];
+  findings: Finding[];
+  headline: string | null;   // a structured verdict's one sentence (§6 "Verdicts"); null for the old format
+  checked: string[];         // reviewers: verified and fine
+  evidence: string[]; notes: string[];  // the approver
   sessionId: string | null; startedAt: string | null; endedAt: string | null;
   screenshots: Screenshot[];    // ux / ui-design only (§6 "Screenshots"), attach order; [] for other stages
   images: GeneratedImage[];     // images the stage's agent generated (spec-writer, builder), oldest first
   warning: string | null };     // a warning that never fails the stage, e.g. "UI change reviewed without screenshots: …"
+
+type Finding = { severity: string; file: string | null;
+  detail: string;            // always set: the old free text, or composed from the parts
+  line: number | null; endLine: number | null;
+  problem: string | null;    // set in the structured format
+  impact: string | null; reproduce: string[]; fix: string | null;
+  previous: number | null;   // 1-based number of the same finding in the role's previous verdict
+  diffAnchor: string | null };  // `diff-<sha256(file)>`, for `<prUrl>/files#<diffAnchor>R<line>`
+// All agent text is untrusted: Markdown through the Markdown component, or plain text.
 
 type GeneratedImage = { id: string; repo: string; origin: 'chat' | 'run'; sessionId: string;
   owner: { username: string; displayName: string }; provider: string; model: string;
@@ -3906,8 +4044,21 @@ type Run = { id: string; repo: string; issueNumber: number; issueTitle: string; 
   overlaps: RunOverlap[];          // other active runs of the project when it started (a warning; §6 "Other active runs")
   partial: boolean;                // a partial delivery: merging it leaves the issue open (§6 "Partial delivery")
   partialSetBy: string | null;     // who marked it partial or complete on the run page; null when the spec decided
-  delivery: RunDelivery | null };  // the spec's Delivery plan (agent text: plain text only)
+  delivery: RunDelivery | null;  // the spec's Delivery plan (agent text: plain text only)
+  escalation: RunEscalation | null };  // the approver's structured escalation (§6 "Escalation blockers"); kept after the run ends
 type RunDelivery = { delivers: string; remaining: string[] };
+type RunEscalation = { headline: string; evidence: string[]; notes: string[]; blockers: RunBlocker[] };
+type RunBlocker = { title: string; why: string | null; resolve: string | null; commands: string[]; decision: boolean;
+  state: 'open' | 'resolved' | 'confirmed';
+  note: string | null;              // the owner's note, or the decision text
+  by: string | null; at: string | null;  // username and time of the last state change
+  check: BlockerCheck | null };     // the latest "Run in sandbox"
+type BlockerCheck = { state: 'running' | 'passed' | 'failed' | 'error' | 'stopped';
+  by: string; startedAt: string; endedAt: string | null;
+  message: string | null;           // why it could not run, or was stopped
+  results: { command: string; exitCode: number | null; timedOut: boolean; durationMs: number;
+             output: string;        // the last 4000 characters
+             truncated: boolean }[] };
 
 type RunUpdate = { number: number; round: number; maxRounds: number;
   trigger: 'owner' | 'release' | 'base_moved';  // release, base_moved: automatic
@@ -4333,6 +4484,9 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/runs/{id}/update` | → `Run` | "Update from base branch" (§6 "Keeping runs up to date"): owner only (403 for everyone else, admins included; 404 when not visible); 422 `claude_credential_required`; 409 `update_unavailable` (not `needs_human`, or `ready` under policy `github`; a release or sync run; limit reached; switched off; no pull request), `base_not_moved` (no round used), `review_in_progress`, `agent_busy`, `run_worktree_missing`, `active_run_exists` and `pull_request_closed` (a `ready` run); answers the same run, now `building` |
 | `POST /api/runs/{id}/merge-anyway` | `{ headSha }` → `Run` | owner only (403); 409 `merge_on_github` for a run of merge policy `github`; merges although the checks on `headSha` have not passed, bound to that commit; 409 `run_not_overridable` (not `needs_human`/`waiting_for_checks`, no pull request, or checks not blocking), `checks_changed` (`headSha` is not the recorded checks' commit), and from `needs_human` `review_required` / `review_in_progress` / `agent_busy`; 409 `pull_request_merged` / `pull_request_closed` after an outside merge or close; web only, no MCP tool or chat command (§6 "Checks before a merge") |
 | `PUT /api/runs/{id}/partial` | `{ partial: boolean }` → `Run` | owner only (404 not visible, 403 `forbidden` for everyone else, admins too); 409 `partial_not_supported` (release or sync run), 409 `run_not_waiting` (not `needs_human`); rewrites the pull request's first line `Closes #N` ↔ `Part of #N` first, 502 `github_error` when GitHub fails (nothing changes); same value: no-op (§6 "Partial delivery") |
+| `PUT /api/runs/{id}/blockers/{n}` | `{ state: 'resolved' \| 'open', note?: string }` → `Run` | owner only; refusals in order: 404 not visible, 403 `forbidden` (admins too), 409 `run_not_waiting`, 404 `blocker_not_found`, then 400 (unknown state, note over 2000 characters), 422 `decision_required` (a decision blocker without a note); `resolved` → `resolved` or `confirmed` (decision), `open` reopens and clears the note (§6 "Escalation blockers") |
+| `POST /api/runs/{id}/blockers/{n}/check` | → 202 `Run` (the check `running`) | "Run in sandbox", owner only; the common refusals, then 409 `blocker_has_no_commands`, `review_in_progress`, `agent_busy`, `check_running`, `sandbox_unavailable`, `run_worktree_missing`; runs the blocker's stored commands in a sandbox created for the check and removed afterwards (§6 "Escalation blockers") |
+| `DELETE /api/runs/{id}/blockers/{n}/check` | → `Run` | owner only; the common refusals, then 409 `check_not_running`; the check ends `stopped` ("Stopped by <username>") and its sandbox is removed |
 | `POST /api/runs/{id}/conversation` | `{ text }` → 202 `{ status: 'accepted', sessionId }` | owner only (403 for everyone else, admins too), only in `needs_human` (409 `run_not_waiting`). Talks to the run's advisor; the first message creates its session. 400 blank / too long, 409 `review_in_progress`, 409 `agent_busy`, 422 `claude_credential_required`, 409 `too_many_agents`, 409 `run_worktree_missing` |
 | `POST /api/runs/{id}/review` | → `Run` | "Review again": owner only (403 admins too), only in `needs_human`; starts a follow-up review of changes from the conversation. 409 `review_in_progress`, `agent_busy`, `nothing_to_review` (no conversation, or nothing changed since the last completed review); 422 `claude_credential_required` |
 | `POST /api/runs/{id}/cancel` | → `Run` | owner or admin; a forced outside check first: a run that ended that way answers 409 "Run is already merged" / "Run is already cancelled" |
@@ -4957,13 +5111,58 @@ reads "reviewing changes", "changes not reviewed" or "waiting for owner". The ow
 "✓ Approve & merge", which selects the node and focuses the composer; approve is disabled while the follow-up review
 is not `none` or the advisor is `starting`/`running`, with a hint linked by `aria-describedby`. When the run's latest
 approver verdict is `ESCALATE` (`approverEscalation`), "✓ Approve & merge" does not merge at once: it opens the dialog
-"Merge against the approver's advice?" with the approver's summary (Markdown, a `note` "The approver's reason"), which
-pull request goes into which branch, and "Don't merge" (focused) / "Merge anyway"; only the latter approves. The panel
+"Merge against the approver's advice?" with the approver's summary (Markdown, a `note` "The approver's reason"; with a
+headline, the headline followed by the summary), which pull request goes into which branch, and "Don't merge"
+(focused) / "Merge anyway"; only the latter approves. A structured escalation changes this (below, "Escalation
+blockers"). The panel
 (`stage-detail` layout) shows the blurb, model, cost and turns, a `role="status"` line for the review state, "Review
 again" for the owner in state `required`, and the transcript (`ChatView` in advisor mode: text only, no `/factory`
 commands, Esc interrupts) with the owner-only composer "Message the agent". Follow-up rounds are labelled
 "follow-up N" (N = round − `followUpFrom` + 1) in the rounds strip, round tabs, node notes and the header's round
 line. On the agents page an advisor links to `?stage=human` and shows "waiting for input" when idle.
+
+**Escalation blockers** (§6 "Escalation blockers"; `web/src/components/verdict/EscalationPanel.tsx`). When
+`run.escalation` is set and the latest approver verdict is `ESCALATE`, a `<section aria-label="Why this run needs a
+human">` spans the content width under the header: the headline as its heading, "N of M blockers open" (`role="status"`;
+"All M blockers resolved" at zero), a numbered list of blockers (title, a "decision" tag, a state tag; "Why" and "To
+resolve" as labelled parts; each command in its own monospace block with a `CopyButton` "Copy command: <command>"; the
+note with who and when), then collapsed `<details>` "Evidence <n>", "Minor notes <n>" and "Show full text" (the
+approver's summary as Markdown). The red `.run-error` box is hidden while `run.error` is exactly `The approver
+escalated: <headline>`, and shows as before (above the panel) with any other text; a run without an escalation shows
+only the box. For the owner of a `needs_human` run each blocker has: **Run in sandbox** (blockers with commands;
+disabled with a hint "This run has no sandbox: <reason>" when the run's sandbox is not `approved`, or while any check
+runs), "Running in the sandbox…" (`role="status"`) with **Stop**, then per command the exit code or "timed out", the
+duration and the output tail in a collapsed `<details>` "Output" (opened for the failing command), the overall
+"Passed", "Failed", "Could not run: <message>" or "Stopped", and after a pass **Mark resolved** with the note
+"Commands passed in the sandbox."; **Mark resolved** (inline form, optional "Note", at most 2000 characters);
+**Confirm** for decision blockers (required "Decision", "Confirm decision" disabled while blank); **Reopen**; and
+**Ask the agent**, which selects the `human` node and puts a quote of the blocker (`> **Blocker n: <title>**`, `> <why>`,
+`> To resolve: <resolve>`, a blank line) into the composer without sending it (disabled with the composer's hint while
+a follow-up review runs). Errors show in a `role="alert"` line at the blocker; focus returns to the blocker's title
+after a change. Everyone else, and every run that is not `needs_human`, sees the panel read-only. With blockers, "✓
+Approve & merge" is followed by "N of M blockers open" (or "All blockers resolved", linked by `aria-describedby`);
+with none open it merges without the dialog, with open ones the dialog lists them ("These blockers are still open:",
+`role="note"`, `aria-label="Open blockers"`) instead of the summary. Without blockers, and for every unstructured
+escalation, the dialog is as before.
+
+**Verdicts** (§6 "Verdicts"; `VerdictPanel.tsx`, `VerdictOutline.tsx`, `components/verdict/model.ts`). For stage roles
+`.stage-detail` is one column at every width: the info head (role, blurb, round tabs, facts), the verdict across the
+full width, screenshots and images, then the transcript (the `human` and issue nodes keep their layout). The verdict
+shows the headline as the lead sentence (old format: the summary as before), a collapsed "What was checked <n>", the
+summary behind "Show full text" when there is a headline, and the findings sorted by severity (blocker, major, minor,
+nit, others; stable within one) as cards: a severity tag coloured for the real values, the round status, the `problem`
+as the title, the location `path:120–134` linked to `<prUrl>/files#<diffAnchor>R<line>[-R<endLine>]` (new tab; plain
+text without a pull request), and labelled parts "Why it matters", "How to reproduce" (ordered list, Markdown) and
+"Suggested fix"; a part over 600 characters is clamped behind "more"/"less" (`aria-expanded`). An old-format finding
+shows the file and its `detail` as before. The round status (`components/pipeline/model.ts`) compares consecutive
+verdicts of the same role and shows only when the later one is structured: "new" or "still open" (a valid `previous`)
+on the later finding, "resolved in <round>" or "still open in <round>" on the earlier one. An approver stage shows its
+headline, "Evidence", "Minor notes" and the full text, with "See the blockers above" while the run has an escalation.
+Above the stage detail an outline (`aria-label="Verdicts"`) has one row per role's latest verdict — role, round,
+verdict, headline (or the first 140 characters of the summary) and the findings by severity ("1 major · 2 minor",
+"no findings") — each a button (`aria-expanded`, collapsed by default) that expands the verdict with "Open stage".
+Labelled parts sit beside a label column from 900 px up; commands and code scroll horizontally in their box, paths
+wrap anywhere; at 390 px nothing scrolls the page sideways and headlines and titles come before the long parts.
 
 On the run page, a selected stage (the selected round's stage row) that has screenshots shows a "Screenshots <n>"
 section after its findings: a wrapping grid of lazily loaded thumbnails with their captions as `figcaption`. A
@@ -5074,7 +5273,8 @@ who may change nothing see "Only <owner>, who started this release, and admins c
 release?" explains the branch, the credentials used and that merged issues stay open (Cancel has focus; errors in
 `role="alert"`; "Starting…" while the request runs); "Cancel release?" offers "Keep building" (focused) and
 "Cancel release". Each issue shows a state badge with its text, a "run" link to its latest release run, and the
-note for held and skipped issues; "Retry #n" (owner, held or skipped), which opens the retry dialog (§10 "Retrying a
+note for held and skipped issues (for a structured escalation the note is "The approver escalated: <headline>", and
+with `openBlockers` set the row adds "N open blocker(s)" or "all blockers resolved"); "Retry #n" (owner, held or skipped), which opens the retry dialog (§10 "Retrying a
 run") — a waiting issue retried with `continue` or `step` says "Continues from the commits of its run when its turn
 comes." / "Retries the failed step of its run when its turn comes."; in a started release moving is owner-only
 among `waiting` issues and removing is for the owner or admins on `waiting`, `held` and `skipped` issues (any issue

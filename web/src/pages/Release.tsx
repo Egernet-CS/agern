@@ -449,6 +449,11 @@ export function ReleasePage() {
                     {started && (i.state === 'held' || i.state === 'skipped' || i.state === 'waiting') && i.note && (
                       <span className="ro-note small">{i.note}</span>
                     )}
+                    {started && i.state === 'held' && i.openBlockers != null && (
+                      <span className={`ro-note ro-blockers small ${i.openBlockers > 0 ? 'ro-blockers--open' : ''}`}>
+                        {i.openBlockers === 0 ? 'all blockers resolved' : `${i.openBlockers} open blocker${i.openBlockers === 1 ? '' : 's'}`}
+                      </span>
+                    )}
                     {started && i.state === 'waiting' && i.retryMode && (
                       <span className="ro-note small">
                         {i.retryMode === 'update'

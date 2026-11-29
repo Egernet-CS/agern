@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunUpdate, Stage, Verdict } from '../../api/types';
-import { approverEscalation, buildNodes, isFollowUp, roundName } from './model.ts';
+import { approverEscalation, buildNodes, findingStatuses, isFollowUp, openBlockers, roundName } from './model.ts';
 
 const approver = (round: number, verdict: Verdict | null, summary: string | null) =>
   ({ role: 'approver', round, verdict, summary, status: 'done' }) as unknown as Stage;
@@ -156,4 +156,36 @@ test('the merge node names the base branch; "merge to release" only for release 
     'merge to develop',
   );
   assert.equal(buildNodes(policyRun('ready', { mergePolicy: 'github', baseBranch: 'dev', releaseId: null, targetRepo: null }), new Map()).merge.title, 'merge on GitHub');
+});
+
+const reviewer = (id: string, round: number, findings: Partial<Stage['findings'][number]>[], headline: string | null = 'h') =>
+  ({ id, role: 'code', round, verdict: 'CHANGES', status: 'done', headline, findings: findings.map((x) => ({ severity: 'major', file: null, detail: 'd', ...x })) }) as unknown as Stage;
+const runOf = (stages: Stage[]) => ({ stages, conversation: { followUpFrom: null }, updates: [] }) as unknown as Run;
+
+test('round status: new, still open and resolved between structured verdicts', () => {
+  const r0 = reviewer('a', 0, [{ problem: 'one' }, { problem: 'two' }, { problem: 'three' }]);
+  const r1 = reviewer('b', 1, [{ problem: 'two again', previous: 2 }, { problem: 'fresh' }, { problem: 'bad ref', previous: 9 }]);
+  const run = runOf([r0, r1]);
+  assert.deepEqual(findingStatuses(run, r0), [['resolved in fix round 1'], ['still open in fix round 1'], ['resolved in fix round 1']]);
+  assert.deepEqual(findingStatuses(run, r1), [['still open'], ['new'], ['new']]);
+});
+
+test('round status: none for old formats', () => {
+  const old0 = reviewer('a', 0, [{}], null);
+  const old1 = reviewer('b', 1, [{ previous: 1 }], null);
+  assert.deepEqual(findingStatuses(runOf([old0, old1]), old0), [[]]);
+  assert.deepEqual(findingStatuses(runOf([old0, old1]), old1), [[]]);
+  // A structured verdict after an old one says new / still open, the old one says nothing about the next.
+  const s1 = reviewer('c', 1, [{ problem: 'p', previous: 1 }]);
+  assert.deepEqual(findingStatuses(runOf([old0, s1]), s1), [['still open']]);
+  assert.deepEqual(findingStatuses(runOf([old0, s1]), old0), [['still open in fix round 1']]);
+  // A single verdict has no status.
+  assert.deepEqual(findingStatuses(runOf([s1]), s1), [[]]);
+});
+
+test('open blockers of a run', () => {
+  const b = (state: string) => ({ state }) as never;
+  assert.equal(openBlockers({ escalation: null }), null);
+  assert.equal(openBlockers({ escalation: { headline: 'h', evidence: [], notes: [], blockers: [] } }), null);
+  assert.equal(openBlockers({ escalation: { headline: 'h', evidence: [], notes: [], blockers: [b('open'), b('resolved')] } }), 1);
 });
