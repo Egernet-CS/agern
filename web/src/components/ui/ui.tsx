@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunStatus, SessionKind, SessionStatus } from '../../api/types';
+import { checkStateWords } from '../../lib/releaseGate';
+import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunCheckItem, RunStatus, SessionKind, SessionStatus } from '../../api/types';
 
 /** Decorative artwork from /art that degrades to a gradient (never a broken-image icon). */
 export function Art({ src, className = '', children }: { src: string; className?: string; children?: ReactNode }) {
@@ -282,5 +283,40 @@ export function ProjectIcon({ name, iconUrl, size }: { name: string; iconUrl: st
     <span className={`project-icon ${iconUrl && !failed ? 'has-image' : ''}`} style={{ width: size, height: size }} aria-hidden>
       {iconUrl && !failed ? <img src={iconUrl} alt="" onError={() => setFailed(true)} decoding="async" /> : letter}
     </span>
+  );
+}
+
+/** A check's name: a link (new tab) when GitHub gave an https URL. Name and URL are untrusted and rendered as text. */
+export function CheckName({ item }: { item: Pick<RunCheckItem, 'name' | 'url'> }) {
+  return item.url?.startsWith('https://') ? (
+    <a href={item.url} target="_blank" rel="noopener noreferrer">{item.name}</a>
+  ) : (
+    <span>{item.name}</span>
+  );
+}
+
+/**
+ * The checks that have not passed, one per line: the name (a link when it has one), what it is and, for a check the
+ * target branch's rules require, a "required" pill naming the rules.
+ */
+export function CheckList({ items, base, className = 'checks-list' }: { items: RunCheckItem[]; base: string | null | undefined; className?: string }) {
+  if (items.length === 0) return null;
+  return (
+    <ul className={className}>
+      {items.map((c, i) => (
+        <li key={i}>
+          <CheckName item={c} /> — {checkStateWords(c)}
+          {c.required && (
+            <>
+              {' '}
+              <span className="pill pill--idle pill--required">required</span>{' '}
+              <span className="muted small">
+                by the repository&apos;s rules on <code>{base ?? 'the target branch'}</code>
+              </span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }

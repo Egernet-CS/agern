@@ -103,13 +103,19 @@ test('checks gate the release: pending waits, a failure holds it, green releases
   const section = page.getByRole('region', { name: 'Release pull request' });
   const checks = section.locator('.release-checks');
   await expect(checks).toContainText('checks pending');
-  await expect(checks).toContainText('Pending: ci/e2e');
+  await expect(section.locator('.checks-list')).toContainText('ci/e2e — pending');
+  await expect(section.locator('#release-ready-status')).toHaveText('Waiting for checks (0 of 1 passed).');
   await expect(page.getByLabel('Release mode')).toHaveValue('manual');
 
-  // Manual: approval is not blocked by the checks, but the dialog says what it would skip.
+  // Manual: approving while checks run records the approval and Agern releases it once they pass; the dialog says so
+  // and offers to release now (no rule of the repository requires the check).
   await section.getByRole('button', { name: 'Approve and release' }).click();
   const confirm = page.getByRole('dialog', { name: `Release ${name}?` });
-  await expect(confirm).toContainText('Some checks have not finished yet (Pending: ci/e2e). Approving merges it without waiting for them.');
+  await expect(confirm).toContainText(
+    `Some checks have not finished yet (0 of 1 passed): ci/e2e. Agern releases it as soon as they pass; you do not need to come back. A new commit on release/${name} withdraws the approval.`,
+  );
+  await expect(confirm.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
+  await expect(confirm.getByRole('button', { name: 'Release now without waiting' })).toBeVisible();
   await confirm.getByRole('button', { name: 'Cancel' }).click();
   await expect(confirm).toBeHidden();
 

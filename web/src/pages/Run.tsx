@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isRunActive, isRunWorking, isSyncRun, runRef, type AgentSession, type GeneratedImage, type Run, type RunCheckItem, type RunUpdate, type Screenshot, type StageRole } from '../api';
+import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isRunActive, isRunWorking, isSyncRun, runRef, type AgentSession, type GeneratedImage, type Run, type RunUpdate, type Screenshot, type StageRole } from '../api';
 import { ChatView } from '../components/chat/ChatView';
 import { RunProjectFilesLine } from '../components/files/FilesBits';
 import { RunSandboxLine } from '../components/sandbox/SandboxBits';
@@ -13,7 +13,8 @@ import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
-import { Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
+import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
+import { checkStateWords } from '../lib/releaseGate';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
 import { between, bytes, cost, dateTime, duration, modelLabel, shortId, timeAgo } from '../lib/format';
@@ -168,8 +169,17 @@ export function RunPage() {
   // Checks before the merge (docs/ARCHITECTURE.md §6 "Checks before a merge"): the owner may merge anyway while they block it.
   const checks = run.checks ?? null;
   const checksBlock = checks !== null && BLOCKING_CHECK_STATES.includes(checks.state);
+  // Never over GitHub's rules: checks the repository's rules require must pass (the server refuses too).
+  const byRules = !!checks?.byRules;
   const canMergeAnyway =
-    isOwner && run.prNumber !== null && checksBlock && (run.status === 'waiting_for_checks' || run.status === 'needs_human');
+    isOwner && run.prNumber !== null && checksBlock && !byRules && (run.status === 'waiting_for_checks' || run.status === 'needs_human');
+  const rulesBase = checks?.base ?? run.baseBranch ?? 'the default branch';
+  const rulesNote = checksBlock && byRules && (run.status === 'waiting_for_checks' || run.status === 'needs_human') && (
+    <span className="muted small">
+      Required by the repository&apos;s rules on <code>{rulesBase}</code>;{' '}
+      {run.status === 'waiting_for_checks' ? 'it merges by itself when they pass.' : 'fix them, then approve again.'}
+    </span>
+  );
 
   const act = async (kind: 'approve' | 'cancel' | 'retry-now' | 'give-up' | 'merge-anyway', closeIssue?: boolean) => {
     setBusy(kind);
@@ -319,12 +329,14 @@ export function RunPage() {
                 Talk to the agent
               </button>
               {!onGitHub && mergeAnywayButton}
+              {!onGitHub && rulesNote}
               {approveHint && !onGitHub && <span id="approve-hint" className="muted small">{approveHint}</span>}
             </>
           )}
           {run.status === 'needs_human' && !isOwner && !onGitHub && <span className="muted small">Waiting for {run.owner.username} to approve.</span>}
           {run.status === 'ready' && updateFromBaseButton}
-          {run.status === 'waiting_for_checks' && (isOwner ? mergeAnywayButton : <span className="muted small">Waiting for checks; it merges by itself.</span>)}
+          {run.status === 'waiting_for_checks' &&
+            (byRules ? rulesNote : isOwner ? mergeAnywayButton : <span className="muted small">Waiting for checks; it merges by itself.</span>)}
           {(run.status === 'failed' || run.status === 'cancelled' || (run.status === 'needs_human' && run.failureKind === 'project_file_committed')) &&
             isOwner && !isSyncRun(run) && (
             <button className="btn btn--primary" onClick={() => setRetrying(true)} disabled={busy !== null}>Retry…</button>
@@ -509,7 +521,7 @@ export function RunPage() {
               <ul className="checks-list">
                 {checks.items.map((c, i) => (
                   <li key={i}>
-                    <CheckName item={c} /> — {c.state === 'failed' ? `failed (${c.conclusion ?? 'unknown'})` : 'pending'}
+                    <CheckName item={c} /> — {checkStateWords(c)}
                   </li>
                 ))}
               </ul>
@@ -736,15 +748,6 @@ function OverlapsNotice({ run, repo }: { run: Run; repo: string }) {
   );
 }
 
-/** A check's name: a link (new tab) when GitHub gave an https URL. Name and URL are untrusted and rendered as text. */
-function CheckName({ item }: { item: RunCheckItem }) {
-  return item.url?.startsWith('https://') ? (
-    <a href={item.url} target="_blank" rel="noopener noreferrer">{item.name}</a>
-  ) : (
-    <span>{item.name}</span>
-  );
-}
-
 /** While the run waits for the checks on its pull request's head commit: what it waits for and until when. */
 function WaitingForChecks({ checks }: { checks: NonNullable<Run['checks']> }) {
   const pending = checks.items.filter((c) => c.state === 'pending');
@@ -754,13 +757,7 @@ function WaitingForChecks({ checks }: { checks: NonNullable<Run['checks']> }) {
       <div className="notice-text">
         Waiting for checks on <code>{checks.sha.slice(0, 7)}</code>. {detail}. The pull request is merged automatically when they pass
         {checks.deadline ? <>; Agern stops waiting at {dateTime(checks.deadline)}.</> : '.'}
-        {pending.length > 0 && (
-          <ul className="checks-list">
-            {pending.map((c, i) => (
-              <li key={i}><CheckName item={c} /></li>
-            ))}
-          </ul>
-        )}
+        <CheckList items={pending} base={checks.base} />
       </div>
     </div>
   );

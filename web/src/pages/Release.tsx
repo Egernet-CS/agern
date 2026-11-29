@@ -3,10 +3,11 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleaseRepo } from '../api';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
-import { Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill } from '../components/ui/ui';
+import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
 import { dateTime, timeAgo, toDateTimeLocal } from '../lib/format';
+import { gateStatusLine, pendingNames, type StatusTone } from '../lib/releaseGate';
 import { issueWaitNote, networkBlockedIssue, releaseNetworkLine, runningWaitLine } from '../lib/networkWait';
 import { useFeed, useFeedReconnects, useLiveRelease, useProjectReleases } from '../lib/realtime';
 import { maxUsd } from '../lib/totals';
@@ -193,9 +194,15 @@ export function ReleasePage() {
     await change(() => api.checkRelease(release.id));
     setChecking(false);
   };
-  const doRelease = async () => {
-    await change(() => api.approveRelease(release.id));
+  const doRelease = async (despiteChecks: boolean) => {
+    await change(() => api.approveRelease(release.id, despiteChecks));
     setConfirmRelease(false);
+  };
+  /** Withdraws a pending approval; focus stays in the section (on "Approve and release"), the status line announces it. */
+  const doWithdraw = async () => {
+    if (await change(() => api.withdrawReleaseApproval(release.id))) {
+      requestAnimationFrame(() => document.getElementById('release-approve')?.focus());
+    }
   };
   const doSync = async () => {
     await change(() => api.syncRelease(release.id));
@@ -392,7 +399,8 @@ export function ReleasePage() {
           {statusLine}
         </p>
       )}
-      {err && <p className="form-error" role="alert">{err}</p>}
+      {/* The notice is shown once: the page's own error is left out when it says the same. */}
+      {err && !((ready || released) && err === release.notice) && <p className="form-error" role="alert">{err}</p>}
       {(ready || released) && release.notice && (
         <p className="form-error release-notice" role="alert">
           {release.notice}
@@ -411,9 +419,12 @@ export function ReleasePage() {
           checking={checking}
           onCheck={() => void doCheck()}
           onApprove={() => setConfirmRelease(true)}
+          onWithdraw={() => void doWithdraw()}
           onSync={() => setConfirmSync(true)}
         />
       )}
+
+      {started && (release.history?.length ?? 0) > 0 && <ApprovalHistory release={release} />}
 
       {failure && (
         <Notice tone="error" title="The scheduled start did not happen">
@@ -562,7 +573,13 @@ export function ReleasePage() {
         onClose={() => setConfirmStart(false)}
         onStarted={(r) => noteReleases([r])}
       />
-      <ApproveReleaseDialog release={release} open={confirmRelease} busy={busy} onClose={() => setConfirmRelease(false)} onConfirm={() => void doRelease()} />
+      <ApproveReleaseDialog
+        release={release}
+        open={confirmRelease}
+        busy={busy}
+        onClose={() => setConfirmRelease(false)}
+        onConfirm={(despiteChecks) => void doRelease(despiteChecks)}
+      />
       <SyncReleaseDialog release={release} open={confirmSync} busy={busy} onClose={() => setConfirmSync(false)} onConfirm={() => void doSync()} />
       <RetryDialog
         open={retryIssue !== null}
@@ -731,8 +748,8 @@ function readyLine(release: Release, target: string) {
     );
   if (release.mergeMethod === 'unavailable')
     return 'This repository only allows squash merges. Allow rebase merging or merge commits in its GitHub settings to release.';
-  if (release.mergeState === 'clean') return `Ready to release. Merges cleanly into ${target}.`;
-  return 'Ready to release. Mergeability has not been confirmed yet.';
+  if (release.mergeState === 'clean') return `Merges cleanly into ${target}.`;
+  return 'Mergeability has not been confirmed yet.';
 }
 
 /** Whether a repository of a multi-repository release has (or gets) a release pull request. */
@@ -754,7 +771,7 @@ function reposReadyLine(release: Release) {
   const pending = pendingRepos(release);
   if (pending.length === 0) return 'All pull requests of this release are merged.';
   const first = pending.find((r) => r.state === 'none' || r.mergeState !== 'clean' || r.mergeMethod === 'unavailable');
-  if (!first) return `Ready to release. All ${pending.length} pull request${pending.length === 1 ? '' : 's'} merge${pending.length === 1 ? 's' : ''} cleanly.`;
+  if (!first) return `All ${pending.length} pull request${pending.length === 1 ? '' : 's'} merge${pending.length === 1 ? 's' : ''} cleanly.`;
   const base = first.baseBranch ?? 'its default branch';
   if (first.mergeState === 'conflict')
     return (
@@ -765,8 +782,8 @@ function reposReadyLine(release: Release) {
     );
   if (first.mergeMethod === 'unavailable')
     return `${first.repo} only allows squash merges. Allow rebase merging or merge commits in its GitHub settings to release.`;
-  if (first.state === 'none') return `Ready to release. The pull request of ${first.repo} has not been opened yet.`;
-  return `Ready to release. Mergeability of the pull request of ${first.repo} has not been confirmed yet.`;
+  if (first.state === 'none') return `The pull request of ${first.repo} has not been opened yet.`;
+  return `Mergeability of the pull request of ${first.repo} has not been confirmed yet.`;
 }
 
 /** The checks of several pull requests as one: the worst state among them. */
@@ -829,7 +846,7 @@ function ReleaseRepoList({ release }: { release: Release }) {
               {!isTouched && <span className="muted">Nothing to release in this repository.</span>}
             </p>
             {!r.accessible && <p className="release-repo-line small muted">You cannot read this repository</p>}
-            {r.checks && <ChecksLine checks={r.checks} />}
+            {r.checks && <ChecksLine checks={r.checks} base={r.baseBranch} />}
           </li>
         );
       })}
@@ -859,6 +876,7 @@ function ReleasePullSection({
   checking,
   onCheck,
   onApprove,
+  onWithdraw,
   onSync,
 }: {
   release: Release;
@@ -870,6 +888,7 @@ function ReleasePullSection({
   checking: boolean;
   onCheck: () => void;
   onApprove: () => void;
+  onWithdraw: () => void;
   onSync: () => void;
 }) {
   const target = release.targetBranch ?? 'the default branch';
@@ -885,7 +904,17 @@ function ReleasePullSection({
   // Each repository merges with its own method; the list says how each one stands.
   const method = approvable && !multi ? methodWords(release, target, false) : '';
   const checks = multi ? (worstChecks(pending)?.checks ?? null) : release.checks;
-  const auto = release.mode === 'automatic' && approvable ? automaticLine(checks) : null;
+  const auto = release.mode === 'automatic' && approvable && !release.approval ? automaticLine(checks) : null;
+  // The status line (docs/ARCHITECTURE.md §10 "Releases"): the lines that come first (incomplete, empty, conflict, no
+  // usable merge method), then the gate. Green only when nothing would block a merge.
+  const gate = release.gate ?? null;
+  const clean = multi ? pending.length > 0 && pending.every((r) => r.state === 'open' && r.mergeState === 'clean') : release.mergeState === 'clean';
+  const gateLine = blocked ? null : gateStatusLine(gate, release.approval, { checksState: checks?.state ?? null, clean, target, pulls: multi ? pending.length : 1 });
+  const tone: StatusTone = blocked ? 'blocked' : (gateLine?.tone ?? 'waiting');
+  const line = gateLine?.text ?? readyLine(release, target);
+  // GitHub's rules on the target enforce the blocker: no approval can go over it.
+  const rulesBlock = gate?.state === 'blocked' && gate.byRules;
+  const approved = !!release.approval;
   return (
     <section className="release-pr" aria-labelledby="release-pr-h">
       <div className="section-head">
@@ -909,11 +938,11 @@ function ReleasePullSection({
           )}
         </p>
       )}
-      <p id="release-ready-status" className={`release-status release-status--${blocked ? 'blocked' : 'ready'}`} role="status">
-        {readyLine(release, target)}
+      <p id="release-ready-status" className={`release-status release-status--${tone}`} role="status">
+        {line}
       </p>
       {!multi && <SyncPart release={release} target={target} mayStart={maySync} ownerName={ownerName} busy={busy} onSync={onSync} />}
-      {!multi && release.checks && <ChecksLine checks={release.checks} />}
+      {!multi && release.checks && <ChecksLine checks={release.checks} base={target} />}
       {method && <p className="muted small">{method}</p>}
       {auto && <p className="muted small release-auto">{auto}</p>}
       {isOwner ? (
@@ -924,8 +953,26 @@ function ReleasePullSection({
           {/* Merge policy `github` (ARCHITECTURE §6 "Merge policy"): Agern never merges; the server refuses too. */}
           {release.mergePolicy === 'github' ? (
             <span className="muted small">This project merges on GitHub: review and merge the release pull request there.</span>
+          ) : approved ? (
+            <>
+              <button type="button" className="btn" onClick={onWithdraw} disabled={busy} aria-describedby="release-ready-status">
+                Withdraw approval
+              </button>
+              {!gate?.byRules && (
+                <button type="button" className="btn btn--ghost" onClick={onApprove} disabled={busy || !approvable} aria-haspopup="dialog">
+                  Release now…
+                </button>
+              )}
+            </>
           ) : (
-            <button type="button" className="btn btn--primary" onClick={onApprove} disabled={busy || !approvable} aria-describedby="release-ready-status">
+            <button
+              id="release-approve"
+              type="button"
+              className="btn btn--primary"
+              onClick={onApprove}
+              disabled={busy || !approvable || rulesBlock}
+              aria-describedby="release-ready-status"
+            >
               Approve and release
             </button>
           )}
@@ -1119,17 +1166,66 @@ const CHECKS_TONE: Record<ReleaseChecks['state'], string> = {
   failed: 'fail',
 };
 
-/** The checks on the release pull request's head commit (GitHub Actions and other status checks). */
-function ChecksLine({ checks }: { checks: ReleaseChecks }) {
+/**
+ * The checks on the release pull request's head commit (GitHub Actions and other status checks), with the ones that
+ * have not passed listed below (a check the rules on [base] require is marked so).
+ */
+function ChecksLine({ checks, base }: { checks: ReleaseChecks; base: string | null }) {
   const detail = checks.state === 'none' ? 'This pull request has no checks; that counts as green.' : checks.detail;
+  const items = checks.items ?? [];
   return (
-    <p className={`release-checks release-checks--${checks.state}`}>
-      <span className={`pill pill--${CHECKS_TONE[checks.state]}`}>
-        <span className="pill-dot" aria-hidden />
-        {CHECKS_LABEL[checks.state]}
-      </span>
-      {detail && <span className="muted small">{detail}</span>}
-    </p>
+    <div className="release-checks-block">
+      <p className={`release-checks release-checks--${checks.state}`}>
+        <span className={`pill pill--${CHECKS_TONE[checks.state]}`}>
+          <span className="pill-dot" aria-hidden />
+          {CHECKS_LABEL[checks.state]}
+        </span>
+        {(checks.total ?? 0) > 0 && (
+          <span className="muted small">
+            {checks.passed ?? 0} of {checks.total} passed
+          </span>
+        )}
+        {items.length === 0 && detail && <span className="muted small">{detail}</span>}
+      </p>
+      <CheckList items={items} base={base} />
+      {(checks.ruleBlockers ?? []).length > 0 && (
+        <ul className="checks-list">
+          {(checks.ruleBlockers ?? []).map((b, i) => (
+            <li key={i}>{b}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const HISTORY_KIND: Record<NonNullable<Release['history']>[number]['kind'], string> = {
+  approved: 'Approved',
+  approval_withdrawn: 'Approval withdrawn',
+  checks_failed: 'Checks failed',
+  merge_refused: 'Merge refused',
+  released: 'Released',
+};
+
+/** The approval history of a release (approvals, withdrawals, failed checks, refused merges), newest first. */
+function ApprovalHistory({ release }: { release: Release }) {
+  return (
+    <section className="release-pr" aria-labelledby="release-history-h">
+      <div className="section-head">
+        <h2 id="release-history-h">Approval history</h2>
+      </div>
+      <ul className="release-history">
+        {(release.history ?? []).map((e, i) => (
+          <li key={i}>
+            <LocalTime iso={e.at} />
+            <span>
+              <strong>{HISTORY_KIND[e.kind] ?? e.kind}:</strong> {e.text}
+            </span>
+            <span className="release-history-actor">{e.actor ?? 'Agern'}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -1186,7 +1282,12 @@ function ReleasedFacts({ release, repo }: { release: Release; repo: string }) {
   );
 }
 
-/** Confirms the release merge; refusals show on the page (the dialog closes either way). */
+/**
+ * Confirms the release (docs/ARCHITECTURE.md §10 "Releases"); refusals show on the page (the dialog closes either way).
+ * While checks are still running, "Approve" records the approval and Agern releases it once they pass; "Release now
+ * without waiting" (only where no GitHub rule requires them) sends `despiteChecks`. Failed or unreadable checks no rule
+ * requires can be released anyway the same way.
+ */
 function ApproveReleaseDialog({
   release,
   open,
@@ -1198,9 +1299,10 @@ function ApproveReleaseDialog({
   open: boolean;
   busy: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: (despiteChecks: boolean) => void;
 }) {
   const target = release.targetBranch ?? 'the default branch';
+  const branch = release.branch ?? `release/${release.name}`;
   const n = release.issues.filter((i) => i.state === 'merged').length;
   const issues = `${n} issue${n === 1 ? '' : 's'}`;
   const how =
@@ -1209,20 +1311,20 @@ function ApproveReleaseDialog({
       : `by rebasing (or with a merge commit if GitHub cannot rebase it): ${issues}, one commit each`;
   const multi = release.repositories.length > 0;
   const pending = multi ? pendingRepos(release) : [];
-  // Approval is never blocked by checks (the owner decides), but it says what it would override.
+  const gate = release.gate ?? null;
   const worst = multi ? worstChecks(pending) : release.checks ? { checks: release.checks, repo: '' } : null;
   const checks = worst?.checks;
   const which = multi && worst ? `the pull request of ${worst.repo}` : 'this pull request';
-  const warning =
-    checks?.state === 'failed'
-      ? `Checks failed on ${which} (${checks.detail ?? 'a check failed'}). Approving merges it anyway.`
-      : checks?.state === 'pending'
-        ? `Some checks${multi ? ` on ${which}` : ''} have not finished yet (${checks.detail ?? 'pending'}). Approving merges it without waiting for them.`
-        : checks?.state === 'awaiting'
-          ? `No checks have appeared on ${which} yet; CI may not have started. Approving merges it without waiting for them.`
-          : checks?.state === 'unknown'
-          ? `The checks on ${which} could not be read. Approving merges it without them.`
-          : null;
+  const waiting = gate?.state === 'waiting';
+  // Blocked by checks no rule requires: the owner may release anyway (blocked by the rules, the button is disabled).
+  const overriding = gate?.state === 'blocked' && !gate.byRules;
+  const approved = !!release.approval;
+  const names = pendingNames(multi ? pending.map((r) => r.checks) : [release.checks]);
+  const warning = overriding
+    ? checks?.state === 'unknown'
+      ? `The checks on ${which} could not be read. Approving merges it without them.`
+      : `Checks failed on ${which} (${checks?.detail ?? 'a check failed'}). Approving merges it anyway.`
+    : null;
   return (
     <Dialog open={open} onClose={onClose} title={`Release ${release.name}?`}>
       <div className="form">
@@ -1253,14 +1355,34 @@ function ApproveReleaseDialog({
             cannot be undone.
           </p>
         )}
+        {waiting && (
+          <p className="release-warning">
+            {approved
+              ? `You approved it already; Agern releases it as soon as the checks pass (${gate.passed} of ${gate.total} passed${names ? `: ${names} still running` : ''}).`
+              : `Some checks have not finished yet (${gate.passed} of ${gate.total} passed)${names ? `: ${names}` : ''}. Agern releases it as soon as they pass; you do not need to come back. A new commit on ${branch} withdraws the approval.`}
+            {gate.byRules && ` They are required by the repository's rules on ${target}, so it cannot be merged before they pass.`}
+          </p>
+        )}
         {warning && <p className="release-warning">{warning}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn btn--ghost" onClick={onClose} disabled={busy} data-autofocus>
             Cancel
           </button>
-          <button type="button" className="btn btn--primary" onClick={onConfirm} disabled={busy}>
-            {busy ? 'Releasing…' : 'Approve and release'}
-          </button>
+          {waiting && !gate.byRules && (
+            <button type="button" className={approved ? 'btn btn--primary' : 'btn'} onClick={() => onConfirm(true)} disabled={busy}>
+              Release now without waiting
+            </button>
+          )}
+          {waiting && !approved && (
+            <button type="button" className="btn btn--primary" onClick={() => onConfirm(false)} disabled={busy}>
+              {busy ? 'Approving…' : 'Approve'}
+            </button>
+          )}
+          {!waiting && (
+            <button type="button" className="btn btn--primary" onClick={() => onConfirm(overriding)} disabled={busy}>
+              {busy ? 'Releasing…' : overriding ? 'Release anyway' : 'Approve and release'}
+            </button>
+          )}
         </div>
       </div>
     </Dialog>

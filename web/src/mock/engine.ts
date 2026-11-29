@@ -16,6 +16,8 @@ import type {
   MergePolicy,
   Release,
   ReleaseChecks,
+  ReleaseEvent,
+  ReleaseGate,
   ReleaseMode,
   RetryMode,
   RetryOptions,
@@ -1625,6 +1627,8 @@ export function mergeAnywayRun(r: Run, by: User, headSha: string) {
   const c = r.checks;
   if ((r.status !== 'needs_human' && r.status !== 'waiting_for_checks') || !r.prNumber || !c || !['failed', 'pending', 'awaiting', 'unknown'].includes(c.state))
     throw new MockError(409, 'run_not_overridable', 'Only a run whose checks blocked its merge can be merged anyway.');
+  if (c.byRules)
+    throw new MockError(409, 'rules_block_merge', `GitHub's rules on \`${c.base ?? r.baseBranch ?? 'main'}\` require checks that have not passed; Agern cannot merge over them.`);
   if (c.sha !== headSha) throw new MockError(409, 'checks_changed', 'The checks changed since you looked. Look at them again before merging.');
   const now = iso(Date.now());
   r.checks = { ...c, waitingSince: null, deadline: null, overriddenBy: by.username, overriddenAt: now };
@@ -1748,6 +1752,13 @@ const RELEASE_NAME_RULE =
 /** Strictly increasing `updatedAt`, like the server's touch. */
 function touchRelease(r: Release) {
   r.mergePolicy = policyOf(r.repo);
+  // As the server: an approval ends when the release leaves `ready` (built again, cancelled or released).
+  if (r.approval && r.status !== 'ready') {
+    const text = r.status === 'released' ? null : `The approval ended: the release is ${r.status === 'building' ? 'building again' : r.status}.`;
+    r.approval = null;
+    if (text) addReleaseEvent(r, 'approval_withdrawn', null, text);
+  }
+  if (r.status !== 'ready') r.gate = null;
   const now = Date.now();
   r.updatedAt = iso(Math.max(now, Date.parse(r.updatedAt) + 1));
   feed({ type: 'release', repo: r.repo, release: r });
@@ -1825,6 +1836,9 @@ export function createRelease(
     releasedAutomatically: false,
     checks: null,
     repositories: [],
+    gate: null,
+    approval: null,
+    history: [],
   };
   db.releases.set(r.id, r);
   feed({ type: 'release', repo, release: r });
@@ -2145,6 +2159,48 @@ export const unrebaseableReleases = new Set<string>();
 export const releaseChecks = new Map<string, Omit<ReleaseChecks, 'sha'>>();
 let nextReleasePr = 120;
 
+/** Adds an entry to a release's approval history (newest first, at most 50). */
+function addReleaseEvent(r: Release, kind: ReleaseEvent['kind'], actor: string | null, text: string) {
+  r.history = [{ at: iso(Date.now()), kind, actor, text }, ...(r.history ?? [])].slice(0, 50);
+}
+
+/** A notice about a pending or withdrawn approval: an evaluation does not clear it (as the server). */
+const approvalNotice = (n: string | null) =>
+  !!n && (n.startsWith('The approval by ') || n.startsWith('Not released: ') || n.endsWith('Agern will merge when they pass.'));
+
+/** The gate of a ready, complete release with a pull request (as the server computes it from the stored checks). */
+function gateOf(r: Release): ReleaseGate | null {
+  const complete = r.issues.some((i) => i.state === 'merged') && !r.issues.some((i) => i.state === 'held');
+  if (r.status !== 'ready' || !complete || !r.prNumber || !r.checks) return null;
+  const c = r.checks;
+  const items = c.items ?? [];
+  const passed = c.passed ?? 0;
+  const total = c.total ?? 0;
+  const target = r.targetBranch ?? 'main';
+  const blocker = c.ruleBlockers?.[0];
+  if (blocker) return { state: 'blocked', byRules: true, passed, total, reason: blocker };
+  if (c.state === 'failed') {
+    const failed = items.filter((i) => i.state === 'failed');
+    const required = failed.some((i) => i.required);
+    const names = failed.map((i) => `${i.name}${i.conclusion ? ` (${i.conclusion})` : ''}`).join(', ') || (c.detail ?? '').replace(/^Failed: /, '');
+    const reason = required
+      ? `Required checks failed on pull request #${r.prNumber}: ${names}. (required by the repository's rules on \`${target}\`)`
+      : `Checks failed on pull request #${r.prNumber}: ${names}.`;
+    return { state: 'blocked', byRules: required, passed, total, reason };
+  }
+  if (c.state === 'unknown') return { state: 'blocked', byRules: false, passed, total, reason: `${(c.detail ?? 'Could not read the checks').replace(/\.$/, '')} (pull request #${r.prNumber}).` };
+  if (c.state === 'pending' || c.state === 'awaiting')
+    return { state: 'waiting', byRules: items.some((i) => i.state === 'pending' && (i.required || i.expected)), passed, total, reason: null };
+  return { state: 'clear', byRules: false, passed, total, reason: null };
+}
+
+/** Clears a pending approval with a notice and a history entry (as the server, without the pull request comment). */
+function withdrawApprovalBecause(r: Release, text: string, kind: ReleaseEvent['kind'] = 'approval_withdrawn') {
+  r.approval = null;
+  r.notice = text;
+  addReleaseEvent(r, kind, null, text);
+}
+
 /** A ready release: open its pull request when complete, then check mergeability and the merge method. */
 function evaluateRelease(r: Release) {
   if (r.status !== 'ready') return;
@@ -2161,8 +2217,22 @@ function evaluateRelease(r: Release) {
     r.checks = { ...checks, sha: `${r.name.length}f3a9c1e7b2d4${r.prNumber}`.slice(0, 40) };
   } else r.mergeState = 'unknown';
   r.syncNeeded = !r.repositories.length && !!r.branch && (r.mergeState === 'conflict' || (r.behindBy ?? 0) > 0 || !!r.migrationConflict);
-  r.notice = null;
+  if (!approvalNotice(r.notice)) r.notice = null;
+  r.gate = gateOf(r);
   touchRelease(r);
+  // A pending approval comes before the automatic-mode logic (docs/ARCHITECTURE.md §6 "Approved, waiting for checks").
+  if (r.approval) {
+    const name = r.approval.by.username;
+    if (r.mergeState === 'conflict') withdrawApprovalBecause(r, `The approval by ${name} was withdrawn: \`${r.branch}\` no longer merges cleanly into \`main\`.`);
+    else if (r.gate?.state === 'blocked')
+      withdrawApprovalBecause(r, `Not released: ${r.gate.reason ?? 'checks failed'} The approval by ${name} was withdrawn.`, 'checks_failed');
+    else if (r.gate?.state === 'clear' && r.mergeState === 'clean') {
+      const approver = userNamed(name);
+      if (approver) return finishRelease(r, approver, false);
+    }
+    touchRelease(r);
+    return;
+  }
   // Automatic release: the same merge as an approval by the owner, once complete, clean and green; blockers wait.
   if (r.mode !== 'automatic' || !complete || !r.prNumber || r.mergeState !== 'clean' || r.mergeMethod === 'unavailable') return;
   if (r.checks?.state === 'failed') {
@@ -2230,7 +2300,7 @@ function requireAutomaticAllowed(repo: string) {
   }
 }
 
-export function approveRelease(r: Release, by: User) {
+export function approveRelease(r: Release, by: User, despiteChecks = false) {
   if (r.status === 'planning' || r.status === 'scheduled') throw conflictOf(r);
   guardRelease(r, by, 'owner');
   if (policyOf(r.repo) === 'github') {
@@ -2246,7 +2316,47 @@ export function approveRelease(r: Release, by: User) {
   if (r.mergeState === 'conflict') throw new MockError(409, 'release_conflict', `\`${r.branch}\` no longer merges cleanly into \`main\`. Nothing was merged.`);
   if (r.mergeMethod === 'unavailable')
     throw new MockError(409, 'release_merge_method_unavailable', 'This repository only allows squash merges. Allow rebase merging or merge commits in its GitHub settings to release.');
+  if (r.status !== 'ready') return r;
+  // The gate (docs/ARCHITECTURE.md §6 "Approving a release"): merge now, record the approval and wait, or refuse.
+  const g = r.gate;
+  const target = r.targetBranch ?? 'main';
+  if (g?.state === 'blocked') {
+    if (g.byRules) {
+      const failed = (r.checks?.items ?? []).filter((i) => i.state === 'failed' && i.required).map((i) => i.name).join(', ');
+      throw new MockError(
+        409, 'release_rules_blocking',
+        `${r.checks?.ruleBlockers?.[0] ?? `Required checks failed: ${failed}.`} GitHub's rules on \`${target}\` do not let Agern merge this. Nothing was merged.`,
+      );
+    }
+    if (!despiteChecks)
+      throw new MockError(
+        409, 'release_checks_blocking',
+        `Checks have not passed on pull request #${r.prNumber} (${r.checks?.detail ?? 'unknown'}). Nothing was merged. Approve on the release page to release anyway, or fix the checks.`,
+      );
+  }
+  if (g?.state === 'waiting' && (g.byRules || !despiteChecks)) {
+    if (!r.approval) {
+      r.approval = { by: ownerOf(by), at: iso(Date.now()) };
+      r.notice = null;
+      addReleaseEvent(r, 'approved', by.username, `Approved by ${by.displayName}; waiting for checks on \`${(r.checks?.sha ?? '').slice(0, 7)}\` (${g.passed} of ${g.total} passed).`);
+      touchRelease(r);
+    }
+    return r;
+  }
   return finishRelease(r, by, false);
+}
+
+/** Withdraws an approval that waits for checks (owner or admin). */
+export function withdrawReleaseApproval(r: Release, by: User) {
+  if (r.status === 'planning' || r.status === 'scheduled' || !r.owner)
+    throw new MockError(409, 'release_not_approved', `Release "${r.name}" has no approval to withdraw.`);
+  guardRelease(r, by, 'ownerOrAdmin');
+  if (!r.approval || r.status !== 'ready') throw new MockError(409, 'release_not_approved', `Release "${r.name}" has no approval waiting for checks.`);
+  r.approval = null;
+  if (approvalNotice(r.notice)) r.notice = null;
+  addReleaseEvent(r, 'approval_withdrawn', by.username, `Approval withdrawn by ${by.username}.`);
+  touchRelease(r);
+  return r;
 }
 
 /** The merge and its clean-up, shared by an approval and an automatic release. */
@@ -2268,7 +2378,10 @@ function finishRelease(r: Release, by: User, automatic: boolean) {
     mergeCommit: Array.from({ length: 40 }, (_, i) => '0123456789abcdef'[(i * 7 + r.name.length) % 16]).join(''),
     mergeState: 'clean',
     notice: null,
+    approval: null,
+    gate: null,
   });
+  addReleaseEvent(r, 'released', by.username, automatic ? `Released automatically for ${by.username}.` : `Released by ${by.username}.`);
   touchRelease(r);
   return r;
 }
@@ -2643,6 +2756,11 @@ function seed() {
     // Seeded with partial-delivery runs only (no release plans them).
     issue('web-shop', 70, 'feature', 'Newsletter with double opt-in', 'alice', 2),
     issue('web-shop', 71, 'bug', 'Cart badge misses updates outside the product pages', 'carl', 3),
+    // In the approved release `newsletter`.
+    issue('web-shop', 72, 'feature', 'Newsletter preferences in the account page', 'alice', 5),
+    issue('web-shop', 73, 'bug', 'Newsletter sign-up accepts invalid e-mails', 'carl', 5),
+    // Its run waits for a check the rules on main require.
+    issue('web-shop', 74, 'task', 'Cache product images for a day', 'alice', 1),
   ];
   db.issues['billing-service'] = [
     issue('billing-service', 17, 'feature', 'Switch card payments to the new provider', 'alice', 5),
@@ -2749,6 +2867,30 @@ function seed() {
     delivery: { delivers: 'Recount the badge after every cart change on the product pages.', remaining: ['The same fix in the mini-cart drawer'] },
   });
   db.issues['web-shop'].find((i) => i.number === 71)!.state = 'open';
+  // Approved and waiting for a check the repository's rules on main require, which has not reported yet: no "Merge anyway".
+  const waitingRun = startRun('web-shop', 74, alice, null, { changes: {}, liveFrom: never }, Date.now() - 15 * 60_000);
+  Object.assign(waitingRun, {
+    status: 'waiting_for_checks',
+    endedAt: null,
+    error: null,
+    checks: {
+      state: 'pending',
+      sha: '5c2e9a1f7d3b8e6c4a2f0d9b7e5c3a1f8d6b4e2c',
+      detail: 'Pending: Server (not reported yet), lint',
+      items: [
+        { name: 'Server', state: 'pending', conclusion: null, url: null, required: true, expected: true },
+        { name: 'lint', state: 'pending', conclusion: null, url: `https://github.com/${ORG}/web-shop/actions/runs/7795`, required: false, expected: false },
+      ],
+      waitingSince: ago(6),
+      deadline: iso(Date.now() + 54 * 60_000),
+      overriddenBy: null,
+      overriddenAt: null,
+      byRules: true,
+      base: 'main',
+    },
+  });
+  db.issues['web-shop'].find((i) => i.number === 74)!.state = 'open';
+  db.issues['web-shop'].find((i) => i.number === 74)!.activeRunId = waitingRun.id;
   // Finished, but its migration clashes with one that landed on main meanwhile: "Update and merge" is offered.
   startRun('data-pipeline', 3, alice, null, { changes: {}, liveFrom: never, refuseMerge: 'migration' }, Date.now() - 30 * 60_000);
   // Updated once after a merge conflict, then merged (history).
@@ -2844,16 +2986,54 @@ function seed() {
     });
     return r;
   };
-  // Ready, complete and clean, its checks still running: alice may approve it (with a warning) or let them finish.
-  releaseChecks.set('web-shop:release/1.2', { state: 'pending', detail: 'Pending: e2e' });
+  // Ready, complete and clean, its checks still running, and one check the rules on main require has not reported yet:
+  // approving records the approval and Agern releases it when they pass.
+  releaseChecks.set('web-shop:release/1.2', {
+    state: 'pending',
+    detail: 'Pending: e2e, Server (not reported yet)',
+    passed: 7,
+    total: 9,
+    items: [
+      { name: 'e2e', state: 'pending', conclusion: null, url: `https://github.com/${ORG}/web-shop/actions/runs/7781`, required: false, expected: false },
+      { name: 'Server', state: 'pending', conclusion: null, url: null, required: true, expected: true },
+    ],
+    ruleBlockers: [],
+  });
   const ready = finished('1.2', 'Footer and receipt fixes.', alice, [[61, {}], [62, {}]], 300);
   advanceRelease(ready);
-  // Ready, but main moved on and the release branch conflicts; set to release automatically, so it waits.
-  conflictingReleases.add('web-shop:release/cart-fixes');
-  releaseChecks.set('web-shop:release/cart-fixes', { state: 'failed', detail: 'Failed: unit-tests' });
+  // Ready and clean, set to release automatically, but a check no rule requires failed: it waits; alice may release it
+  // anyway by hand.
+  releaseChecks.set('web-shop:release/cart-fixes', {
+    state: 'failed',
+    detail: 'Failed: unit-tests',
+    passed: 4,
+    total: 5,
+    items: [{ name: 'unit-tests', state: 'failed', conclusion: 'failure', url: `https://github.com/${ORG}/web-shop/actions/runs/7702`, required: false, expected: false }],
+    ruleBlockers: [],
+  });
   const conflicting = finished('cart-fixes', '', alice, [[63, {}], [64, {}]], 500);
   conflicting.mode = 'automatic';
   advanceRelease(conflicting);
+  // Approved by alice while its checks were running: Agern releases it when they pass. GitHub refused one earlier
+  // attempt because a required check had not reported.
+  releaseChecks.set('web-shop:release/newsletter', {
+    state: 'pending',
+    detail: 'Pending: e2e (smoke)',
+    passed: 10,
+    total: 11,
+    items: [{ name: 'e2e (smoke)', state: 'pending', conclusion: null, url: `https://github.com/${ORG}/web-shop/actions/runs/7790`, required: true, expected: false }],
+    ruleBlockers: [],
+  });
+  const approved = finished('newsletter', 'Newsletter sign-up and the cart badge.', alice, [[72, {}], [73, {}]], 200);
+  advanceRelease(approved);
+  approveRelease(approved, alice);
+  approved.history = [
+    { at: ago(4), kind: 'merge_refused', actor: null, text: "GitHub's rules on `main` require 11 status checks; 1 have not succeeded yet (1 have not reported)." },
+    { at: ago(18), kind: 'approved', actor: 'alice', text: `Approved by ${alice.displayName}; waiting for checks on \`${(approved.checks?.sha ?? '').slice(0, 7)}\` (9 of 11 passed).` },
+    { at: ago(40), kind: 'approval_withdrawn', actor: null, text: 'The approval by alice was withdrawn: `release/newsletter` has a new commit (`3e1a0c2` → `9b7f4d1`). Look at it, then approve again.' },
+    { at: ago(55), kind: 'approved', actor: 'alice', text: `Approved by ${alice.displayName}; waiting for checks on \`3e1a0c2\` (6 of 11 passed).` },
+  ];
+  if (approved.approval) approved.approval.at = ago(18);
   // Ready but incomplete: one issue is held (bob's release).
   const incomplete = finished('payments', 'MobilePay and refunds.', bob, [[65, {}], [66, { approver: 'ESCALATE' }]], 700);
   advanceRelease(incomplete);

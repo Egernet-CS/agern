@@ -3258,7 +3258,8 @@ html.app-locked #root {
   max-width: 900px;
   overflow-wrap: anywhere;
 }
-.release-status--building {
+.release-status--building,
+.release-status--waiting {
   border-color: rgba(255, 177, 74, 0.35);
   background: var(--amber-wash);
 }
@@ -3975,6 +3976,36 @@ html.app-locked #root {
 .checks-list {
   margin: 6px 0 0;
   padding-left: 18px;
+}
+.checks-list li {
+  overflow-wrap: anywhere;
+}
+.pill--required {
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  vertical-align: 1px;
+}
+.release-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-width: 900px;
+}
+.release-history li {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line-2);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.release-history time {
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.release-history-actor {
+  color: var(--text-2);
 }
 .run-override {
   margin: 6px 0 0;
