@@ -579,6 +579,9 @@ private fun RoutingContext.repoParam(): String = requireSafeSegment(call.paramet
 private fun RoutingContext.uuidParam(name: String): UUID =
     call.parameters[name]?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: throw notFound("Not found")
 
+/** A blocker's 1-based number in a route; 0 for anything else, which the orchestrator refuses as `blocker_not_found` in its turn. */
+private fun RoutingContext.blockerParam(): Int = call.parameters["n"]?.toIntOrNull() ?: 0
+
 private fun Route.projectRoutes(s: Services) {
     get("/projects") { call.respond(s.factory.listProjects(call.requireUser(s))) }
     // New project (docs/ARCHITECTURE.md §8 "New project"): not under /projects/, where it would shadow a repository's name.
@@ -846,6 +849,26 @@ private fun Route.runRoutes(s: Services) {
         val id = uuidParam("id")
         val req = call.receive<dk.egernet.factory.PartialReq>()
         call.respond(s.factory.setRunPartial(u, id, req.partial))
+    }
+    // Escalation blockers (docs/ARCHITECTURE.md §6 "Escalation blockers"): owner only, while the run needs a human.
+    put("/runs/{id}/blockers/{n}") {
+        val u = call.requireUser(s)
+        val id = uuidParam("id")
+        val n = blockerParam()
+        val req = call.receive<dk.egernet.factory.BlockerReq>()
+        call.respond(s.factory.setRunBlocker(u, id, n, req.state, req.note))
+    }
+    post("/runs/{id}/blockers/{n}/check") {
+        val u = call.requireUser(s)
+        val id = uuidParam("id")
+        val n = blockerParam()
+        call.respond(HttpStatusCode.Accepted, s.factory.startRunBlockerCheck(u, id, n))
+    }
+    delete("/runs/{id}/blockers/{n}/check") {
+        val u = call.requireUser(s)
+        val id = uuidParam("id")
+        val n = blockerParam()
+        call.respond(s.factory.stopRunBlockerCheck(u, id, n))
     }
     // "Update from base branch" (docs/ARCHITECTURE.md §6 "Retrying a run", "Update and merge"): owner only.
     post("/runs/{id}/update") { call.respond(s.factory.updateRun(call.requireUser(s), uuidParam("id"))) }

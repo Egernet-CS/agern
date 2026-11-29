@@ -102,6 +102,14 @@ class ReleaseBuildTest {
                 role == "builder" && b == "auth" -> { p.init(); p.result("Invalid API key · Please run /login", isError = true); p.exit(1) }
                 role == "spec-writer" -> { p.init(); p.result("## Spec\nDo the thing."); p.exit(0) }
                 role == "builder" -> { p.init(); p.result("Built it."); p.exit(0) }
+                role == "approver" && b == "structured" -> {
+                    p.init()
+                    p.result(null, buildJsonObject {
+                        put("verdict", "ESCALATE"); put("summary", "approver says ESCALATE"); put("headline", "Three things to check.")
+                        put("blockers", buildJsonArray { for (t in listOf("A", "B", "C")) add(buildJsonObject { put("title", t) }) })
+                    })
+                    p.exit(0)
+                }
                 role == "approver" -> {
                     val v = if (b == "escalate") "ESCALATE" else "APPROVE"
                     p.init(); p.result(null, buildJsonObject { put("verdict", v); put("summary", "approver says $v") }); p.exit(0)
@@ -275,6 +283,20 @@ class ReleaseBuildTest {
     }
 
     @Test
+    fun `a held issue with a structured escalation shows the headline and the open blockers`() {
+        val n = issue("Structured", "structured")
+        val r = release("structured", listOf(n))
+        start(r.id)
+        val held = awaitStates(r.id, n to "held").issue(n)
+        assertEquals("The approver escalated: Three things to check.", held.note)
+        assertEquals(3, held.openBlockers)
+        runBlocking { s.factory.setRunBlocker(alice, held.runId!!, 2, "resolved", null) }
+        val dto = s.releaseStore.get(r.id)!!.toDto().issues.single { it.number == n }
+        assertEquals(2, dto.openBlockers)
+        runBlocking { s.orchestrator.cancel(alice, held.runId!!) }
+    }
+
+    @Test
     fun `failed and escalated issues are held, approve, retry and take out`() {
         val broken = issue("Broken", "fail")
         val doubtful = issue("Doubtful", "escalate")
@@ -284,6 +306,7 @@ class ReleaseBuildTest {
         val after = awaitStates(r.id, broken to "held", doubtful to "held", fine to "merged")
         assertTrue(after.issue(broken).note!!.contains("builder failed"), after.issue(broken).note)
         assertTrue(after.issue(doubtful).note!!.contains("approver escalated"), after.issue(doubtful).note)
+        assertNull(after.issue(doubtful).openBlockers)
         assertEquals(RunStatus.NEEDS_HUMAN, s.runs.get(after.issue(doubtful).runId!!)!!.status)
 
         // Approving the held run merges it into the release.
