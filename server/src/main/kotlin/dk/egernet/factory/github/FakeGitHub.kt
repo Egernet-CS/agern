@@ -138,6 +138,8 @@ class FakeGitHub(private val org: String) : GitHub {
     val uploads = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, ByteArray>>()
     /** Makes [GitHubClient.uploadFiles] fail (403). */
     @Volatile var failUpload = false
+    /** Lets tests observe each new comment (repository, issue or pull request number, body) as it is created. */
+    @Volatile var onComment: ((repo: String, number: Int, body: String) -> Unit)? = null
 
     /** Deletes comment [id] of [repo], as a person could on GitHub; true when it existed. */
     fun deleteComment(repo: String, id: Long): Boolean = synchronized(this) {
@@ -594,6 +596,7 @@ class FakeGitHub(private val org: String) : GitHub {
             r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id)
             r.issues.replaceAll { if (it.number == number) it.copy(comments = it.comments + 1) else it }
             actions += "comment $repo#$number ${body.lineSequence().first()}"
+            onComment?.invoke(repo, number, body)
             id
         }
 
