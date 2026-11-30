@@ -1173,7 +1173,7 @@ export function runStageLine(r: Run): string {
   if (running.length) return `${running.join(', ')} · ${roundName(r.round, r)}`;
   if (r.status === 'merged') return r.prNumber ? `merged PR #${r.prNumber}` : 'merged';
   if (r.status === 'failed') return r.error ?? 'failed';
-  return r.status.replace('_', ' ');
+  return r.status.replace(/_/g, ' ');
 }
 
 function ActivityPanel({

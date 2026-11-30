@@ -343,10 +343,12 @@ class ReleaseService(
 
     /**
      * Approves a `ready` release: merges its pull request into the default branch (one commit per issue), closes its
-     * issues and deletes its branch. Only the release's owner, admins included in the refusal (§4: they may stop, never
+     * issues and deletes its branch, or, while its checks have not finished, records the approval and merges once they
+     * pass (docs/ARCHITECTURE.md §6 "Approved, waiting for checks"). [despiteChecks] (the web UI only) releases over
+     * checks no GitHub rule requires. Only the release's owner, admins included in the refusal (§4: they may stop, never
      * drive); visibility first (404).
      */
-    suspend fun approve(user: UserRecord, id: UUID): ReleaseRecord {
+    suspend fun approve(user: UserRecord, id: UUID, despiteChecks: Boolean = false): ReleaseRecord {
         val r = visible(user, id)
         if (!r.started) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
         requireOwner(user, r)
@@ -357,7 +359,18 @@ class ReleaseService(
             )
         }
         access.requireClient(user)
-        return merger.approve(user, id)
+        return merger.approve(user, id, despiteChecks)
+    }
+
+    /**
+     * Withdraws the approval of a release that waits for its checks: the owner or an admin (403 otherwise, 404 when not
+     * visible); 409 `release_not_approved` when there is none.
+     */
+    suspend fun withdrawApproval(user: UserRecord, id: UUID): ReleaseRecord {
+        val r = visible(user, id)
+        if (!r.started) throw conflict("Release \"${r.name}\" has no approval to withdraw.", "release_not_approved")
+        requireOwnerOrAdmin(user, r)
+        return merger.withdrawApproval(user, id)
     }
 
     /** "Check again": re-reads the release pull request (and opens it when missing). Owner only, `ready` only. */

@@ -321,6 +321,15 @@ data class ReleaseDto(
     val sync: ReleaseSyncDto? = null,
     /** The project's current [MergePolicy], so the release page can explain why it cannot be approved or automatic. */
     val mergePolicy: String = MergePolicy.AUTOMATIC,
+    /**
+     * What the checks and GitHub's rules let a merge do now (docs/ARCHITECTURE.md §6 "Releasing"); null unless the
+     * release is `ready`, complete and every unmerged release pull request is open.
+     */
+    val gate: ReleaseGateDto? = null,
+    /** The owner's approval that waits for the checks ("Approved, waiting for checks"); null when there is none. */
+    val approval: ReleaseApprovalDto? = null,
+    /** The approval history, newest first (at most [ReleaseEventDto.MAX]); empty in lists. */
+    val history: List<ReleaseEventDto> = emptyList(),
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -330,11 +339,15 @@ data class ReleaseDto(
         if (repositories.isEmpty()) return this
         val hidden = repositories.filter { it.directory != null && !canSee(it.repo) }.map { it.repo }.toSet()
         if (hidden.isEmpty()) return this
+        // A sentence that names a repository the viewer cannot read does not reach them.
+        fun names(text: String?) = text != null && hidden.any { text.contains("/$it#") || text.contains("$it#") }
         return copy(
             repositories = repositories.map {
                 if (it.repo !in hidden) it else it.copy(accessible = false, prNumber = null, prUrl = null, checks = null, mergeCommit = null)
             },
             issues = issues.map { if (it.targetRepo in hidden) it.copy(prNumber = null, prUrl = null) else it },
+            gate = gate?.let { g -> if (names(g.reason)) g.copy(reason = "Checks have not passed in a repository you cannot read.") else g },
+            history = history.map { if (names(it.text)) it.copy(text = "(about a repository you cannot read)") else it },
         )
     }
 }
@@ -354,8 +367,54 @@ data class ReleaseRepoDto(
     val issues: List<Int> = emptyList(), val accessible: Boolean = true,
 )
 
-/** [state]: [ReleaseChecksState]; [detail] e.g. "Failed: build, lint"; [sha] the head commit they were read for. */
-@Serializable data class ReleaseChecksDto(val state: String, val detail: String?, val sha: String?)
+/**
+ * [state]: [ReleaseChecksState]; [detail] e.g. "Failed: build, lint"; [sha] the head commit they were read for. [passed]
+ * and [total] count the checks (required checks that have not reported included); [items] are the checks that have not
+ * passed (at most [RunChecksDto.MAX_ITEMS]); [ruleBlockers] other rules of the target branch the merge would violate.
+ * Names, details and URLs come from GitHub and are untrusted; item URLs are only ever `https://`.
+ */
+@Serializable data class ReleaseChecksDto(
+    val state: String, val detail: String?, val sha: String?,
+    val passed: Int = 0, val total: Int = 0, val items: List<RunCheckItemDto> = emptyList(), val ruleBlockers: List<String> = emptyList(),
+)
+
+/**
+ * What one release pull request's checks add up to beyond their state, as stored with them (`checks_info`): the counts,
+ * the checks that have not passed and the rule blockers ([ReleaseChecksDto]).
+ */
+@Serializable data class ReleaseChecksInfo(
+    val passed: Int = 0, val total: Int = 0, val items: List<RunCheckItemDto> = emptyList(), val ruleBlockers: List<String> = emptyList(),
+)
+
+/**
+ * The gate of a ready release (docs/ARCHITECTURE.md §6 "Releasing"): [state] `clear` (nothing would block a merge),
+ * `waiting` (checks pending) or `blocked` (failed or unreadable checks, or a rule blocker, in [reason]). [byRules]: GitHub's
+ * rules on the target enforce it, so no approval can override it. [passed] / [total] summed over the open pull requests.
+ */
+@Serializable data class ReleaseGateDto(val state: String, val byRules: Boolean, val passed: Int, val total: Int, val reason: String?)
+
+/** [ReleaseGateDto.state]. */
+object ReleaseGateState {
+    const val CLEAR = "clear"; const val WAITING = "waiting"; const val BLOCKED = "blocked"
+}
+
+/** An approval that waits for the checks: who approved and when (ISO). */
+@Serializable data class ReleaseApprovalDto(val by: OwnerDto, val at: String)
+
+/**
+ * One entry of a release's approval history: [kind] one of [ReleaseEventKind]; [actor] the username of who did it
+ * (null: Agern); [text] what happened (GitHub's messages in it are untrusted text).
+ */
+@Serializable data class ReleaseEventDto(val at: String, val kind: String, val actor: String?, val text: String) {
+    companion object {
+        const val MAX = 50
+    }
+}
+
+object ReleaseEventKind {
+    const val APPROVED = "approved"; const val APPROVAL_WITHDRAWN = "approval_withdrawn"; const val CHECKS_FAILED = "checks_failed"
+    const val MERGE_REFUSED = "merge_refused"; const val RELEASED = "released"
+}
 
 @Serializable data class ReleaseStartFailureDto(val at: String, val owner: OwnerDto, val reason: String)
 
@@ -650,14 +709,24 @@ data class RunChecksDto(
     val state: String, val sha: String, val detail: String, val items: List<RunCheckItemDto> = emptyList(),
     val waitingSince: String? = null, val deadline: String? = null,
     val overriddenBy: String? = null, val overriddenAt: String? = null,
+    /** GitHub's rules on [base] require checks that have not passed (or forbid the merge): "Merge anyway" is not offered. */
+    val byRules: Boolean = false,
+    /** The pull request's base branch the rules were read for; null when not known. */
+    val base: String? = null,
 ) {
     companion object {
         const val MAX_ITEMS = 50
     }
 }
 
-/** One check that has not passed: [state] `failed` (with its [conclusion]) or `pending`. */
-@Serializable data class RunCheckItemDto(val name: String, val state: String, val conclusion: String? = null, val url: String? = null)
+/**
+ * One check that has not passed: [state] `failed` (with its [conclusion]) or `pending`. [required]: the target branch's
+ * rules require it; [expected]: required, but it has not reported on the commit at all ("not reported yet").
+ */
+@Serializable data class RunCheckItemDto(
+    val name: String, val state: String, val conclusion: String? = null, val url: String? = null,
+    val required: Boolean = false, val expected: Boolean = false,
+)
 
 /** Ways to retry a failed run (docs/ARCHITECTURE.md §6 "Retrying a run"). */
 object RetryMode {

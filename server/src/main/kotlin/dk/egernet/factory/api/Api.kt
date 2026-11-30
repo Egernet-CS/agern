@@ -136,6 +136,17 @@ private suspend fun ApplicationCall.approveReq(): dk.egernet.factory.ApproveReq 
         throw badRequest("Invalid approval: expected {\"closeIssue\": true | false}")
     }
 }
+/** `POST /api/releases/{id}/approve`: [despiteChecks] releases over checks no GitHub rule requires (web only). */
+@Serializable data class ApproveReleaseReq(val despiteChecks: Boolean = false)
+private suspend fun ApplicationCall.approveReleaseReq(): ApproveReleaseReq {
+    val text = receiveText()
+    if (text.isBlank()) return ApproveReleaseReq()
+    return try {
+        AppJson.decodeFromString(ApproveReleaseReq.serializer(), text)
+    } catch (e: Exception) {
+        throw badRequest("Invalid approval: expected {\"despiteChecks\": true | false}")
+    }
+}
 @Serializable data class CreateSessionReq(val model: String? = null)
 @Serializable data class TalkReq(val text: String = "")
 @Serializable data class MergeAnywayReq(val headSha: String = "")
@@ -993,7 +1004,13 @@ private fun Route.releaseRoutes(s: Services) {
     // Releasing (docs/ARCHITECTURE.md §6 "Releasing"): owner only; each answers the release after the change.
     post("/releases/{id}/approve") {
         val u = call.requireUser(s)
-        call.respond(s.releaseDto(u, s.releases.approve(u, uuidParam("id"))))
+        val id = uuidParam("id")
+        call.respond(s.releaseDto(u, s.releases.approve(u, id, despiteChecks = call.approveReleaseReq().despiteChecks)))
+    }
+    // Withdraws an approval that waits for checks (docs/ARCHITECTURE.md §6 "Approved, waiting for checks"): owner or admin.
+    delete("/releases/{id}/approval") {
+        val u = call.requireUser(s)
+        call.respond(s.releaseDto(u, s.releases.withdrawApproval(u, uuidParam("id"))))
     }
     // Release mode (docs/ARCHITECTURE.md §6 "Release mode"): manual or automatic, until the release is finished.
     put("/releases/{id}/mode") {

@@ -150,7 +150,40 @@ export type ReleaseMode = 'manual' | 'automatic';
  * period (CI may not have registered its checks); `none` (no checks for the whole period) counts as green.
  */
 export type ReleaseChecksState = 'unknown' | 'awaiting' | 'none' | 'pending' | 'passed' | 'failed';
-export type ReleaseChecks = { state: ReleaseChecksState; detail: string | null; sha: string | null };
+/**
+ * The checks on a release pull request's head commit. `passed` / `total` count them (required checks that have not
+ * reported included); `items` are the checks that have not passed (at most 50); `ruleBlockers` are other rules of the
+ * target branch the merge would violate. Names, details and URLs come from GitHub (untrusted).
+ */
+export type ReleaseChecks = {
+  state: ReleaseChecksState;
+  detail: string | null;
+  sha: string | null;
+  passed?: number;
+  total?: number;
+  items?: RunCheckItem[];
+  ruleBlockers?: string[];
+};
+
+/**
+ * What the checks and GitHub's rules let a merge of a ready release do now (docs/ARCHITECTURE.md §6 "Releasing"):
+ * `byRules` means GitHub's rules enforce it, so no approval can go over it. `reason` is the blocker for `blocked`.
+ */
+export type ReleaseGate = {
+  state: 'clear' | 'waiting' | 'blocked';
+  byRules: boolean;
+  passed: number;
+  total: number;
+  reason: string | null;
+};
+
+/** An approval that waits for the checks ("Approved, waiting for checks"). */
+export type ReleaseApproval = { by: Owner; at: string };
+
+export type ReleaseEventKind = 'approved' | 'approval_withdrawn' | 'checks_failed' | 'merge_refused' | 'released';
+
+/** One entry of a release's approval history; `actor` is a username (null: Agern). */
+export type ReleaseEvent = { at: string; kind: ReleaseEventKind; actor: string | null; text: string };
 
 /** A scheduled start that did not happen (docs/ARCHITECTURE.md §6 "Scheduled start"). */
 export type ReleaseStartFailure = { at: string; owner: Owner; reason: string };
@@ -308,6 +341,12 @@ export type Release = {
   syncNeeded?: boolean;
   /** The release's latest run that brought it up to date, or null. */
   sync?: ReleaseSync | null;
+  /** Null unless ready, complete and every unmerged release pull request is open. */
+  gate?: ReleaseGate | null;
+  /** The owner's approval that waits for the checks; null when there is none. */
+  approval?: ReleaseApproval | null;
+  /** The approval history, newest first (at most 50); empty in lists. */
+  history?: ReleaseEvent[];
 };
 
 /**
@@ -752,7 +791,16 @@ export const isSyncRun = (r: Pick<Run, 'kind'>) => r.kind === 'sync';
 export const runRef = (r: { kind?: RunKind; issueNumber: number }) => (r.kind === 'sync' || r.issueNumber === 0 ? 'sync' : `#${r.issueNumber}`);
 
 /** One check that has not passed. Name and URL come from GitHub (untrusted); `url` is only ever an `https://` URL. */
-export type RunCheckItem = { name: string; state: 'failed' | 'pending'; conclusion: string | null; url: string | null };
+export type RunCheckItem = {
+  name: string;
+  state: 'failed' | 'pending';
+  conclusion: string | null;
+  url: string | null;
+  /** The target branch's rules require this check. */
+  required?: boolean;
+  /** Required, but it has not reported on the commit at all ("not reported yet"). */
+  expected?: boolean;
+};
 
 /** The checks a run's merge was decided on (docs/ARCHITECTURE.md §6 "Checks before a merge"). */
 export type RunChecks = {
@@ -768,6 +816,10 @@ export type RunChecks = {
   /** Set when the owner merged anyway. */
   overriddenBy: string | null;
   overriddenAt: string | null;
+  /** GitHub's rules on `base` require checks that have not passed: "Merge anyway" is not offered. */
+  byRules?: boolean;
+  /** The base branch the rules were read for. */
+  base?: string | null;
 };
 
 /** Checks states that block a merge (and that the owner may merge anyway). */

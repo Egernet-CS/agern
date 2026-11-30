@@ -165,10 +165,14 @@ export interface Api {
   releaseIssueRetryOptions(id: string, issueNumber: number): Promise<RetryOptions>;
   /**
    * Owner only (403 for everyone else, admins included): merges a `ready` release into the default branch, one commit per
-   * issue, closes its issues and deletes its branch. 409 `release_not_ready` / `release_incomplete` / `release_empty` /
-   * `release_conflict` / `release_migration_conflict` / `release_merge_failed` / `release_merge_method_unavailable`.
+   * issue, closes its issues and deletes its branch. While its checks have not finished, the approval is recorded instead
+   * (`approval` set) and Agern merges once they pass. [despiteChecks] releases now over checks no GitHub rule requires.
+   * 409 `release_not_ready` / `release_incomplete` / `release_empty` / `release_conflict` / `release_migration_conflict` /
+   * `release_merge_failed` / `release_merge_method_unavailable` / `release_checks_blocking` / `release_rules_blocking`.
    */
-  approveRelease(id: string): Promise<Release>;
+  approveRelease(id: string, despiteChecks?: boolean): Promise<Release>;
+  /** Owner or admin: withdraws an approval that waits for checks. 409 `release_not_approved` when there is none. */
+  withdrawReleaseApproval(id: string): Promise<Release>;
   /** Owner only: "Check again" — re-reads (or opens) the release pull request and its mergeability. 409 `release_not_ready`. */
   checkRelease(id: string): Promise<Release>;
   /**
