@@ -364,7 +364,7 @@ export function ChatView({ sessionId, session, disabledReason, embedded, header,
         <div className="chat-disabled" role="status">The changes are being reviewed; you can continue when the reviews are in.</div>
       )}
       {isOwner && advisorRun && !advisorOpen && (
-        <div className="chat-disabled">This run is {advisorRun.status.replace('_', ' ')}; the conversation is closed.</div>
+        <div className="chat-disabled">This run is {advisorRun.status.replace(/_/g, ' ')}; the conversation is closed.</div>
       )}
       {canDrive && !ended && disabledReason && <div className="chat-disabled">{disabledReason}</div>}
       {canDrive && ended && <div className="chat-disabled">This session has {status}.</div>}
