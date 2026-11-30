@@ -15,15 +15,17 @@ import { blockerQuote, openLine } from '../components/verdict/model';
 import { Prompt } from '../components/chat/Prompt';
 import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
 import { RunScreenshots, StageScreenshots } from '../components/screenshots/Screenshots';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
 import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
 import { checkStateWords } from '../lib/releaseGate';
 import { useAsync } from '../lib/async';
+import { runCrumbs, runPendingCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { between, bytes, cost, dateTime, duration, modelLabel, shortId, timeAgo } from '../lib/format';
-import { useLiveRun, useLiveSessions } from '../lib/realtime';
+import { useLiveRelease, useLiveRun, useLiveSessions } from '../lib/realtime';
 import { useNow } from '../lib/useNow';
 import { amountText, credentialNote, credentialShort, tick } from '../lib/totals';
 import { useRunTotals, type Loaded } from '../lib/useTotals';
@@ -45,6 +47,9 @@ export function RunPage() {
   const runQ = useAsync(() => api.run(runId), [runId]);
   const sessQ = useAsync(() => api.projectSessions(repo), [repo]);
   const run = useLiveRun(runQ.data);
+  // The release the run belongs to, for its breadcrumb's name; a failed fetch just leaves the generic label.
+  const relQ = useAsync(() => (run?.releaseId ? api.release(run.releaseId) : Promise.resolve(null)), [run?.releaseId]);
+  const releaseName = useLiveRelease(relQ.data ?? undefined).release?.name;
   const sessions = useLiveSessions(sessQ.data, (s) => s.runId === runId);
   const sessionMap = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
   const [busy, setBusy] = useState<'approve' | 'partial' | 'update' | 'update-base' | 'cancel' | 'retry-now' | 'give-up' | 'merge-anyway' | null>(null);
@@ -97,10 +102,17 @@ export function RunPage() {
   if (runQ.error)
     return (
       <div className="page">
+        <Breadcrumbs items={runPendingCrumbs(repo, runId)} />
         {runQ.error instanceof ApiError && runQ.error.status === 404 ? <Empty title="Run not found">It may belong to a repository you can’t read. <Link to={`/p/${repo}`}>Back to {repo}</Link></Empty> : <ErrorBox error={runQ.error} retry={runQ.reload} />}
       </div>
     );
-  if (!run) return <div className="page"><Loading label="Loading run" /></div>;
+  if (!run)
+    return (
+      <div className="page">
+        <Breadcrumbs items={runPendingCrumbs(repo, runId)} />
+        <Loading label="Loading run" />
+      </div>
+    );
 
   const nodes = buildNodes(run, sessionMap);
   const selParam = params.get('stage') as NodeId | null;
@@ -276,10 +288,7 @@ export function RunPage() {
   return (
     <div className="page page--wide runpage">
       <header className="run-head">
-        <div className="rh-crumbs">
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-          <span className="crumb">run {shortId(run.id)}</span>
-        </div>
+        <Breadcrumbs items={runCrumbs(repo, run, releaseName)} />
         <div className="rh-title">
           <h1>
             <span className="rh-num">{runRef(run)}</span> {run.issueTitle}

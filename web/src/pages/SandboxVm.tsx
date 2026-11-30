@@ -3,8 +3,10 @@ import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, type SandboxVm, type SandboxVmCheck, type SandboxVmLease, type SandboxVmStatus } from '../api';
 import { shortHash } from '../components/sandbox/SandboxBits';
 import { SandboxVmPill, sandboxVmCheckSentence } from '../components/sandboxvm/SandboxVmBits';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { CopyButton, Dialog, Empty, ErrorBox, Loading, Notice } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { projectPageCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { dateTime, timeAgo } from '../lib/format';
 import { useFeedReconnects } from '../lib/realtime';
@@ -130,10 +132,7 @@ export function SandboxVmPage() {
   return (
     <div className="page sbx-page svm-page">
       <header className="run-head sbx-head">
-        <div className="rh-crumbs">
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-          <span className="crumb">sandbox VM</span>
-        </div>
+        <Breadcrumbs items={projectPageCrumbs(repo, 'sandbox VM')} />
         <div className="rh-title">
           <h1>Sandbox VM</h1>
           <SandboxVmPill status={st} />

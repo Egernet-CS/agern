@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, isReleaseFinished, isReleaseOpen, isRunWorking, isSessionActive, runRef, type AgentSession, type CheckoutInfo, type Issue, type IssueKind, type MergePolicy, type Release, type ReleaseMode, type Run, type Workspace } from '../api';
 import { ChatView } from '../components/chat/ChatView';
 import { IssueImagesDialog } from '../components/images/IssueImagesDialog';
@@ -11,8 +11,10 @@ import { sandboxVmSummary } from '../components/sandboxvm/SandboxVmBits';
 import { ProjectIconControl } from '../components/ui/ProjectIconControl';
 import { MergePolicyControl } from '../components/ui/MergePolicyControl';
 import { BaseBranchControl } from '../components/ui/BaseBranchControl';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { projectCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { dateTime, modelLabel, timeAgo } from '../lib/format';
 import { useFeed, useFeedReconnects, useIssueFeed, useLiveRuns, useLiveSessions, useProjectReleases, useSandboxApprovalFeed, withApproval } from '../lib/realtime';
@@ -28,7 +30,8 @@ export function ProjectPage() {
   const { repo = '' } = useParams();
   const me = useMe();
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState<Tab>('chat');
+  const location = useLocation();
+  const [tab, setTab] = useState<Tab>(() => (location.hash === '#releases' ? 'activity' : 'chat'));
   const reconnects = useFeedReconnects();
   const project = useAsync(() => api.project(repo), [repo, reconnects]);
   // Every creator gets the frame too, so this is the only place the counter moves.
@@ -50,6 +53,27 @@ export function ProjectPage() {
     document.title = `${repo} · Agern`;
     setIconError(null);
   }, [repo]);
+
+  // Opened as `…#releases` (the "releases" breadcrumb): show the agents & runs tab and scroll its Releases section
+  // into view. Again on each navigation to the hash, and once the lists above it have loaded and moved it. Only the
+  // panel scrolls: the app shell's document never does.
+  const activityLoaded = !!runsBase.data && !!sessionsBase.data;
+  useEffect(() => {
+    if (location.hash === '#releases') setTab('activity');
+  }, [location.hash, location.key]);
+  useEffect(() => {
+    if (location.hash !== '#releases') return;
+    const t = window.setTimeout(() => {
+      const heading = document.getElementById('releases');
+      const panel = heading?.closest<HTMLElement>('.panel--activity');
+      const head = heading?.parentElement;
+      if (!panel || !head) return;
+      // The heading row is sticky: measure it from the top of the panel, where it is in its own place.
+      panel.scrollTop = 0;
+      panel.scrollTop = head.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [location.hash, location.key, activityLoaded]);
 
   const chats = sessions.filter((s) => s.kind === 'chat');
   const mine = chats.filter((s) => s.owner.username === me.username);
@@ -98,7 +122,7 @@ export function ProjectPage() {
     <div className="project" data-tab={tab}>
       <header className="project-head">
         <div className="ph-title">
-          <Link to="/" className="crumb">projects /</Link>
+          <Breadcrumbs items={projectCrumbs(repo).slice(0, 1)} className="ph-crumbs" />
           {me.isAdmin && p ? (
             <ProjectIconControl
               repo={repo}
@@ -1250,7 +1274,7 @@ function ActivityPanel({
       </ul>
       {workspace && <MembersSection repo={repo} workspace={workspace} />}
       <div className="panel-head">
-        <h2>Releases</h2>
+        <h2 id="releases">Releases</h2>
         <button type="button" className="btn btn--sm" aria-label="New release" onClick={() => setCreatingRelease(true)}>
           + New
         </button>

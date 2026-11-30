@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEven
 import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, type Owner, type ProjectFile, type ProjectFiles, type ProjectFileUpload } from '../api';
 import { UploadRow, useProjectFileUploads } from '../components/files/FilesBits';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { CopyButton, Dialog, Empty, ErrorBox, Loading } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { projectPageCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { bytes, timeAgo } from '../lib/format';
 import { fileNameProblem, limitProblem, normalizeSha256, shortSha } from '../lib/projectFiles';
@@ -116,10 +118,7 @@ export function FilesPage() {
   return (
     <div className="page sbx-page pf-page">
       <header className="run-head sbx-head">
-        <div className="rh-crumbs">
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-          <span className="crumb">files</span>
-        </div>
+        <Breadcrumbs items={projectPageCrumbs(repo, 'files')} />
         <div className="rh-title">
           <h1>Files</h1>
         </div>
