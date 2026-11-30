@@ -247,12 +247,13 @@ class PodmanRuntimeTest {
         assertEquals(listOf("podman", "image", "inspect", "a", "b"), PodmanRuntime.imageInspectArgs(cfg, listOf("a", "b")))
         assertEquals(listOf("/usr/bin/podman", "--url", "unix:///run/agern-podman/podman.sock", "pull", "--quiet", "docker.io/library/x:1"),
             PodmanRuntime.pullArgs(remote, "docker.io/library/x:1"))
-        val labels = SandboxManager.preparedLabels("0123456789abcdef", "demo-app", "default", "d".repeat(64), "docker.io/library/eclipse-temurin:21-jdk@sha256:" + "e".repeat(64))
+        val labels = SandboxManager.preparedLabels("0123456789abcdef", "demo-app", "default", "d".repeat(64), "c".repeat(40), "docker.io/library/eclipse-temurin:21-jdk@sha256:" + "e".repeat(64))
         assertEquals(
             listOf("podman", "commit", "--quiet",
                 "--change", "LABEL agern.prepared=0123456789abcdef", "--change", "LABEL agern.prepared.repo=demo-app",
                 "--change", "LABEL agern.prepared.platform=default", "--change", "LABEL agern.prepared.definition=${"d".repeat(64)}",
                 "--change", "LABEL agern.prepared.base=docker.io/library/eclipse-temurin:21-jdk@sha256:${"e".repeat(64)}",
+                "--change", "LABEL agern.prepared.commit=${"c".repeat(40)}", "--change", "LABEL agern.prepared.version=agern-prepared-v2",
                 "agern-run-x", "localhost/agern-prepared/demo-app:0123456789abcdef"),
             PodmanRuntime.commitArgs(cfg, "agern-run-x", "localhost/agern-prepared/demo-app:0123456789abcdef", labels),
         )

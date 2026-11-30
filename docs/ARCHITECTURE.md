@@ -629,9 +629,16 @@ content (table `sandbox_approvals`, one row per repository; approving another ve
 Admins approve what they saw (the request carries the hash; a file that changed meanwhile is refused)
 and can revoke. Approvals can be given while `FACTORY_SANDBOX=off`.
 
-**The run's decision.** When a run has created its worktree, the server reads `.agern/sandbox.yml` with
-git from the run's base commit (`origin/<default branch>` as fetched), validates it and compares its hash
-with the approval. A single run whose base branch is not the default branch (§6 "Base branch") reads it, like a release
+**The run's decision.** When a run has created its worktree, the server resolves the definition's ref (the run's
+base ref, `origin/<default branch>` as fetched; see below for release runs) to a full commit id **once**, with
+`git rev-parse --verify <ref>^{commit}` in the owner's clone (a workspace run: the target member's clone), never
+through the run's worktree or its `.git`. It reads `.agern/sandbox.yml` as `<commit>:.agern/sandbox.yml` in that
+clone, validates it and compares its hash with the approval. The commit is stored as `Run.sandbox.definitionCommit`
+(also in `factory_sandbox_info`), the sandbox VM's definition is read from the same commit, and a prepared image's tree
+is exported from it (below): nothing an agent later does to the refs (`git update-ref refs/remotes/origin/main …`) or to
+its worktree's `.git` changes what the run's sandbox is made from. An update round and a blocker check make the decision
+again and pin again at that moment. A ref that cannot be resolved gives `invalid` (`Could not resolve <ref> to a
+commit: …`) for the sandbox and the VM; the run goes on without them. Messages keep naming the ref, not the commit. A single run whose base branch is not the default branch (§6 "Base branch") reads it, like a release
 run, from the default branch, and so does the sandbox VM definition: approvals are always of the default branch's file,
 so a project with a `dev` flow gets a definition change only once it reached the default branch. The decision is stored on the run (`Run.sandbox`, below) and never changes during the
 run. Because the file comes from the base commit, a run cannot approve its own change to it: a run that
@@ -713,12 +720,16 @@ every sandbox also runs at shutdown.
 **Prepared images.** Setup gives the same result as long as the image and the approved definition are the same, so
 it runs once and the result is reused. For a command container whose effective setup is non-null (and
 `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` > 0), right after the "Creating …" message and before its network and
-services, the server computes a *key*: the first 16 hex of SHA-256 over `agern-prepared-v1`, the repo, the platform key
-(`default` or the platform's name), the approved definition's hash, the base image's local id (`image inspect`; the
+services, the server computes a *key*: the first 16 hex of SHA-256 over `agern-prepared-v2`, the repo, the platform key
+(`default` or the platform's name), the approved definition's hash, the commit pinned at the run's decision (`commit
+<sha>`: the tree setup sees), the base image's local id (`image inspect`; the
 image is pulled first when the store lacks it, 20-minute limit), the SHA-256 of `prepare-user.sh` and of the
 hand-over script and, when the run has project files (§5 "Project files"), one line `files <name>=<sha256>,…` (sorted
 by name; omitted without files), joined by newlines. Setup sees the project files, and replacing one needs no new
-approval, so a changed file prepares the image again. The image name is `localhost/agern-prepared/<slug>:<key>`, the slug being the
+approval, so a changed file prepares the image again. Every new commit on the definition's branch prepares a new image
+too (older ones stay until they expire or are removed); no run can produce or reuse an image built from other content
+than its pinned commit, and another owner's clone can never compute the key of a commit only an attacker's clone has.
+The image name is `localhost/agern-prepared/<slug>:<key>`, the slug being the
 repo lower-cased with runs of other characters as `-` (at most 100 characters).
 
 - *Reuse.* When that image exists and was created at most the max age ago, the container starts from it with
@@ -731,14 +742,20 @@ repo lower-cased with runs of other characters as `-` (at most 100 characters).
   network and services exist, never in a run's container: `agern-prepare-<runId>-<platform>` (review sandbox:
   `agern-review-prepare-<runId>`; labels `agern.run`, `agern.repo`, `agern.role=prepare`) on a network of the same name,
   from the base image with the definition's env, `user:` mapping and limits. Its `/workspace` is a fresh **read-only
-  export of the committed tree** of the commit the definition was read from (`GitOps.exportTree`: `git archive` of
-  that commit, extracted with `tar` into `<FACTORY_DATA_DIR>/sandbox-prepare/<random>`): no uncommitted, untracked or
-  ignored files of any worktree, no submodule content. It has **no cache volumes** and none of the run's services. The
+  export of the committed tree** of the commit pinned at the decision (`GitOps.exportTree`, run in the owner's clone,
+  never the worktree: the id must be a full 40/64-hex id, `git --no-replace-objects rev-parse --verify <sha>^{commit}`
+  must answer exactly it, then `git --no-replace-objects archive <sha>`, both with `GIT_NO_REPLACE_OBJECTS=1` so no
+  `refs/replace` or graft can swap the content, extracted with `tar` into `<FACTORY_DATA_DIR>/sandbox-prepare/<random>`):
+  no uncommitted, untracked or ignored files of any worktree, no submodule content. It **fails closed**: no pinned
+  commit, a malformed id, an unknown object, a non-commit or another answered id fail the creation (`Could not prepare
+  the sandbox image: exporting <sha> failed (…)`) before any preparation container exists. A review sandbox uses the
+  build sandbox's pinned commit. It has **no cache volumes** and none of the run's services. The
 run's project files snapshot is mounted read-only at `/project-files` (with `AGERN_PROJECT_FILES`) as in every command
 container, so setup can unpack from it; a bind mount, it is never part of the commit.
   `prepare-user.sh`, setup (its log as before) and the hand-over of the home run there; then, unless the sandbox was
   released or stopped meanwhile, it is committed (`podman commit`, never `--include-volumes`, never `--pause`) with
-  labels `agern.prepared=<key>`, `agern.prepared.repo`, `.platform`, `.definition` and `.base` (all server values; the
+  labels `agern.prepared=<key>`, `agern.prepared.repo`, `.platform`, `.definition`, `.base`, `.commit` (the pinned
+  commit) and `.version` (`agern-prepared-v2`) (all server values; the
   commit refuses others than `[A-Za-z0-9._:/@-]`). The preparation container, its network and the export are removed
   whatever happens (also by a release or an admin's stop, which remove the container). Info event: `Prepared image
   <key> stored in <s> s; …`, feed change `prepared`; the expired image it replaced is removed best-effort, without
@@ -761,7 +778,10 @@ container, so setup can unpack from it; a bind mount, it is never part of the co
   approved definition, and is made only from committed content of the definition's commit. The contract for authors
   (setup cannot write `/workspace`, has no caches and no services) is in [SANDBOXES.md](SANDBOXES.md) "Prepared images".
 - *Lifetime.* Podman's store (labels, creation time) is the only record; nothing is in the database. The server never
-  reuses an image older than the max age; the daily prune removes unused ones (§9), an admin can remove all unused ones
+  reuses an image older than the max age. At start, after the orphaned sandboxes are reaped, the server removes (never
+  forced) every prepared image whose `agern.prepared.version` label is not the current `agern-prepared-v2`: images made
+  before definitions were pinned may come from an unpinned ref; one still in use stays, can never be reused (its key
+  version changed) and goes with the daily prune. The daily prune removes unused ones (§9), an admin can remove all unused ones
   (`DELETE /api/admin/sandboxes/prepared`, `agern sandbox prune --prepared`). The base image is pulled only when
   missing (`--pull=missing` and `pull`, never `always`), so a moved upstream tag is noticed when the image is pulled
   again, as before.
@@ -890,7 +910,8 @@ run … --name agern-prepare-<id>-<platform> --label agern.role=prepare … --ne
     …(limits, user mapping, env as the sandbox container)… --pull=missing --workdir /workspace --entrypoint sh
     --mount type=bind,source=<data dir>/sandbox-prepare/<random>,target=/workspace,readonly=true <image> -c "<keep-alive>"   # preparation, no caches
 commit --quiet --change "LABEL agern.prepared=<key>" --change "LABEL agern.prepared.repo=<repo>" --change "LABEL agern.prepared.platform=<p>"
-    --change "LABEL agern.prepared.definition=<sha256>" --change "LABEL agern.prepared.base=<image>" <container> localhost/agern-prepared/<slug>:<key>
+    --change "LABEL agern.prepared.definition=<sha256>" --change "LABEL agern.prepared.base=<image>"
+    --change "LABEL agern.prepared.commit=<sha>" --change "LABEL agern.prepared.version=agern-prepared-v2" <container> localhost/agern-prepared/<slug>:<key>
 images --filter label=agern.prepared --format '{{.ID}}'  ;  image inspect <id> …   # admin overview
 rmi <id>                                                           # replaced or admin-removed prepared image; never --force
 exec --workdir / agern-run-<id>-<svc> sh -c <ready.command>                                      # readiness check, until exit 0
@@ -1118,7 +1139,7 @@ independent of the deploy and sandbox approvals. The key is the project's deploy
 uses `POST /api/projects/{repo}/deploy/key`, rotating is on the Deploy page only.
 
 **The run's decision.** When an issue run has created its worktree, the server reads `.agern/sandbox-vm.yml` from the
-same commit and repository as the sandbox definition (§5 "Sandboxes"; in a workspace run the target member) and stores
+same pinned commit (resolved once in the owner's clone, §5 "The run's decision") and repository as the sandbox definition (§5 "Sandboxes"; in a workspace run the target member) and stores
 `runs.sandbox_vm` (`Run.sandboxVm`, §8): `disabled`, `none`, `invalid` (with the errors), `unapproved` or `approved`
 (sha256, name, host, url). The read never throws. Release sync runs get no decision and no tools. **Every operation
 re-checks the approval**: a tool call, a preview or a reset runs only when the decision is `approved`, the repository's
@@ -3728,7 +3749,8 @@ Sandbox tools (§5 "Sandboxes", "Who gets the tools"); they act on the sandbox o
 build sandbox for the builder, the review sandbox for the `ux` and `ui-design` reviewers, nothing to run for the
 spec-writer (`exec` and `wait` with a plan scope are refused: `The spec-writer cannot run commands in the sandbox; …`)
 — and a token without a run (a chat) is refused:
-- `factory_sandbox_info {}` → JSON `{ available, state, reason }` and, when the run has a sandbox,
+- `factory_sandbox_info {}` → JSON `{ available, state, reason }`, `definitionCommit` (the pinned commit, when the
+  decision has one) and, when the run has a sandbox,
   `image`, `created` (the default container exists), `workdir: "/workspace"`, `user: { name, uid, note }`
   (only with `user`), `platforms: [{ name, image, setup, created }]` and, when there are any,
   `platformNote`; `services: [{ name, host, image, ports, readiness }]` (ports from the image's `EXPOSE`,
@@ -4112,7 +4134,9 @@ type RunSandbox = { state: 'disabled' | 'none' | 'invalid' | 'unapproved' | 'app
   createMs?: number | null;        // how long creating the container it ran in took
   startedFrom?: 'reused' | 'prepared' | 'setup' | 'plain' | null;  // prepared image / setup ran and stored one /
                                    // setup ran, nothing stored / no setup script
-  preparedKey?: string | null };   // the prepared image's key (reused, prepared)
+  preparedKey?: string | null;     // the prepared image's key (reused, prepared)
+  definitionCommit?: string | null };  // the commit the definition was read from, pinned in the owner's clone at the
+                                   // decision (§5 "The run's decision"); null for disabled, an unresolvable ref, older runs
 
 type SandboxDefinition = { image: string; setup: string | null; env: Record<string, string>;
   services: { name: string; image: string; env: Record<string, string>;

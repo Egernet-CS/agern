@@ -275,8 +275,10 @@ class WorkspaceReleaseTest {
             runBlocking {
                 withTimeout(20_000) { while (sw.services.releaseStore.get(r.id)!!.status != ReleaseStatus.READY) delay(20) }
             }
-            assertTrue(sw.git.reads.contains("origin/main:.agern/sandbox.yml"), sw.git.reads.toString())
-            assertTrue(sw.git.reads.none { it.startsWith("origin/release/") }, sw.git.reads.toString())
+            // Pinned from the member's base branch in the member's clone (not a run's worktree), then read from that commit.
+            assertTrue(sw.git.resolves.any { it.endsWith(" origin/main") && "/runs/" !in it }, sw.git.resolves.toString())
+            assertTrue(sw.git.resolves.none { it.contains(" origin/release/") }, sw.git.resolves.toString())
+            assertTrue(sw.git.reads.contains("${sw.git.resolvedDefault}:.agern/sandbox.yml"), sw.git.reads.toString())
         } finally {
             sw.close()
         }

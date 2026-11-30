@@ -11,6 +11,7 @@ import dk.egernet.factory.mcp.PersonalTokenRef
 import dk.egernet.factory.mcp.SandboxScope
 import dk.egernet.factory.sandboxvm.SandboxVmDefinitions
 import dk.egernet.factory.sandboxvm.SandboxVmManager
+import dk.egernet.factory.sandboxvm.SANDBOX_VM_FILE
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -245,6 +246,31 @@ class SandboxVmToolTest {
         assertEquals("disabled", w3.services.runs.get(r3)!!.sandboxVm!!.state)
         assertTrue(rec3.tools["builder"]!!.none { it in tools })
         assertFalse(rec3.prompts["builder"]!!.contains("Sandbox VM"))
+    }
+
+    @Test
+    fun `the VM file is read from the commit pinned at the decision, and an unresolvable ref gives invalid`() {
+        val w = world()
+        ready(w)
+        w.git.resolved["origin/main"] = "3".repeat(40)
+        pipeline(w)
+        val runId = start(w)
+        w.awaitRun(runId, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN)
+        assertEquals("approved", w.services.runs.get(runId)!!.sandboxVm!!.state)
+        assertEquals(listOf("${"3".repeat(40)}:$SANDBOX_VM_FILE"), w.git.reads.filter { it.endsWith(SANDBOX_VM_FILE) })
+        assertEquals(listOf("${w.services.workspaces.mainDir("alice", "demo-app")} origin/main"), w.git.resolves.toList())
+
+        val w2 = world()
+        ready(w2)
+        w2.git.resolveError = "origin/main names no commit"
+        val rec = pipeline(w2)
+        val r2 = start(w2)
+        assertEquals(RunStatus.MERGED, w2.awaitRun(r2, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN).status)
+        val vm = w2.services.runs.get(r2)!!.sandboxVm!!
+        assertEquals("invalid", vm.state)
+        assertEquals("Could not resolve origin/main to a commit: origin/main names no commit", vm.reason)
+        assertTrue(w2.git.reads.none { it.endsWith(SANDBOX_VM_FILE) }, w2.git.reads.toString())
+        assertTrue(rec.tools["builder"]!!.none { it in tools })
     }
 
     @Test

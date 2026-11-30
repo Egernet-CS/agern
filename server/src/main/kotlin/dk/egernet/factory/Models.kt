@@ -793,6 +793,12 @@ data class RunSandboxDto(
     val commands: List<RunSandboxCommandDto> = emptyList(),
     /** How many commands the builder started in the build sandbox (all of them, also those not in [commands]). */
     val commandCount: Int = 0,
+    /**
+     * The commit the definition was read from: the definition ref resolved in the owner's clone when this decision was
+     * made, and what a prepared image's tree is exported from (docs/ARCHITECTURE.md §5). Null for `disabled`, when the
+     * ref could not be resolved, and for older runs.
+     */
+    val definitionCommit: String? = null,
 )
 
 /**

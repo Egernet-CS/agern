@@ -42,6 +42,7 @@ import dk.egernet.factory.git.GitOps
 import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.notFound
+import dk.egernet.factory.sandbox.DefinitionSource
 import dk.egernet.factory.sandbox.SandboxAnswer
 import dk.egernet.factory.security.SecretBox
 import dk.egernet.factory.unprocessable
@@ -168,22 +169,24 @@ class SandboxVmManager(
     // ------------------------------------------------------------------ the run's decision
 
     /**
-     * Decides whether run [runId] gets the sandbox VM: reads `.agern/sandbox-vm.yml` from [baseRef] of the repository at
-     * [worktree] (the commit and repository the container sandbox reads its file from), validates it and checks the
-     * approval of [definitionRepo]. Never throws; the decision is stored on the run and returned.
+     * Decides whether run [runId] gets the sandbox VM: reads `.agern/sandbox-vm.yml` from [source]'s commit of the clone
+     * it names (the commit pinned for, and the repository the container sandbox reads its file from), validates it and
+     * checks the approval of [definitionRepo]. Never throws; the decision is stored on the run and returned.
      */
-    suspend fun prepare(runId: UUID, worktree: Path, baseRef: String, home: Path, definitionRepo: String): RunSandboxVmDto =
+    suspend fun prepare(runId: UUID, source: DefinitionSource, home: Path, definitionRepo: String): RunSandboxVmDto =
         withContext(Dispatchers.IO) {
-            val dto = decide(worktree, baseRef, home, definitionRepo)
+            val dto = decide(source, home, definitionRepo)
             runCatching { runs.setSandboxVm(runId, dto) }.onFailure { log.warn("Recording the sandbox VM decision of run {} failed: {}", runId, it.message) }
             dto
         }
 
-    private fun decide(worktree: Path, baseRef: String, home: Path, repo: String): RunSandboxVmDto {
+    private fun decide(source: DefinitionSource, home: Path, repo: String): RunSandboxVmDto {
         val pm = previewMinutes
+        val baseRef = source.ref
         if (!enabled) return RunSandboxVmDto("disabled", "Sandbox VMs are switched off on this server (FACTORY_SANDBOX_VM=off).", previewMinutes = pm)
+        val commit = source.commit ?: return RunSandboxVmDto("invalid", source.unresolvedReason, previewMinutes = pm)
         val content = try {
-            devDefinitionSource?.invoke(repo) ?: git.readFile(worktree, baseRef, SANDBOX_VM_FILE, home, SandboxVmDefinitions.MAX_BYTES)
+            devDefinitionSource?.invoke(repo) ?: git.readFile(source.repoDir, commit, SANDBOX_VM_FILE, home, SandboxVmDefinitions.MAX_BYTES)
         } catch (e: Exception) {
             return RunSandboxVmDto("invalid", "Could not read $SANDBOX_VM_FILE from $baseRef: ${e.message}", previewMinutes = pm)
         } ?: return RunSandboxVmDto("none", "The repository has no $SANDBOX_VM_FILE on its default branch ($baseRef).", previewMinutes = pm)
