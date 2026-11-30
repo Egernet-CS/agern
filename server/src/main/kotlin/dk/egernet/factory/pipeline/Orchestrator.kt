@@ -148,6 +148,11 @@ class Orchestrator(
 ) {
     private val log = LoggerFactory.getLogger(Orchestrator::class.java)
     private val jobs = ConcurrentHashMap<UUID, Job>()
+    /** The refs of each run's current review round, for the before/after labels of screenshots (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    private val reviewRefs = ConcurrentHashMap<UUID, dk.egernet.factory.agent.ReviewRefs>()
+
+    /** What [dk.egernet.factory.agent.Screenshots] labels a paired screenshot with while the run's reviewers work. */
+    fun reviewRefs(runId: UUID): dk.egernet.factory.agent.ReviewRefs? = reviewRefs[runId]
     /** Per run: serialises the conversation's commands (talk, review, approve's checks) against each other. */
     private val talkLocks = ConcurrentHashMap<UUID, Mutex>()
     /** Per run: serialises reconciles (after a turn and after an exit of the same process). */
@@ -1326,6 +1331,7 @@ class Orchestrator(
                 "review the whole change, with attention to what the update changed)"
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, afterText = after) }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
             if (runs.get(runId)!!.reviewedSha != null) {
                 runs.setReviewedSha(runId, state.head)
@@ -1727,6 +1733,7 @@ class Orchestrator(
             val summary = advisor?.let { events.lastResultText(it) }?.trim().orEmpty()
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, followUp = n) }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
             val sha7 = head.take(7)
             val changes = REVIEWER_ROLES.filter { reviews[it]?.verdict == "CHANGES" }
@@ -2338,6 +2345,7 @@ class Orchestrator(
                 reviewPrompt(ctx, role, reviewRound, spec, builderSummary, reviewSandbox = role in SCREENSHOT_ROLES && reviewSandbox)
             }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(run.id)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(run.id)!!, owner, ctx, client, round) } }
             val changes = lastReviews.filterValues { it.verdict == "CHANGES" }
             if (changes.isEmpty()) break
@@ -2867,6 +2875,7 @@ class Orchestrator(
     private suspend fun reviewers(
         runId: UUID, round: Int, owner: UserRecord, ctx: RunContext, reviewSandbox: Boolean = false, prompt: (String) -> String,
     ): Map<String, Verdict> = (try {
+        reviewRefs[runId] = withContext(Dispatchers.IO) { currentRefs(ctx, owner) }
         // As the review prompts list them: a `previous` reference is checked against the same list.
         val previousCounts = REVIEWER_ROLES.associateWith { previousFindingsOf(runId, it, round)?.size ?: 0 }
         coroutineScope {
@@ -2890,10 +2899,26 @@ class Orchestrator(
             }.awaitAll()
         }
     } finally {
+        reviewRefs.remove(runId)
         if (reviewSandbox) withContext(NonCancellable) { sandboxes.releaseReview(runId) }
     }).let { list ->
         if (list.any { it == null }) throw StageFailed("A reviewer did not return a valid verdict")
         list.filterNotNull().toMap()
+    }
+
+    /**
+     * Where the reviewers of a round work (see [dk.egernet.factory.agent.ReviewRefs]): the target branch and the merge
+     * base of the base ref and HEAD for a "before", the run's branch and HEAD for an "after". Each value is null when
+     * git cannot tell. Blocking.
+     */
+    private fun currentRefs(ctx: RunContext, owner: UserRecord): dk.egernet.factory.agent.ReviewRefs {
+        val home = workspaces.home(owner.username)
+        return dk.egernet.factory.agent.ReviewRefs(
+            baseName = ctx.targetBranch,
+            baseSha = runCatching { workspaces.git.mergeBaseSha(ctx.worktree, ctx.baseRef, home) }.getOrNull(),
+            branch = ctx.branch,
+            headSha = runCatching { workspaces.git.head(ctx.worktree, home) }.getOrNull(),
+        )
     }
 
     // ------------------------------------------------------------ sync runs (docs/ARCHITECTURE.md §6 "Bringing a release up to date")
@@ -3313,14 +3338,61 @@ class Orchestrator(
     }
 
     /**
-     * After a review round: one comment on the pull request listing the screenshots the reviewers of [round] attached,
-     * pointing at the run page (docs/ARCHITECTURE.md §6 "Screenshots"). Nothing for a round without screenshots; the
-     * images themselves never go to GitHub. Blocking.
+     * After a review round: one comment on the pull request listing the unpaired screenshots the reviewers of [round]
+     * attached, pointing at the run page (docs/ARCHITECTURE.md §6 "Screenshots"). Nothing for a round without them; these
+     * images never go to GitHub (pairs get [screenshotPairsComment]). Blocking.
      */
     private fun screenshotNote(run: RunRecord, client: GitHubClient, round: Int) {
         val pr = run.prNumber ?: return
         screenshotNoteText(cfg, run.repo, run.id, round, runs.stages(run.id), screenshots.forRun(run.id))
             ?.let { client.comment(org, prRepo(run), pr, it) }
+    }
+
+    /**
+     * After a review round in which a reviewer attached a paired screenshot: creates or edits the run's one "Agern:
+     * before/after screenshots" comment on its pull request (docs/ARCHITECTURE.md §6 "Screenshots"). The images it shows
+     * are uploaded to [ScreenshotPairs.BRANCH] first when [Config.screenshotPrImages] is on; without them (switched off,
+     * or the upload failed) the cells point at the run page. A deleted comment is created again. Blocking.
+     */
+    private fun screenshotPairsComment(run: RunRecord, client: GitHubClient, round: Int) {
+        val pr = run.prNumber ?: return
+        val stages = runs.stages(run.id)
+        val shots = screenshots.forRun(run.id)
+        val thisRound = stages.filter { it.round == round }.map { it.id }.toSet()
+        if (shots.none { it.pair != null && it.stageId in thisRound }) return
+        val pairs = ScreenshotPairs.pairs(stages, shots)
+        if (pairs.isEmpty()) return
+        val repo = prRepo(run)
+        val urls = if (!cfg.screenshotPrImages) emptyMap() else {
+            val shown = ScreenshotPairs.shown(pairs)
+            val stored = shown.mapNotNull { m -> m.githubUrl?.let { m.id to it } }.toMap()
+            val missing = shown.filter { it.githubUrl == null }
+            val uploaded = if (missing.isEmpty()) emptyMap() else runCatching {
+                val files = missing.mapNotNull { m -> screenshots.data(m.id)?.let { ScreenshotPairs.uploadPath(run.id, m) to (m to it) } }.toMap()
+                if (files.isEmpty()) return@runCatching emptyMap()
+                val sha = client.uploadFiles(org, repo, ScreenshotPairs.BRANCH, files.mapValues { it.value.second },
+                    "Screenshots of Agern run ${run.id}")
+                files.map { (path, v) ->
+                    val url = access.github.blobUrl(org, repo, sha, path)
+                    screenshots.setGithubUrl(v.first.id, url)
+                    v.first.id to url
+                }.toMap()
+            }.getOrElse { e ->
+                log.warn("Uploading the screenshots of run {} to {} failed: {}", run.id, ScreenshotPairs.BRANCH, e.message)
+                emptyMap()
+            }
+            stored + uploaded
+        }
+        val body = ScreenshotPairs.commentText(cfg, run.repo, run.id, round, pairs, urls)
+        run.screenshotsCommentId?.let { id ->
+            try {
+                client.updateComment(org, repo, id, body)
+                return
+            } catch (e: GitHubException) {
+                if (e.status != 404) throw e
+            }
+        }
+        runs.setScreenshotsCommentId(run.id, client.createComment(org, repo, pr, body))
     }
 
     /**
@@ -4982,7 +5054,7 @@ class Orchestrator(
         |
         |${c.workspaceBlock}Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`, `${c.git} log ${c.baseRef}..HEAD` and by reading the code; run tests or
         |the app where that helps your review.
-        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c) + (if (reviewSandbox) reviewSandboxLine(c) else "") else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
+        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c) + (if (reviewSandbox) reviewSandboxLine(c) else "") + pairNote(c, role, spec, reviewSandbox) else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
         |${c.releaseNote}${c.issueText}
         |<spec>
         |$spec
@@ -5002,6 +5074,50 @@ class Orchestrator(
             "`${c.memberDir?.let { "$it/" }.orEmpty()}.agern/preview.md` " +
             "first if the repository has one). Agern itself listens on port ${cfg.port} on this host: never start anything on " +
             "that port, never stop or call that server, and never use a production service.\n"
+
+    /**
+     * For the ux and ui-design reviewers: what to do about before/after pairs (docs/ARCHITECTURE.md §6 "Screenshots").
+     * A role with befores in this run re-captures their afters; otherwise the ux reviewer captures the spec's "Reproduce
+     * in the UI" state on the base commit and on this branch. Empty when neither applies.
+     */
+    private fun pairNote(c: RunContext, role: String, spec: String, reviewSandbox: Boolean): String {
+        val stages = runs.stages(c.runId)
+        val roleStages = stages.filter { it.role == role }.map { it.id }.toSet()
+        val befores = screenshots.forRun(c.runId).filter { it.stageId in roleStages && it.side == dk.egernet.factory.db.NewScreenshot.BEFORE }
+        if (befores.isNotEmpty()) {
+            val latest = befores.groupBy { it.pair!! }.map { (pair, l) -> pair to l.last() }
+            return "Before/after pairs of earlier rounds:\n" +
+                latest.joinToString("\n") { (pair, m) -> "- `$pair` — \"${m.caption}\" (${m.width}×${m.height})" } + "\n" +
+                "Re-capture the **after** of each on the current head with factory_attach_screenshot, the same `pair` id, " +
+                "`side: \"after\"`, the same viewport, theme and state. Do not rebuild the base version: the befores stay as they are.\n"
+        }
+        if (!ScreenshotPairs.hasReproSection(spec)) return ""
+        if (role != "ux") {
+            return "The ux reviewer attaches the before/after pair for the spec's \"Reproduce in the UI\" section; do not repeat " +
+                "it. A pair of your own is welcome when it supports a finding.\n"
+        }
+        val sha = reviewRefs[c.runId]?.baseSha
+        val target = c.targetBranch
+        val commit = if (sha != null) "the base commit `$sha` of `$target`"
+            else "the base commit of `$target` (find it with `${c.git} merge-base ${c.baseRef} HEAD`)"
+        val shaArg = sha ?: "<base commit>"
+        val export = if (reviewSandbox) {
+            "Get the base version into the review sandbox: make one `factory_sandbox_exec` call first, so the sandbox and its " +
+                "output directory exist; then on the host run `mkdir -p .agern-run/review/base && ${c.git} archive $shaArg | " +
+                "tar -x -C .agern-run/review/base`; in the container run `cp -a /run/agern-review/base /tmp/base`, then build " +
+                "and start it there on another port than the head version."
+        } else {
+            val dir = "/tmp/agern-base-${c.runId.toString().take(8)}"
+            "Get the base version with `mkdir -p $dir && ${c.git} archive $shaArg | tar -x -C $dir`, start it on a free port " +
+                "(never port ${cfg.port}) and delete the directory afterwards."
+        }
+        return "Before/after pair: the spec has a \"Reproduce in the UI\" section. Capture that state twice with the same " +
+            "script, viewport and theme: first on $commit, then on this branch. Attach them with factory_attach_screenshot and " +
+            "the same `pair` id (e.g. `repro`), `side: \"before\"` first, then `side: \"after\"`, with the same caption naming " +
+            "page, state, viewport and theme. $export If the state cannot be reproduced on the base (the app does not start, " +
+            "the bug does not show), attach the after as a plain screenshot and say in your summary what you tried and what " +
+            "failed; this never changes your verdict.\n"
+    }
 
     /** For the ux and ui-design reviewers of a run with a review sandbox (docs/ARCHITECTURE.md §5 "Review sandbox"). */
     private fun reviewSandboxLine(c: RunContext) =
@@ -5179,7 +5295,8 @@ class Orchestrator(
         ): String? {
             val byStage = shots.groupBy { it.stageId }
             val lines = REVIEWER_ROLES.flatMap { role ->
-                stages.filter { it.role == role && it.round == round }.flatMap { st -> byStage[st.id].orEmpty().map { role to it.caption } }
+                stages.filter { it.role == role && it.round == round }
+                    .flatMap { st -> byStage[st.id].orEmpty().filter { it.pair == null }.map { role to it.caption } }
             }
             if (lines.isEmpty()) return null
             val n = lines.size

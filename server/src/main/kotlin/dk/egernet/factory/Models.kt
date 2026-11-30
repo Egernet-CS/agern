@@ -219,6 +219,8 @@ data class ReleaseIssueDto(
     val updateSummary: String? = null,
     /** Open blockers of the linked run's structured escalation while it needs a human; null otherwise or without blockers. */
     val openBlockers: Int? = null,
+    /** How many screenshots the linked run's reviewers attached; the release page links to them (docs/ARCHITECTURE.md §10). */
+    val screenshots: Int = 0,
 )
 
 /**
@@ -492,6 +494,10 @@ data class RunWarningDto(val round: Int, val roles: List<String>, val text: Stri
 data class ScreenshotDto(
     val id: String, val caption: String, val mediaType: String, val size: Long, val width: Int, val height: Int,
     val createdAt: String,
+    /** One side of a before/after pair (docs/ARCHITECTURE.md §6 "Screenshots"): the pair id (scoped to run and role) and `before` or `after`. */
+    val pair: String? = null, val side: String? = null,
+    /** Where a paired screenshot was taken, decided by the server: the full commit sha and the ref name (target branch or run branch). */
+    val commit: String? = null, val ref: String? = null,
 )
 
 @Serializable
