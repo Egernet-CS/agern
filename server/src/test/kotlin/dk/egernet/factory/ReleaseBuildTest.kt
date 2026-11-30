@@ -2,6 +2,8 @@ package dk.egernet.factory
 
 import dk.egernet.factory.agent.FeedItem
 import dk.egernet.factory.agent.UsageLimitDetector
+import dk.egernet.factory.db.IssueToAssign
+import dk.egernet.factory.db.ReleaseActor
 import dk.egernet.factory.db.ReleaseRecord
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.pipeline.ReleaseBuilder
@@ -40,6 +42,9 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -314,10 +319,11 @@ class ReleaseBuildTest {
         awaitStates(r.id, doubtful to "merged")
 
         // Retry builds it again.
-        behaviour["Broken"] = "ok"
+        behaviour["Broken"] = "gate"
         val retried = runBlocking { s.releases.retry(alice, r.id, broken) }
         assertTrue(retried.state(broken) in setOf("waiting", "running"))
         assertEquals("release_issue_not_held", code { runBlocking { s.releases.retry(alice, r.id, fine) } })
+        gates["Broken"] = true
         awaitStates(r.id, broken to "merged")
 
         // Taking out a held issue cancels its run.
@@ -328,6 +334,59 @@ class ReleaseBuildTest {
         runBlocking { s.releases.assign(alice, "demo-app", listOf(another), null) }
         assertEquals(RunStatus.CANCELLED, world.awaitRun(heldRun, setOf(RunStatus.CANCELLED)).status)
         assertTrue(s.releaseStore.get(r.id)!!.issues.none { it.number == another })
+    }
+
+    @Test
+    fun `a release with a waiting issue does not become ready, and the issue is built`() {
+        val first = issue("First")
+        val r = release("wr", listOf(first))
+        start(r.id)
+        awaitRelease(r.id, "ready") { it.status == ReleaseStatus.READY }
+        assertTrue(s.releaseStore.reopen(r.id))
+        val second = issue("Second")
+        s.releaseStore.assign("demo-app", r.id, listOf(IssueToAssign(second, "Second", "bug")), ReleaseActor(alice.id, false))
+        assertEquals(ReleaseStatus.BUILDING, s.releaseStore.get(r.id)!!.status)
+
+        assertFalse(s.releaseStore.markReady(r.id), "a release with a waiting issue is not ready")
+        assertEquals(ReleaseStatus.BUILDING, s.releaseStore.get(r.id)!!.status)
+
+        runBlocking { s.releaseBuilder.advance(r.id) }
+        awaitRelease(r.id, "second merged, ready again") { it.state(second) == "merged" && it.status == ReleaseStatus.READY }
+    }
+
+    @Test
+    fun `marking a release ready and adding an issue at the same moment never leave a waiting issue in a ready release`() {
+        val store = s.releaseStore
+        val first = issue("Base")
+        val r = release("race", listOf(first))
+        start(r.id)
+        awaitRelease(r.id, "ready") { it.status == ReleaseStatus.READY }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            var number = 10_000
+            repeat(40) { round ->
+                // Start each round from `building` with nothing waiting or running.
+                store.get(r.id)!!.issues.filter { it.state == "waiting" || it.state == "running" }
+                    .forEach { store.setIssue(r.id, it.number, "merged", null, null) }
+                if (store.get(r.id)!!.status == ReleaseStatus.READY) assertTrue(store.reopen(r.id))
+                assertEquals(ReleaseStatus.BUILDING, store.get(r.id)!!.status)
+
+                val n = number++
+                val barrier = CyclicBarrier(2)
+                val ready = pool.submit<Boolean> { barrier.await(); store.markReady(r.id) }
+                val added = pool.submit { barrier.await(); store.assign("demo-app", r.id, listOf(IssueToAssign(n, "Raced $n", "bug")), ReleaseActor(alice.id, false)) }
+                ready.get(10, TimeUnit.SECONDS)
+                added.get(10, TimeUnit.SECONDS)
+
+                val after = store.get(r.id)!!
+                assertFalse(
+                    after.status == ReleaseStatus.READY && after.issues.any { it.state == "waiting" },
+                    "round $round: ready with a waiting issue: ${after.issues.map { it.number to it.state }}",
+                )
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test

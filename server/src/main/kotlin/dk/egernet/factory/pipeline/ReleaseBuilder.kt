@@ -276,8 +276,8 @@ class ReleaseBuilder(
                 if (r.issues.any { it.state == ReleaseIssueState.RUNNING }) return
                 val next = r.issues.firstOrNull { it.state == ReleaseIssueState.WAITING }
                 if (next == null) {
-                    becameReady = io { store.markReady(id) }
-                    break
+                    if (io { store.markReady(id) }) { becameReady = true; break }
+                    continue // an issue was added meanwhile, or the status changed: look again
                 }
                 val owner = r.ownerId?.let { io { users.byId(it) } }
                 if (owner?.claudeCredEnc == null) {
