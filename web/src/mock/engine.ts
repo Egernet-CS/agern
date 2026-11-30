@@ -3130,7 +3130,8 @@ function seed() {
     },
   }, Date.now() - 5 * 86400_000);
   // Recent enough to stay among the 12 runs the project page lists: the manual's retry screenshot clicks it there.
-  const failed = startRun('web-shop', 44, bob, null, { changes: {}, liveFrom: never }, Date.now() - 6 * 3600_000);
+  // Keep it newer than the seeded release runs (the newsletter release's merged runs are about 3 hours old).
+  const failed = startRun('web-shop', 44, bob, null, { changes: {}, liveFrom: never }, Date.now() - 1 * 3600_000);
   for (const st of failed.stages.slice(2)) {
     if (st.sessionId) db.sessions.delete(st.sessionId);
     Object.assign(st, { status: 'skipped', sessionId: null, verdict: null, summary: null, findings: [], screenshots: [], images: [], startedAt: null });
