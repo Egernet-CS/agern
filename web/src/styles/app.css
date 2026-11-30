@@ -1070,10 +1070,31 @@ input[type='checkbox'] {
 .crumb {
   font-family: var(--font-mono);
   font-size: 0.82rem;
+  line-height: 18px;
   color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-a.crumb:hover {
+/* Links and the "…" button: a 24px hit area (36px on phones), the focus ring inside the item, not clipped. */
+a.crumb,
+.crumb-more {
+  display: block;
+  min-width: 0;
+  max-width: 28ch;
+  padding: 3px 4px;
+  border-radius: var(--r-sm);
+}
+a.crumb:hover,
+.crumb-more:hover {
   color: var(--amber-hi);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.crumb-more {
+  background: none;
+  border: 0;
+  cursor: pointer;
 }
 
 /* ------------------------------------------------------------------ projects */
@@ -1783,8 +1804,45 @@ html.app-locked #root {
 }
 .rh-crumbs {
   grid-column: 1 / -1;
+  min-width: 0;
+}
+.rh-crumbs ol {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rh-crumbs[data-expanded] ol {
+  flex-wrap: wrap;
+}
+.crumb-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+/* The current page may shrink, but stays partly visible. */
+.crumb-item--current {
+  min-width: min(10ch, 100%);
+}
+.crumb-item--current .crumb {
+  padding: 3px 0 3px 4px;
+}
+.crumb-item--more {
+  display: none;
+  flex: none;
+}
+.crumb-sep {
+  flex: none;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--text-4);
+}
+.ph-crumbs {
+  flex: none;
+  align-self: center;
 }
 .rh-title {
   display: flex;
@@ -3403,6 +3461,18 @@ html.app-locked #root {
   }
   .run-head {
     grid-template-columns: 1fr;
+  }
+  a.crumb,
+  .crumb-more,
+  .crumb-item--current .crumb {
+    padding-top: 9px;
+    padding-bottom: 9px;
+  }
+  .crumb-item--more {
+    display: flex;
+  }
+  .crumb-item--collapsible {
+    display: none;
   }
   .rh-actions {
     grid-column: 1;

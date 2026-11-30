@@ -3,8 +3,10 @@ import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, type SandboxDefinition, type SandboxStatus } from '../api';
 import { foldUnchanged, lineDiff } from '../components/sandbox/diff';
 import { SandboxPill, shortHash } from '../components/sandbox/SandboxBits';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, Loading, Notice } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { projectPageCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { timeAgo } from '../lib/format';
 import { useFeedReconnects, useSandboxApprovalFeed, withApproval } from '../lib/realtime';
@@ -93,10 +95,7 @@ export function SandboxPage() {
   return (
     <div className="page sbx-page">
       <header className="run-head sbx-head">
-        <div className="rh-crumbs">
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-          <span className="crumb">sandbox</span>
-        </div>
+        <Breadcrumbs items={projectPageCrumbs(repo, 'sandbox')} />
         <div className="rh-title">
           <h1>Sandbox</h1>
           <SandboxPill status={st} />
