@@ -217,3 +217,21 @@ test("only the owner and admins can change a started release", async ({ page, br
 
   await cancelRelease(page, id);
 });
+
+test('a release row links to its run\u2019s screenshots, and the run page scrolls to them', async ({ page }) => {
+  await login(page, 'alice');
+  const name = `shots-${tag}`;
+  const title = `Release with a pair ${tag}`;
+  const id = await newRelease(page, name, [await newIssue(page, title, 'fake:pair')]);
+  await startRelease(page, id);
+  await openRelease(page, id, name);
+  await expect(stateOf(page, title)).toHaveText('merged', BUILD);
+  const link = item(page, title).getByRole('link', { name: /^screenshots of #/ });
+  await expect(link).toHaveText('screenshots');
+  await link.click();
+  await expect(page).toHaveURL(/\/p\/demo-app\/runs\/[0-9a-f-]+#screenshots$/);
+  const section = page.locator('section#screenshots');
+  await expect(section).toBeInViewport();
+  await expect(section.locator('.pair')).toHaveCount(1);
+  await cancelRelease(page, id);
+});

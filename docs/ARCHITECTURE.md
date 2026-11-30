@@ -82,7 +82,8 @@ together.
 | `FACTORY_ATTACHMENT_MAX_MESSAGE_MB` | `50` | All attachments of one message together (1–512, at least the per-file limit) |
 | `FACTORY_ATTACHMENT_MAX_COUNT` | `10` | Attachments per message (1–20) |
 | `FACTORY_SCREENSHOT_MAX_MB` | `5` | Largest single screenshot a UX or UI design reviewer attaches (1–512; §6 "Screenshots") |
-| `FACTORY_SCREENSHOT_MAX_COUNT` | `12` | Screenshots per stage, i.e. per reviewer per round (1–50) |
+| `FACTORY_SCREENSHOT_MAX_COUNT` | `12` | Screenshots per stage, i.e. per reviewer per round (1–50); a before/after pair counts as two |
+| `FACTORY_SCREENSHOT_PR_IMAGES` | `true` | Upload the images of before/after pairs to the branch `agern-screenshots` of the pull request's repository, so the pull request comment shows them (§6 "Screenshots"). Readable by everyone who can read that repository — public for a public one. `false`: the comment points at the run page instead |
 | `FACTORY_IMAGE_MAX_PER_REQUEST` | `4` | Images per `factory_generate_image` call (1–10; §6 "Generated images") |
 | `FACTORY_IMAGE_MAX_PER_TURN` | `8` | Images per chat message of the owner (1–100) |
 | `FACTORY_IMAGE_MAX_PER_STAGE` | `12` | Images per pipeline stage agent (1–200; each fix round is a new stage) |
@@ -1325,6 +1326,11 @@ reaches the default branch only through the owner's approval of the release (§6
 - **Delivery plan.** When the issue is too large for one run, `spec-writer.md` (rule 7) has the spec cover a first
   step that works on its own and add a `## Delivery plan` section after `## Summary` ("**This run:** …" and a
   "**Remaining:**" list). The run is then a partial delivery (§6 "Partial delivery").
+- **Reproduce in the UI.** For an issue of kind bug, `spec-writer.md` (rule 8) decides whether the bug is visible in
+  a UI; if so the spec gets a `## Reproduce in the UI` section after `## Findings`: the page or URL, how to start the
+  app (or a pointer to `.agern/preview.md`), the state (data, viewport, theme, steps) and what to look at, with an
+  issue's attached screenshot as the reference. A bug without a UI gets none; a feature or task that changes an
+  existing screen may have one. The server keys on the heading (§6 "Screenshots", "Before/after pairs").
 - **Blocked on another issue.** When the issue cannot be built before another open issue of the same repository is
   done, `spec-writer.md` has the spec start with the line `Blocked on: #<n>` (several: `Blocked on: #<n>, #<m>`; bold
   allowed), then a short paragraph with the reason. After the spec-writer (not for a reused spec) the orchestrator
@@ -2727,19 +2733,76 @@ other roles do not get the tool.
 - **Per round:** a screenshot belongs to the caller's stage row, so to its role and round. Each fix round creates new
   stage rows: screenshots of a fix round belong to that round, earlier rounds keep theirs.
 - **Storage:** table `stage_screenshots` in PostgreSQL (bytes included), removed with the stage and with the run
-  (`ON DELETE CASCADE`). Nothing goes into the repository or to GitHub.
+  (`ON DELETE CASCADE`). Migration V38 adds `pair`, `side` (both set or both null, `side` `before` or `after`, unique
+  per stage, pair and side), `commit_sha` and `ref_name` (where a paired screenshot was taken) and `github_url` (where
+  its image was uploaded for the pull request comment), and `runs.screenshots_comment_id`. Nothing goes into the run's
+  branch or the target branch; only the images of pairs are uploaded (see "Pull request comment for pairs").
 - **Limits:** only PNG, JPEG, GIF and WebP (type sniffed from the bytes, never the extension, with readable
   dimensions); at most `FACTORY_SCREENSHOT_MAX_MB` per image (checked before reading) and
-  `FACTORY_SCREENSHOT_MAX_COUNT` per stage (checked under a per-stage lock); the file must resolve, symlinks
+  `FACTORY_SCREENSHOT_MAX_COUNT` per stage (checked under a per-stage lock; every image counts once, so a pair attached
+  in one stage counts as two); the file must resolve, symlinks
   followed, to a regular file inside the run worktree; the caption is required, made one line (control and format
   characters removed, whitespace collapsed) and at most 200 characters.
-- **Shown** on the run page with the stage (§10), live: each attach publishes the run on the feed. Served by
+- **Shown** on the run page in the "Screenshots" section and with the stage (§10), live: each attach publishes the
+  run on the feed. Served by
   `GET /api/runs/{id}/screenshots/{sid}` (§8) to whoever may see the run.
 - **Pull request note:** after the reviewers of a round have all returned a verdict, if that round's stages have
-  screenshots and the run has a pull request, Agern comments on it once (best effort): `**Agern: screenshots** — the
-  reviewers attached <n> screenshot(s) of this change (<build | fix round N>). See them on <run page>:` followed by
-  `- **<role>:** <caption>` per screenshot (reviewers in pipeline order, each in attach order). The run page is
-  linked only when `FACTORY_PUBLIC_URL` is public (`Config.pageRef`), otherwise named. Images are never uploaded.
+  unpaired screenshots and the run has a pull request, Agern comments on it once (best effort): `**Agern:
+  screenshots** — the reviewers attached <n> screenshot(s) of this change (<build | fix round N>). See them on <run
+  page>:` followed by `- **<role>:** <caption>` per unpaired screenshot (reviewers in pipeline order, each in attach
+  order); a round with only paired screenshots gets no note. The run page is linked only when `FACTORY_PUBLIC_URL` is
+  public (`Config.pageRef`), otherwise named. These images are never uploaded.
+- **Before/after pairs.** For a UI bug the run shows the same screen in the same state twice: *before* on the base
+  commit (the bug) and *after* on the run's head (the fix).
+  - *When:* the spec has a `## Reproduce in the UI` heading (outside fenced code blocks, case-insensitive;
+    `pipeline/ScreenshotPairs.kt`). The server keys on the heading, not the issue kind. Features and tasks without it
+    behave as before; a reviewer may still attach a pair for a changed existing screen.
+  - *Review task:* the **ux** reviewer of a role without befores in the run gets a paragraph: capture that state
+    twice with the same script, viewport and theme, first on the base commit `<sha>` of `<target branch>` (the merge
+    base of the base ref and HEAD; without one, how to find it with `git merge-base`), then on the branch; attach both
+    with the same `pair` id and caption, `side: "before"` first; export the base with `git archive` — with a review
+    sandbox (which cannot run git) on the host into `.agern-run/review/base` after one `factory_sandbox_exec`, then
+    `cp -a /run/agern-review/base /tmp/base` in the container; without one into `/tmp/agern-base-<runId8>` — and start
+    it on another port; if the state cannot be reproduced on the base, attach the after as a plain screenshot and say
+    what was tried (never a verdict change). The **ui-design** reviewer is told the ux reviewer attaches that pair (a
+    pair of its own is welcome when it supports a finding). A ux or ui-design reviewer whose role already has befores
+    in the run (fix, update and follow-up rounds) instead gets `Before/after pairs of earlier rounds:` with
+    `` `<pair>` — "<caption>" (<w>×<h>) `` per pair and is told to re-capture only the after, without rebuilding the
+    base. A spec without the section and a role without pairs get no such text. `<git>` is the member's for a
+    workspace run.
+  - *Prompts:* `ux.md` and `ui-design.md`, "Screenshots" › "Before/after pairs" (when, one script for both sides,
+    the base export, later rounds, the tool's errors, the summary).
+  - *Tool:* `factory_attach_screenshot { path, caption, pair, side }` (§7). Pair ids are scoped to (run, role). A
+    stage holds at most one before and one after of a pair (checked with the count under the per-stage lock, and by a
+    unique index); an after needs a before of the same pair in the caller's stage or an earlier stage of the same
+    role. A before may be attached again in a later round (e.g. after the base moved); a before without an after is
+    allowed.
+  - *Pairing rule* (server `ScreenshotPairs.pairs`, web `components/screenshots/model.ts`): an after in a stage of
+    role R and round N belongs with the before of role R and the same pair id whose stage round is the greatest one
+    ≤ N; ties go to the later stage row. Pairs are ordered ux first, then ui-design, each by its first before.
+  - *Labels:* recorded by the server, never taken from the agent: a before gets the run's target branch and the merge
+    base of the base ref and HEAD at the start of the round; an after gets the run's branch and the worktree's HEAD.
+    A value git cannot tell is null; the attach still succeeds.
+- **Pull request comment for pairs.** After the reviewers of a round have returned (pipeline, update and follow-up
+  rounds), if the run has a pull request and a paired screenshot was attached in that round, Agern creates or edits
+  **one** comment per run (best effort, never fails the round): `**Agern: before/after screenshots** — <n> pair(s),
+  as of <build | fix round N>. Full size and earlier rounds: <run page>#screenshots.`, then per pair (run page
+  order) a bold caption line with the role and a two-column table `Before (`<ref>` @ `<sha7>`) | After (…)` whose
+  cells are `<img src="…" width="420" alt="Before: <caption>">`, `see the run page` (not uploaded) or `not captured`
+  (no after), using the pair's latest after and its matched before. Captions and roles are escaped (HTML entities,
+  Markdown punctuation `|` included backslash-escaped, a zero-width space after every `@` so nobody is mentioned;
+  inside `alt`, `"`, `<`, `>`, `&` and `|` as entities). The comment's id is stored on the run and edited in later
+  rounds; when the edit answers 404 (deleted) a new comment is created. The pull request is always created before
+  the reviewers run, so pairs never go into its description.
+  - *Images* (`FACTORY_SCREENSHOT_PR_IMAGES`, default on): the comment's images without a stored URL are written in
+    one commit to the branch `agern-screenshots` of the pull request's repository as `<runId>/<screenshotId>.<ext>`
+    through the Git Data API (blobs, tree on the tip's tree, commit; a root commit when the branch does not exist),
+    moved by fast-forward only and retried from the new tip up to three times. The stored URL is
+    `<GitHub web URL>/<org>/<repo>/blob/<commit sha>/<path>?raw=true`, which GitHub renders for everyone who can read
+    the repository — public for a public repository. Only bytes that passed the image sniffing are uploaded, with the
+    run owner's token. When the switch is off or the upload fails, the cells say `see the run page`. The branch is
+    never cleaned up by Agern. Whether `?raw=true` blob URLs render in comments of private repositories was not
+    verified against GitHub; the comment stays useful without the images.
 - **Warning "UI change reviewed without screenshots":** after the reviewers of a round (pipeline and follow-up
   rounds alike) have all returned a verdict, Agern checks the round's diff (`git diff --name-only <baseRef>...HEAD`
   in the worktree). When it touches UI files and neither the ux nor the ui-design stage of that round attached a
@@ -3735,15 +3798,21 @@ Image tool (§6 "Generated images"), chat, spec-writer and builder only:
   `Only the chat agent, the spec-writer and the builder can generate images`.
 
 Screenshot tool (§6 "Screenshots"), `ux` and `ui-design` reviewers only:
-- `factory_attach_screenshot { path, caption }` → text such as `Attached screenshot 2 of at most 12 for this stage:
-  "<caption>" (image/png, 1440×900, 212.4 KB).` `path` is relative to the agent's working directory (the run
+- `factory_attach_screenshot { path, caption, pair?, side? }` → text such as `Attached screenshot 2 of at most 12 for this stage:
+  "<caption>" (image/png, 1440×900, 212.4 KB).`, for a before followed by ` Pair "<pair>": before.` and for an after
+  by ` Pair "<pair>": after, paired with the before of <build | fix round N>.` (plus ` Note: the before is <w>×<h>
+  and this image is <w>×<h>; a pair should use the same viewport.` when the widths differ — a note, never a refusal).
+  `pair` and `side` are optional and go together (§6 "Screenshots", "Before/after pairs"). `path` is relative to the agent's working directory (the run
   worktree) or absolute inside it; the file is copied and left as it is. Refusals are tool errors (`isError`), never
   JSON-RPC errors: `Only the ux and ui-design reviewers can attach screenshots` (also for a hand-built grant whose
   session is not a `ux`/`ui-design` stage of its run, or has no run), `path must be a file inside your working
   directory` (outside, `..`, a symlink pointing out, a directory), `No such file: <path>`, `caption is required: say
   what the screenshot shows`, `caption is too long (at most 200 characters)`, `The image is larger than <size>`,
   `The file is empty`, `Only PNG, JPEG, GIF or WebP images are accepted`, `This stage already has <n> screenshots
-  (the maximum)`.
+  (the maximum)`, and for pairs (checked after the path and caption): `pair and side go together: give both, or
+  neither`, `side must be "before" or "after"`, `pair must be 1–40 characters: lowercase letters, digits and hyphens,
+  starting with a letter or digit`, `This stage already has a "<side>" screenshot for pair "<pair>"`, `Pair "<pair>"
+  has no "before" screenshot yet: attach the before first, or attach this one without pair and side`.
 
 Sandbox tools (§5 "Sandboxes", "Who gets the tools"); they act on the sandbox of the token's run and scope — the
 build sandbox for the builder, the review sandbox for the `ux` and `ui-design` reviewers, nothing to run for the
@@ -3929,7 +3998,8 @@ type ReleaseIssue = { number: number; title: string; kind: IssueKind;   // title
   retryMode: 'continue' | 'step' | null;    // a waiting issue retried from runId (§6 "Retrying a run")
   targetRepo: string | null; targetDir: string | null;  // the member its run targets; null: project repository / no run
   waiting: RunWait | null;                  // while running and its run waits for the network (§6 "Transient failures")
-  openBlockers: number | null };            // open blockers of its run's structured escalation while that run needs a human
+  openBlockers: number | null;              // open blockers of its run's structured escalation while that run needs a human
+  screenshots: number };                    // screenshots its run's reviewers attached (the row links to them)
 type RunWait = { reason: 'network'; since: string; nextAttemptAt: string;  // ISO instants
   attempt: number;                          // failed attempts of the current streak (≥ 1)
   detail: string };                         // what failed (≤ 500 characters)
@@ -4025,7 +4095,9 @@ type GeneratedImage = { id: string; repo: string; origin: 'chat' | 'run'; sessio
 
 type Screenshot = { id: string; caption: string;   // caption: one line, untrusted (render as text)
   mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; size: number; width: number; height: number;
-  createdAt: string };
+  createdAt: string;
+  pair: string | null; side: 'before' | 'after' | null;   // one side of a before/after pair (§6 "Screenshots")
+  commit: string | null; ref: string | null };            // where a paired one was taken (full sha, branch), set by the server
 
 type Run = { id: string; repo: string; issueNumber: number; issueTitle: string; issueKind: IssueKind;
   status: 'queued' | 'spec' | 'building' | 'reviewing' | 'approving' | 'waiting_for_checks' | 'merged' | 'needs_human' | 'failed' | 'cancelled'
@@ -5188,10 +5260,27 @@ verdict, headline (or the first 140 characters of the summary) and the findings 
 Labelled parts sit beside a label column from 900 px up; commands and code scroll horizontally in their box, paths
 wrap anywhere; at 390 px nothing scrolls the page sideways and headlines and titles come before the long parts.
 
-On the run page, a selected stage (the selected round's stage row) that has screenshots shows a "Screenshots <n>"
-section after its findings: a wrapping grid of lazily loaded thumbnails with their captions as `figcaption`. A
-thumbnail is a button ("Open screenshot: <caption>") that opens a dialog with the image scaled to fit, the caption,
-its type, size and dimensions and an "Open full size ↗" link. A stage without screenshots shows nothing extra.
+A run with at least one screenshot has a **"Screenshots" section** (`<section id="screenshots">`) between the
+warning notices and the pipeline diagram (`components/screenshots/`). Its heading counts the pairs ("Screenshots 2
+pairs", "1 pair"), or the screenshots when there is no pair. One `<figure>` card per before/after pair (ux pairs
+first, then ui-design, each in the order of its first before): the before's caption with the role as a tag, then two
+equal columns labelled `Before (<ref> @ <sha7>)` and `After (<ref> @ <sha7>)` (`Before (<ref>)` without a commit,
+`Before`/`After` without both), each image a button (`aria-label="Open screenshot: Before — <caption>"`, image
+`alt="Before: <caption>"`, lazy, intrinsic size) scaled to the column width without cropping, and the after's
+caption under it when it differs. A pair without an after shows "Not captured". When a pair has afters in several
+rounds the card has round tabs (`role="tablist"`, named like the rounds, the latest selected); a tab shows that
+round's after with its matched before, which is how a superseded before stays reachable. At phone width (640 px
+breakpoint, checked at 390 px) the columns stack, before above after; long branch names wrap. Below the cards a
+closed `<details>` "Other screenshots <n>" holds the unpaired screenshots of the latest round that has any, as the
+thumbnail grid. Opening the run page with `#screenshots` scrolls the section into view once the run has loaded.
+
+A selected stage (the selected round's stage row) that has screenshots shows a "Screenshots <n>" section after its
+findings (n counts the stage's images): its pairs first as cards without round tabs (an after with its matched
+before, which may be an earlier round's; a before of this stage without an after here, with "Not captured"), then
+the other screenshots as a wrapping grid of lazily loaded thumbnails with their captions as `figcaption`. A
+thumbnail or pair image is a button that opens a dialog ("Screenshot") with the image scaled to fit, its label for a
+pair side, the caption, its type, size and dimensions and an "Open full size ↗" link. A stage without screenshots
+shows nothing extra. Captions, pair ids and ref names are rendered as text only.
 Each of the run's `warnings` is a notice under the header (`role="note"`, amber like other warnings): the warning's
 title in bold with the round's name, its detail, and a "See the <role> review" button that selects that stage and
 round. A stage with a `warning` shows it above its summary.
@@ -5296,7 +5385,8 @@ admin). In a started release Edit shows the name disabled ("The name is fixed on
 who may change nothing see "Only <owner>, who started this release, and admins can change it." The dialog "Start
 release?" explains the branch, the credentials used and that merged issues stay open (Cancel has focus; errors in
 `role="alert"`; "Starting…" while the request runs); "Cancel release?" offers "Keep building" (focused) and
-"Cancel release". Each issue shows a state badge with its text, a "run" link to its latest release run, and the
+"Cancel release". Each issue shows a state badge with its text, a "run" link to its latest release run (and a
+"screenshots" link, `aria-label="screenshots of #<n>"`, to `…/runs/<id>#screenshots` when that run has any), and the
 note for held and skipped issues (for a structured escalation the note is "The approver escalated: <headline>", and
 with `openBlockers` set the row adds "N open blocker(s)" or "all blockers resolved"); "Retry #n" (owner, held or skipped), which opens the retry dialog (§10 "Retrying a
 run") — a waiting issue retried with `continue` or `step` says "Continues from the commits of its run when its turn

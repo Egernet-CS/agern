@@ -24,6 +24,12 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
 - Useful pages: `/` (projects), `/p/web-shop` (a project with issues and runs), `/agents`
   (live agents; click a run to open its run page), `/settings`, `/admin`. A merged run with the
   warning "UI change reviewed without screenshots" is in `/p/design-system` (issue #12).
+  Before/after screenshot pairs: the release `1.2` of `web-shop` (`/p/web-shop`, Releases) has issue #62
+  "Receipt page shows prices without VAT", a UI bug; its row has a "screenshots" link to the run page's
+  "Screenshots" section (one pair with round tabs "build" and "fix round 1", plus "Other screenshots"), and
+  the run's ux stage shows the pair in its stage detail. Runs with only plain screenshots (e.g. issue #61
+  of the same release) show just the closed "Other screenshots"; runs without screenshots (e.g. issue #12
+  in `/p/design-system`) show no section.
   Partial deliveries are in `/p/web-shop`: issue #70 has a `needs_human` partial run (the approver
   escalated; its delivery plan, "Mark as complete", "Merge & close issue"), issue #71 a merged one
   that left its issue open. Any other `needs_human` run (e.g. `/p/billing-service`, issue #17) shows

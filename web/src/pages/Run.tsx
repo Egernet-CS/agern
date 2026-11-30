@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isRunActive, isRunWorking, isSyncRun, runRef, type AgentSession, type GeneratedImage, type Run, type RunCheckItem, type RunUpdate, type Screenshot, type StageRole } from '../api';
+import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isRunActive, isRunWorking, isSyncRun, runRef, type AgentSession, type GeneratedImage, type Run, type RunCheckItem, type RunUpdate, type StageRole } from '../api';
 import { ChatView } from '../components/chat/ChatView';
 import { RunProjectFilesLine } from '../components/files/FilesBits';
 import { RunSandboxLine } from '../components/sandbox/SandboxBits';
@@ -14,6 +14,7 @@ import { VerdictPanel } from '../components/verdict/VerdictPanel';
 import { blockerQuote, openLine } from '../components/verdict/model';
 import { Prompt } from '../components/chat/Prompt';
 import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
+import { RunScreenshots, StageScreenshots } from '../components/screenshots/Screenshots';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
@@ -64,6 +65,15 @@ export function RunPage() {
   useEffect(() => {
     if (run) document.title = `${isSyncRun(run) ? '' : `#${run.issueNumber} `}${run.issueTitle} · ${repo} · Agern`;
   }, [run, repo]);
+
+  // Opened as `…#screenshots` (e.g. from a release row): scroll the Screenshots section into view once the run has
+  // loaded. Once per run; nothing when the run has no such section.
+  const loaded = run !== undefined;
+  useEffect(() => {
+    if (!loaded || window.location.hash !== '#screenshots') return;
+    const t = window.setTimeout(() => document.getElementById('screenshots')?.scrollIntoView({ block: 'start' }), 0);
+    return () => window.clearTimeout(t);
+  }, [loaded, runId]);
 
   // Sessions created after first load: refetch when the run references one we don't know.
   useEffect(() => {
@@ -484,6 +494,8 @@ export function RunPage() {
           </div>
         );
       })}
+
+      <RunScreenshots run={run} />
 
       <PipelineDiagram run={run} nodes={nodes} selected={selected} onSelect={select} />
 
@@ -1058,7 +1070,7 @@ function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: 
             ))}
             {stage.warning && <p className="sd-warning" role="note">⚠ {stage.warning}</p>}
             <VerdictPanel run={run} stage={stage} />
-            <StageScreenshots runId={run.id} screenshots={stage.screenshots} />
+            <StageScreenshots run={run} stage={stage} />
             <StageImages images={stage.images ?? []} />
           </>
         )}
@@ -1073,45 +1085,6 @@ function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: 
         )}
       </div>
     </div>
-  );
-}
-
-/**
- * The screenshots a UX or UI design reviewer attached to the selected stage (one round's stage row). Renders nothing
- * when there are none. Captions are untrusted text and are only ever rendered as text.
- */
-function StageScreenshots({ runId, screenshots }: { runId: string; screenshots: Screenshot[] }) {
-  const [openId, setOpenId] = useState<string | null>(null);
-  if (screenshots.length === 0) return null;
-  const open = screenshots.find((s) => s.id === openId) ?? null;
-  return (
-    <>
-      <h3 className="sd-h">Screenshots <span className="muted">{screenshots.length}</span></h3>
-      <ul className="shots">
-        {screenshots.map((s) => (
-          <li key={s.id}>
-            <figure className="shot">
-              <button type="button" className="shot-thumb" onClick={() => setOpenId(s.id)} aria-label={`Open screenshot: ${s.caption}`}>
-                <img src={api.screenshotUrl(runId, s.id)} alt={s.caption} loading="lazy" width={s.width} height={s.height} />
-              </button>
-              <figcaption>{s.caption}</figcaption>
-            </figure>
-          </li>
-        ))}
-      </ul>
-      <Dialog open={open !== null} onClose={() => setOpenId(null)} title="Screenshot" wide>
-        {open && (
-          <div className="att-lightbox shot-lightbox">
-            <img src={api.screenshotUrl(runId, open.id)} alt={open.caption} />
-            <p className="shot-caption">{open.caption}</p>
-            <p className="muted small">
-              {open.mediaType} · {bytes(open.size)} · {open.width}×{open.height} ·{' '}
-              <a href={api.screenshotUrl(runId, open.id)} target="_blank" rel="noreferrer">Open full size ↗</a>
-            </p>
-          </div>
-        )}
-      </Dialog>
-    </>
   );
 }
 
