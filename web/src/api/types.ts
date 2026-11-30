@@ -831,6 +831,8 @@ export type RunSandbox = {
   commands?: RunSandboxCommand[];
   /** How many commands the builder started in the build sandbox, all of them; absent for older runs. */
   commandCount?: number;
+  /** The commit the definition was read from, pinned in the owner's clone when the decision was made; absent or null for older runs. */
+  definitionCommit?: string | null;
 };
 
 export type SandboxStartedFrom = 'reused' | 'prepared' | 'setup' | 'plain';

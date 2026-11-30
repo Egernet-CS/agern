@@ -29,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Per-run sandboxes with the fake runtime (docs/ARCHITECTURE.md §5 "Sandboxes"). */
@@ -1456,8 +1457,8 @@ class SandboxTest {
 
     private val jdk21 = "docker.io/library/eclipse-temurin:21-jdk"
 
-    private fun keyOf(w: TestWorld, content: String, platform: String = "default", image: String = jdk21) =
-        SandboxManager.preparedKey("demo-app", platform, SandboxDefinitions.sha256(content), w.sandboxRuntime.baseIds[image]!!)
+    private fun keyOf(w: TestWorld, content: String, platform: String = "default", image: String = jdk21, commit: String = w.git.resolvedDefault) =
+        SandboxManager.preparedKey("demo-app", platform, SandboxDefinitions.sha256(content), commit, w.sandboxRuntime.baseIds[image]!!)
 
     private fun runSandbox(w: TestWorld, id: UUID) = w.services.runs.toDto(w.services.runs.get(id)!!).sandbox!!
 
@@ -1525,7 +1526,9 @@ class SandboxTest {
         assertTrue(export.source != worktree && !export.source.startsWith(worktree), export.source)
         assertEquals(listOf(".agern/sandbox.yml"), seenBySetup, "setup saw only the committed tree, nothing of the run's worktree")
         assertFalse(java.nio.file.Files.exists(java.nio.file.Path.of(export.source)), "the export is removed afterwards")
-        assertTrue(w.git.exports.single().startsWith("origin/main "), w.git.exports.toString())
+        // Exported from the commit pinned at the decision, in the owner's clone (never the run's worktree or a symbolic ref).
+        assertTrue(w.git.exports.single().startsWith("${w.git.resolvedDefault} "), w.git.exports.toString())
+        assertEquals(listOf(w.services.workspaces.mainDir("alice", "demo-app")), w.git.exportDirs.toList())
         assertTrue(rt.calls.contains("network create $prep") && rt.calls.contains("network rm $prep"), rt.calls.toString())
         assertFalse(rt.containers.containsKey(prep))
         val firstMain = rt.started.single { it.name == "agern-run-$first" }
@@ -1533,9 +1536,10 @@ class SandboxTest {
         assertEquals("never", firstMain.pull)
         assertEquals(worktree, firstMain.mounts[0].source)
         val image = rt.images.getValue(name)
-        assertEquals(SandboxManager.preparedLabels(key, "demo-app", "default", SandboxDefinitions.sha256(preparedDefinition), jdk21), image.labels)
+        assertEquals(SandboxManager.preparedLabels(key, "demo-app", "default", SandboxDefinitions.sha256(preparedDefinition), w.git.resolvedDefault, jdk21), image.labels)
         assertEquals(mapOf("agern.prepared" to key, "agern.prepared.repo" to "demo-app", "agern.prepared.platform" to "default",
-            "agern.prepared.definition" to SandboxDefinitions.sha256(preparedDefinition), "agern.prepared.base" to jdk21), image.labels)
+            "agern.prepared.definition" to SandboxDefinitions.sha256(preparedDefinition), "agern.prepared.base" to jdk21,
+            "agern.prepared.commit" to w.git.resolvedDefault, "agern.prepared.version" to "agern-prepared-v2"), image.labels)
         // Isolation: the committed container carried only the definition's env (and the project files path) and the
         // export and the read-only snapshot; no worktree, no caches, nothing of Agern's.
         assertEquals(mapOf("CI" to "true", "AGERN_PROJECT_FILES" to "/project-files"), image.spec!!.env)
@@ -1611,18 +1615,21 @@ class SandboxTest {
     }
 
     @Test
-    fun `the key changes with the base image, the definition, the platform and the preparation scripts`() {
+    fun `the key changes with the base image, the definition, the commit, the platform and the preparation scripts`() {
         val sha = SandboxDefinitions.sha256(preparedDefinition)
-        val k = SandboxManager.preparedKey("demo-app", "default", sha, "base-1")
-        assertEquals(k, SandboxManager.preparedKey("demo-app", "default", sha, "base-1"))
+        val c = "a".repeat(40)
+        val k = SandboxManager.preparedKey("demo-app", "default", sha, c, "base-1")
+        assertEquals(k, SandboxManager.preparedKey("demo-app", "default", sha, c, "base-1"))
         assertTrue(Regex("[0-9a-f]{16}").matches(k))
+        assertEquals("agern-prepared-v2", SandboxManager.PREPARED_KEY_VERSION)
         val others = listOf(
-            SandboxManager.preparedKey("demo-app", "default", sha, "base-2"),
-            SandboxManager.preparedKey("demo-app", "default", "0".repeat(64), "base-1"),
-            SandboxManager.preparedKey("demo-app", "jdk17", sha, "base-1"),
-            SandboxManager.preparedKey("other-app", "default", sha, "base-1"),
-            SandboxManager.preparedKey("demo-app", "default", sha, "base-1", prepareUserScript = SandboxManager.PREPARE_USER_SCRIPT + "\n# changed"),
-            SandboxManager.preparedKey("demo-app", "default", sha, "base-1", handOverScript = SandboxManager.HAND_OVER_SCRIPT + " "),
+            SandboxManager.preparedKey("demo-app", "default", sha, c, "base-2"),
+            SandboxManager.preparedKey("demo-app", "default", "0".repeat(64), c, "base-1"),
+            SandboxManager.preparedKey("demo-app", "default", sha, "b".repeat(40), "base-1"),
+            SandboxManager.preparedKey("demo-app", "jdk17", sha, c, "base-1"),
+            SandboxManager.preparedKey("other-app", "default", sha, c, "base-1"),
+            SandboxManager.preparedKey("demo-app", "default", sha, c, "base-1", prepareUserScript = SandboxManager.PREPARE_USER_SCRIPT + "\n# changed"),
+            SandboxManager.preparedKey("demo-app", "default", sha, c, "base-1", handOverScript = SandboxManager.HAND_OVER_SCRIPT + " "),
         )
         assertEquals(others.size + 1, (others + k).toSet().size)
         assertEquals("localhost/agern-prepared/my-app-v2:$k", SandboxManager.preparedImageName("My_App..v2", k))
@@ -1651,6 +1658,98 @@ class SandboxTest {
         assertEquals(listOf(k1, k2, k3).map { "localhost/agern-prepared/demo-app:$it" }.toSet(), rt.images.keys)
         assertEquals(SandboxManager.preparedImageName("demo-app", k3), rt.started.single { it.name == "agern-run-$third" }.image)
         assertEquals(3, rt.calls.count { it.startsWith("commit ") })
+    }
+
+    @Test
+    fun `the definition's commit is pinned at the decision and later moves of the ref change nothing`() {
+        val w = world()
+        w.sandboxFile(preparedDefinition)
+        approve(w, preparedDefinition)
+        val pinned = "1".repeat(40)
+        val moved = "2".repeat(40)
+        w.git.resolved["origin/main"] = pinned
+        var info: JsonObject? = null
+        script(w) { p ->
+            // The agent moves origin/main before its first sandbox command: the decision is already made.
+            w.git.resolved["origin/main"] = moved
+            exec(w, p, "make")
+            info = call(w, token(p), "factory_sandbox_info").json
+            "ok"
+        }
+        val run = start(w)
+        assertEquals(RunStatus.MERGED, w.awaitRun(run.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN).status)
+        val mainDir = w.services.workspaces.mainDir("alice", "demo-app")
+        assertEquals(listOf("$mainDir origin/main"), w.git.resolves.toList(), "resolved once, in the owner's clone")
+        assertEquals(listOf("$pinned:.agern/sandbox.yml"), w.git.reads.filter { it.endsWith(":.agern/sandbox.yml") })
+        assertTrue(w.git.exports.single().startsWith("$pinned "), w.git.exports.toString())
+        assertEquals(listOf(mainDir), w.git.exportDirs.toList())
+        val key = keyOf(w, preparedDefinition, commit = pinned)
+        assertEquals(key, runSandbox(w, run.id).preparedKey)
+        assertTrue(key != keyOf(w, preparedDefinition, commit = moved))
+        assertEquals(pinned, w.sandboxRuntime.images.getValue(SandboxManager.preparedImageName("demo-app", key)).labels["agern.prepared.commit"])
+        assertEquals(pinned, runSandbox(w, run.id).definitionCommit)
+        assertEquals(pinned, info!!["definitionCommit"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `runs with different pinned commits never share a prepared image`() {
+        val w = world()
+        w.sandboxFile(preparedDefinition)
+        approve(w, preparedDefinition)
+        val rt = w.sandboxRuntime
+        w.git.resolved["origin/main"] = "1".repeat(40)
+        val first = runOnce(w, 1)
+        w.git.resolved["origin/main"] = "2".repeat(40)
+        val second = runOnce(w, 2)
+        val k1 = keyOf(w, preparedDefinition, commit = "1".repeat(40))
+        val k2 = keyOf(w, preparedDefinition, commit = "2".repeat(40))
+        assertTrue(k1 != k2)
+        assertEquals(listOf("1".repeat(40), "2".repeat(40)), w.git.exports.map { it.substringBefore(' ') })
+        assertEquals(2, rt.calls.count { it.startsWith("commit ") })
+        assertEquals(2, rt.execs.count { it.second == "echo setting up\n" }, "the second run prepared its own image")
+        assertEquals("prepared", runSandbox(w, first).startedFrom)
+        assertEquals("prepared", runSandbox(w, second).startedFrom)
+        assertEquals(SandboxManager.preparedImageName("demo-app", k2), rt.started.single { it.name == "agern-run-$second" }.image)
+    }
+
+    @Test
+    fun `a definition ref that cannot be resolved gives an invalid decision and the run builds on the host`() {
+        val w = world()
+        w.sandboxFile(preparedDefinition)
+        approve(w, preparedDefinition)
+        w.git.resolveError = "origin/main names no commit"
+        val answers = mutableListOf<ToolAnswer>()
+        script(w) { p -> answers += exec(w, p, "make"); "Built on the host." }
+        val run = start(w)
+        val done = w.awaitRun(run.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        val dto = w.services.runs.toDto(done).sandbox!!
+        assertEquals("invalid", dto.state)
+        assertEquals("Could not resolve origin/main to a commit: origin/main names no commit", dto.reason)
+        assertNull(dto.definitionCommit)
+        assertTrue(w.git.reads.none { it.endsWith(":.agern/sandbox.yml") }, w.git.reads.toString())
+        assertTrue(answers.single().isError)
+        assertTrue(w.sandboxRuntime.started.isEmpty())
+        assertTrue(w.git.exports.isEmpty())
+    }
+
+    @Test
+    fun `prepared images of an older key format are removed at start, unless in use`() {
+        val w = world()
+        val rt = w.sandboxRuntime
+        fun img(id: String, extra: Map<String, String>) =
+            FakeSandboxRuntime.Image(id, java.time.Instant.now(), mapOf("agern.prepared" to id, "agern.prepared.repo" to "demo-app") + extra, 1L)
+        rt.images["localhost/agern-prepared/demo-app:old"] = img("old", emptyMap())
+        rt.images["localhost/agern-prepared/demo-app:v1"] = img("v1", mapOf("agern.prepared.version" to "agern-prepared-v1"))
+        rt.images["localhost/agern-prepared/demo-app:busy"] = img("busy", emptyMap())
+        rt.images["localhost/agern-prepared/demo-app:current"] = img("current", mapOf("agern.prepared.version" to "agern-prepared-v2"))
+        rt.inUse += "busy"
+        assertEquals(2, runBlocking { w.services.sandboxes.discardOutdatedPrepared() })
+        assertEquals(setOf("localhost/agern-prepared/demo-app:busy", "localhost/agern-prepared/demo-app:current"), rt.images.keys)
+        assertEquals(setOf("rmi old", "rmi v1", "rmi busy"), rt.calls.filter { it.startsWith("rmi ") }.toSet())
+        // Switched off: nothing.
+        val off = world { it.copy(sandbox = it.sandbox.copy(mode = "off")) }
+        assertEquals(0, runBlocking { off.services.sandboxes.discardOutdatedPrepared() })
     }
 
     @Test
@@ -1821,6 +1920,9 @@ class SandboxTest {
         assertEquals(RunStatus.MERGED, w2.awaitRun(first.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN).status)
         val key2 = keyOf(w2, preparedDefinition)
         assertEquals(listOf("commit agern-review-prepare-${first.id} ${SandboxManager.preparedImageName("demo-app", key2)}"), rt2.calls.filter { it.startsWith("commit ") })
+        // The review preparation exports the build sandbox's pinned commit from the owner's clone.
+        assertEquals(listOf(w2.git.resolvedDefault), w2.git.exports.map { it.substringBefore(' ') })
+        assertEquals(listOf(w2.services.workspaces.mainDir("alice", "demo-app")), w2.git.exportDirs.toList())
         assertTrue(stageTexts(w2, first.id, "ux").contains("Preparing sandbox image (setup) …"))
         // Prepared in its own container from the clean export, not in the review sandbox over the run's worktree.
         val prepMount = rt2.started.single { it.name == "agern-review-prepare-${first.id}" }.mounts.first()
@@ -2139,7 +2241,8 @@ class SandboxTest {
         val done = w.awaitRun(run.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN)
         assertEquals(RunStatus.MERGED, done.status, done.error)
         val dir = w.services.workspaces.runDir("alice", "demo-app", run.id)
-        fun prepare() = runBlocking { w.services.sandboxes.prepare(run.id, "demo-app", dir, "origin/main", dir) }
+        val source = dk.egernet.factory.sandbox.DefinitionSource(w.services.workspaces.mainDir("alice", "demo-app"), "origin/main", w.git.resolvedDefault)
+        fun prepare() = runBlocking { w.services.sandboxes.prepare(run.id, "demo-app", dir, source, dir) }
         fun stored() = w.services.runs.toDto(w.services.runs.get(run.id)!!).sandbox!!
 
         val before = stored()

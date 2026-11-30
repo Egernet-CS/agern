@@ -179,8 +179,11 @@ class SandboxManager(
     private class RunSandbox(
         val runId: UUID, val repo: String, val worktree: Path, val plan: Plan, @Volatile var info: RunSandboxDto,
         val runDir: Path? = null, val review: Boolean = false, val parent: RunSandbox? = null,
-        /** The commit the definition was read from, and the git home: what a prepared image is made from ([prepareImage]). */
-        val definitionRef: String? = null, val gitHome: Path? = null,
+        /**
+         * The commit the definition was read from (pinned at the decision), the clone it is in and the git home: what a
+         * prepared image is made from ([prepareImage]). Never the worktree or a symbolic ref.
+         */
+        val definitionCommit: String? = null, val definitionRepo: Path? = null, val gitHome: Path? = null,
         /** The run's project files snapshot, mounted read-only at [PROJECT_FILES] in every command container. */
         val projectFiles: Path? = null,
     ) {
@@ -255,23 +258,30 @@ class SandboxManager(
     // ------------------------------------------------------------------ run start
 
     /**
-     * Decides whether run [runId] gets a sandbox: reads `.agern/sandbox.yml` from [baseRef] (the commit the run's
-     * worktree was created from, so a run cannot approve its own change to the file), validates it and checks the
-     * approval. Never throws; the decision is stored on the run and returned. [definitionRepo]: the repository whose
-     * approval counts (a workspace run's target member); [repo] stays the run's project.
+     * Decides whether run [runId] gets a sandbox: reads `.agern/sandbox.yml` from [source]'s commit (pinned from the
+     * base ref in the owner's clone when the decision is made, so a run cannot approve its own change to the file and
+     * cannot change later what its sandbox is prepared from), validates it and checks the approval. Never throws; the
+     * decision is stored on the run and returned. [worktree] is only mounted, never read from. [definitionRepo]: the
+     * repository whose approval counts (a workspace run's target member); [repo] stays the run's project.
      */
     suspend fun prepare(
-        runId: UUID, repo: String, worktree: Path, baseRef: String, home: Path, definitionRepo: String = repo, runDir: Path = worktree,
+        runId: UUID, repo: String, worktree: Path, source: DefinitionSource, home: Path, definitionRepo: String = repo, runDir: Path = worktree,
         projectFiles: Path? = null,
     ): RunSandboxDto {
+        val baseRef = source.ref
         suspend fun record(info: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path) =
-            recordDecision(runId, info, available, repo, worktree, runDir, baseRef, home, projectFiles)
+            recordDecision(runId, info.copy(definitionCommit = source.commit), available, repo, worktree, runDir, source, home, projectFiles)
         if (!enabled) {
-            return record(RunSandboxDto("disabled", "Sandboxes are switched off on this server (FACTORY_SANDBOX=off).", null, null), null, repo, worktree)
+            return recordDecision(
+                runId, RunSandboxDto("disabled", "Sandboxes are switched off on this server (FACTORY_SANDBOX=off).", null, null),
+                null, repo, worktree, runDir, source, home, projectFiles,
+            )
         }
+        val commit = source.commit
+            ?: return record(RunSandboxDto("invalid", source.unresolvedReason, null, null), null, repo, worktree)
         val content = try {
             withContext(Dispatchers.IO) {
-                devDefinitionSource?.invoke(definitionRepo) ?: git.readFile(worktree, baseRef, SANDBOX_FILE, home, SandboxDefinitions.MAX_BYTES)
+                devDefinitionSource?.invoke(definitionRepo) ?: git.readFile(source.repoDir, commit, SANDBOX_FILE, home, SandboxDefinitions.MAX_BYTES)
             }
         } catch (e: Exception) {
             return record(RunSandboxDto("invalid", "Could not read $SANDBOX_FILE from $baseRef: ${e.message}", null, null), null, repo, worktree)
@@ -313,14 +323,14 @@ class SandboxManager(
     }
 
     private suspend fun recordDecision(
-        runId: UUID, decision: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, definitionRef: String, home: Path,
+        runId: UUID, decision: RunSandboxDto, available: Plan.Available?, repo: String, worktree: Path, runDir: Path, source: DefinitionSource, home: Path,
         projectFiles: Path?,
     ): RunSandboxDto {
         val info = carryOverUsage(runId, decision)
         withContext(Dispatchers.IO) { runs.setSandbox(runId, info) }
         if (enabled) {
             sandboxes[runId] = RunSandbox(runId, repo, worktree, available ?: Plan.Unavailable(info.reason), info, runDir,
-                definitionRef = definitionRef, gitHome = home, projectFiles = projectFiles)
+                definitionCommit = source.commit, definitionRepo = source.repoDir, gitHome = home, projectFiles = projectFiles)
         }
         return info
     }
@@ -371,6 +381,8 @@ class SandboxManager(
                 build.released -> "The run's sandbox has been removed (the build/review part of the run is over)."
                 else -> build.info.reason
             })
+            // The commit the definition (and a prepared image's tree) comes from, pinned at the sandbox decision.
+            build?.info?.definitionCommit?.let { put("definitionCommit", it) }
             if (plan is Plan.Available) {
                 val def = plan.definition
                 when (toolScope) {
@@ -485,7 +497,8 @@ class SandboxManager(
         if (build.released) return null
         val rs = reviews.computeIfAbsent(build.runId) {
             RunSandbox(build.runId, build.repo, build.worktree, plan, build.info, build.runDir, review = true, parent = build,
-                definitionRef = build.definitionRef, gitHome = build.gitHome, projectFiles = build.projectFiles)
+                definitionCommit = build.definitionCommit, definitionRepo = build.definitionRepo, gitHome = build.gitHome,
+                projectFiles = build.projectFiles)
         }
         if (build.released || rs.parent !== build) {
             if (reviews.remove(build.runId, rs)) dropReview(rs)
@@ -856,7 +869,13 @@ class SandboxManager(
         try {
             // Before the network and services: a sandbox waiting for another one's preparation holds nothing but its slot.
             if (setup != null && sc.preparedMaxAgeDays > 0) {
-                val p = resolvePrepared(rs, plan, key, image, sessionId)
+                // The prepared image is keyed on and made from the commit pinned at the decision: without it, nothing.
+                val pinned = rs.definitionCommit
+                if (pinned == null || rs.definitionRepo == null || rs.gitHome == null) {
+                    undo()
+                    return UNKNOWN_COMMIT
+                }
+                val p = resolvePrepared(rs, plan, key, image, pinned, sessionId)
                 prep = p
                 when (p) {
                     is Prep.Busy -> {
@@ -1009,7 +1028,7 @@ class SandboxManager(
      * than the max age, or takes the image name's lock to prepare it. When another sandbox holds that lock it waits for
      * it (at most the command limit) and checks again: [Prep.Busy] after the wait.
      */
-    private suspend fun resolvePrepared(rs: RunSandbox, plan: Plan.Available, key: String, image: String, sessionId: UUID): Prep {
+    private suspend fun resolvePrepared(rs: RunSandbox, plan: Plan.Available, key: String, image: String, commit: String, sessionId: UUID): Prep {
         val rt = runtime!!
         val baseId = withContext(Dispatchers.IO) {
             val found = rt.imageInfo(image) ?: run {
@@ -1021,7 +1040,7 @@ class SandboxManager(
         // The files mounted at /project-files: the run's snapshot (null: no snapshot mounted, nothing to key on).
         val files = if (rs.projectFiles == null) emptyList() else withContext(Dispatchers.IO) { runs.get(rs.runId)?.projectFiles }
             ?.files.orEmpty().map { it.name to it.sha256 }
-        val pkey = preparedKey(rs.repo, key, plan.sha256, baseId, projectFiles = files)
+        val pkey = preparedKey(rs.repo, key, plan.sha256, commit, baseId, projectFiles = files)
         val name = preparedImageName(rs.repo, pkey)
         fun usable(img: LocalImage?) = img != null && !preparedExpired(img.createdAt)
         withContext(Dispatchers.IO) { rt.imageInfo(name) }?.let { if (usable(it)) return Prep.Reuse(pkey, name, it.createdAt) }
@@ -1055,7 +1074,9 @@ class SandboxManager(
     /**
      * Prepares the image of [prep] in a **dedicated, throwaway container** (docs/ARCHITECTURE.md §5 "Prepared images"),
      * never in the run's own: its `/workspace` is a clean, read-only export of the commit the approved definition was read
-     * from (only committed content of the base branch, nothing an agent wrote into a worktree), it has no cache volumes,
+     * from, pinned when the run's sandbox decision was made and exported from the owner's clone with replace objects off
+     * (only committed content of the base branch, nothing an agent wrote into a worktree or its refs; it fails closed when
+     * that commit cannot be exported exactly), it has no cache volumes,
      * none of the run's services and a network of its own. So nothing an agent controls can steer the root setup whose
      * result later runs start from. Runs `prepare-user.sh` and setup there (the setup log goes to the transcript as
      * before), hands the home over, commits the container and removes it, its network and the export, whatever happens.
@@ -1067,16 +1088,19 @@ class SandboxManager(
         val rt = runtime!!
         val def = plan.definition
         val name = if (rs.review) reviewPrepareName(rs.runId) else prepareName(rs.runId, key)
-        val ref = rs.definitionRef
+        val ref = rs.definitionCommit
+        val repoDir = rs.definitionRepo
         val home = rs.gitHome
-        if (ref == null || home == null) return Prepared.Failed("Could not create the sandbox: the commit its definition came from is unknown.")
+        if (ref == null || repoDir == null || home == null) return Prepared.Failed(UNKNOWN_COMMIT)
         val export = cfg.dataDir.resolve("sandbox-prepare").resolve(UUID.randomUUID().toString())
         fun gone() = rs.released || rs.generation.get() != generation
         try {
             val sha = try {
                 withContext(Dispatchers.IO) {
                     java.nio.file.Files.createDirectories(export.parent)
-                    git.exportTree(rs.worktree, ref, export, home)
+                    git.exportTree(repoDir, ref, export, home).also {
+                        if (it != ref) throw IllegalStateException("git exported $it instead of the pinned commit")
+                    }
                 }
             } catch (e: Exception) {
                 log.warn("Exporting {} of run {} to prepare a sandbox image failed: {}", ref, rs.runId, e.message)
@@ -1121,7 +1145,7 @@ class SandboxManager(
             if (gone()) return Prepared.NotStored
             val t0 = System.currentTimeMillis()
             try {
-                withContext(Dispatchers.IO) { rt.commitContainer(name, prep.image, preparedLabels(prep.key, rs.repo, key, plan.sha256, image)) }
+                withContext(Dispatchers.IO) { rt.commitContainer(name, prep.image, preparedLabels(prep.key, rs.repo, key, plan.sha256, ref, image)) }
             } catch (e: Exception) {
                 if (gone()) return Prepared.NotStored
                 log.warn("Storing prepared image {} for run {} failed: {}", prep.image, rs.runId, e.message)
@@ -1130,7 +1154,7 @@ class SandboxManager(
                 return Prepared.NotStored
             }
             val createdAt = runCatching { withContext(Dispatchers.IO) { rt.imageInfo(prep.image)?.createdAt } }.getOrNull() ?: Instant.now()
-            log.info("Prepared image {} stored for {} ({}) from {} {} in {} ms", prep.image, rs.repo, key, ref, sha, System.currentTimeMillis() - t0)
+            log.info("Prepared image {} stored for {} ({}) from commit {} in {} ms", prep.image, rs.repo, key, sha, System.currentTimeMillis() - t0)
             publishSystem(sessionId, systemPayload("info", "Prepared image ${prep.key} stored in ${(System.currentTimeMillis() - t0) / 1000.0} s; " +
                 "later sandboxes of this project start from it."))
             announce(rs, "prepared")
@@ -1394,6 +1418,37 @@ class SandboxManager(
             emitFeed(FeedItem.Sandboxes("", "", "prepared"))
         }
         return overview(admin)
+    }
+
+    /**
+     * Server start (docs/ARCHITECTURE.md §5 "Prepared images"): removes every prepared image whose
+     * [LABEL_PREPARED_VERSION] label is not the current [PREPARED_KEY_VERSION], i.e. every image made by an older key
+     * format (before v2 they could have been prepared from an unpinned ref). Never forced: an image a container still
+     * uses stays; its key can never be computed again, and the daily prune removes it later. Returns how many were
+     * removed. Never throws.
+     */
+    suspend fun discardOutdatedPrepared(): Int {
+        val rt = runtime?.takeIf { enabled } ?: return 0
+        return withContext(Dispatchers.IO) {
+            val images = try {
+                rt.listPreparedImages()
+            } catch (e: Exception) {
+                log.warn("Listing prepared sandbox images to discard outdated ones failed: {}", e.message)
+                return@withContext 0
+            }
+            var removed = 0
+            for (img in images.filter { it.labels[LABEL_PREPARED_VERSION] != PREPARED_KEY_VERSION }) {
+                val ok = try {
+                    rt.removeImage(img.id)
+                } catch (e: Exception) {
+                    log.warn("Removing outdated prepared image {} failed: {}", img.id, e.message)
+                    false
+                }
+                if (ok) removed++
+            }
+            if (removed > 0) log.info("Removed {} prepared sandbox image(s) of an older format", removed)
+            removed
+        }
     }
 
     /**
@@ -1681,20 +1736,29 @@ class SandboxManager(
         const val STARTED_SETUP = "setup"
         const val STARTED_PLAIN = "plain"
 
-        /** Bumped when the key's parts or the commit change meaning, so older prepared images are never reused. */
-        private const val PREPARED_KEY_VERSION = "agern-prepared-v1"
+        /**
+         * Bumped when the key's parts or the commit change meaning, so older prepared images are never reused; images
+         * without this version in their [LABEL_PREPARED_VERSION] label are removed at start ([discardOutdatedPrepared]).
+         * v2: the key includes the commit pinned at the run's sandbox decision (images of v1 may come from an unpinned ref).
+         */
+        internal const val PREPARED_KEY_VERSION = "agern-prepared-v2"
+        const val LABEL_PREPARED_COMMIT = "$LABEL_PREPARED.commit"
+        const val LABEL_PREPARED_VERSION = "$LABEL_PREPARED.version"
+        /** What a sandbox gets when the commit its definition came from was not pinned at the decision. */
+        private const val UNKNOWN_COMMIT = "Could not create the sandbox: the commit its definition came from is unknown."
 
         /**
          * A prepared image's key: the first 16 hex characters of SHA-256 over the format version, [repo], the platform
-         * key, the approved definition's hash, the base image's local id and the hashes of the server's preparation
-         * scripts (so a new Agern version with a changed `prepare-user.sh` prepares again).
+         * key, the approved definition's hash, the commit pinned at the run's sandbox decision (the tree setup sees), the
+         * base image's local id and the hashes of the server's preparation scripts (so a new Agern version with a changed
+         * `prepare-user.sh` prepares again).
          */
         fun preparedKey(
-            repo: String, platform: String, definitionSha256: String, baseImageId: String,
+            repo: String, platform: String, definitionSha256: String, definitionCommit: String, baseImageId: String,
             prepareUserScript: String = PREPARE_USER_SCRIPT, handOverScript: String = HAND_OVER_SCRIPT,
             projectFiles: List<Pair<String, String>> = emptyList(),
         ): String = SandboxDefinitions.sha256((listOf(
-            PREPARED_KEY_VERSION, repo, platform, definitionSha256, baseImageId,
+            PREPARED_KEY_VERSION, repo, platform, definitionSha256, "commit $definitionCommit", baseImageId,
             SandboxDefinitions.sha256(prepareUserScript), SandboxDefinitions.sha256(handOverScript),
         ) + projectFilesKeyPart(projectFiles)).joinToString("\n")).take(16)
 
@@ -1713,12 +1777,14 @@ class SandboxManager(
         }
 
         /** The labels a prepared image is committed with ([LABEL_PREPARED] carries the key). */
-        fun preparedLabels(key: String, repo: String, platform: String, definitionSha256: String, baseImage: String) = linkedMapOf(
+        fun preparedLabels(key: String, repo: String, platform: String, definitionSha256: String, definitionCommit: String, baseImage: String) = linkedMapOf(
             LABEL_PREPARED to key,
             "$LABEL_PREPARED.repo" to repo,
             "$LABEL_PREPARED.platform" to platform,
             "$LABEL_PREPARED.definition" to definitionSha256,
             "$LABEL_PREPARED.base" to baseImage,
+            LABEL_PREPARED_COMMIT to definitionCommit,
+            LABEL_PREPARED_VERSION to PREPARED_KEY_VERSION,
         )
         /** How much of a command's output the agent gets back (the end of it). */
         const val OUTPUT_TAIL_CHARS = 20_000

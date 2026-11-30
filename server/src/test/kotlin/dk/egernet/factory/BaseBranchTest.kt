@@ -287,6 +287,10 @@ class BaseBranchSandboxTest {
         assertEquals("dev", run.baseBranch)
         assertEquals("approved", s.runs.toDto(run).sandbox!!.state)
         assertTrue(world.git.worktrees.single().endsWith("<- dev"), world.git.worktrees.toString())
-        assertEquals(listOf("origin/main:$SANDBOX_FILE", "origin/main:${dk.egernet.factory.sandboxvm.SANDBOX_VM_FILE}"), world.git.reads.toList())
+        // The default branch's ref, pinned once in the owner's clone; both files are read from that commit.
+        assertEquals(listOf("${s.workspaces.mainDir("alice", "demo-app")} origin/main"), world.git.resolves.toList())
+        val pinned = world.git.resolvedDefault
+        assertEquals(listOf("$pinned:$SANDBOX_FILE", "$pinned:${dk.egernet.factory.sandboxvm.SANDBOX_VM_FILE}"), world.git.reads.toList())
+        assertEquals(pinned, s.runs.toDto(run).sandbox!!.definitionCommit)
     }
 }

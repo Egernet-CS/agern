@@ -133,14 +133,25 @@ interface GitOps {
         throw GitException("git archive is not supported here")
     }
     /**
-     * Writes the committed tree of [ref] (resolved in the repository of [dir]) into the new, empty directory [dest]
-     * (`git archive` extracted with `tar`): only committed content, nothing of a worktree's uncommitted or untracked
-     * files, no submodule content. Returns the commit id. Used to prepare a sandbox image from a clean tree
-     * (docs/ARCHITECTURE.md §5 "Prepared images"). Throws [GitException] when git or tar fails.
+     * The full commit id [ref] names in the repository at [dir] (`git rev-parse --verify <ref>^{commit}`). [dir] is the
+     * owner's clone (or a workspace member's), never a run's worktree: a run's sandbox definition is pinned with it when
+     * the sandbox decision is made (docs/ARCHITECTURE.md §5 "The run's decision"). Throws [GitException] when the ref
+     * is invalid or names no commit.
      */
-    fun exportTree(dir: Path, ref: String, dest: Path, home: Path): String {
+    fun resolveCommit(dir: Path, ref: String, home: Path): String {
+        throw GitException("Not supported")
+    }
+    /**
+     * Writes the committed tree of [commit] (a full commit id, looked up in the repository at [dir]) into the new, empty
+     * directory [dest] (`git archive` extracted with `tar`): only committed content, nothing of a worktree's uncommitted
+     * or untracked files, no submodule content, with git's replace objects and grafts disabled. [dir] is the owner's
+     * clone, never a run's worktree. Returns the commit id, which is [commit]. Used to prepare a sandbox image from the
+     * commit pinned at the run's sandbox decision (docs/ARCHITECTURE.md §5 "Prepared images"). Throws [GitException]
+     * when [commit] is no full id, is not a commit of the repository, or git or tar fails.
+     */
+    fun exportTree(dir: Path, commit: String, dest: Path, home: Path): String {
         Files.createDirectories(dest)
-        return "0".repeat(40)
+        return commit
     }
     /** True when `git status --porcelain` of [worktree] lists anything (uncommitted or untracked changes). */
     fun isDirty(worktree: Path, home: Path): Boolean = false
@@ -519,26 +530,43 @@ class CliGitOps(
         git(worktree, home, null, "archive", "--format=tar.gz", "-o", file.toAbsolutePath().toString(), sha, timeoutSec = 600)
     }
 
-    override fun exportTree(dir: Path, ref: String, dest: Path, home: Path): String {
+    override fun resolveCommit(dir: Path, ref: String, home: Path): String {
         if (ref.isBlank() || ref.startsWith("-") || '\u0000' in ref) throw GitException("Invalid ref")
-        val sha = git(dir, home, null, "rev-parse", "--verify", "--quiet", "$ref^{commit}", timeoutSec = 60).trim()
+        val (code, out) = gitStatus(dir, home, null, "rev-parse", "--verify", "--quiet", "$ref^{commit}", timeoutSec = 60)
+        if (code != 0) throw GitException("$ref names no commit")
+        val sha = out.trim()
         if (!SHA_RE.matches(sha)) throw GitException("git rev-parse $ref: unexpected output")
+        return sha
+    }
+
+    override fun exportTree(dir: Path, commit: String, dest: Path, home: Path): String {
+        if (!SHA_RE.matches(commit)) throw GitException("Invalid commit id")
+        // Replace objects and grafts are off for both steps: refs/replace/<commit> must not swap the pinned content.
+        val noReplace = mapOf("GIT_NO_REPLACE_OBJECTS" to "1")
+        val (code, out) = gitStatus(
+            dir, home, null, "--no-replace-objects", "rev-parse", "--verify", "--quiet", "$commit^{commit}", timeoutSec = 60, env = noReplace,
+        )
+        if (code != 0 || out.trim() != commit) throw GitException("$commit is not a commit of the repository")
         Files.createDirectories(dest)
         val tar = Files.createTempFile(dest.toAbsolutePath().parent, "export-", ".tar")
         try {
-            git(dir, home, null, "archive", "--format=tar", "-o", tar.toAbsolutePath().toString(), sha, timeoutSec = 600)
+            val (ac, aout) = gitStatus(
+                dir, home, null, "--no-replace-objects", "archive", "--format=tar", "-o", tar.toAbsolutePath().toString(), commit,
+                timeoutSec = 600, env = noReplace,
+            )
+            if (ac != 0) throw GitException("git archive failed: ${aout.takeLast(1000).trim()}")
             val p = ProcessBuilder("tar", "-x", "--no-same-owner", "-f", tar.toAbsolutePath().toString(), "-C", dest.toAbsolutePath().toString())
                 .redirectErrorStream(true).also { it.environment().clear(); it.environment()["PATH"] = path }.start()
-            val out = p.inputStream.bufferedReader().readText()
+            val tout = p.inputStream.bufferedReader().readText()
             if (!p.waitFor(600, TimeUnit.SECONDS)) {
                 p.destroyForcibly()
-                throw GitException("tar timed out while extracting $ref")
+                throw GitException("tar timed out while extracting $commit")
             }
-            if (p.exitValue() != 0) throw GitException("tar failed while extracting $ref: ${out.takeLast(1000).trim()}")
+            if (p.exitValue() != 0) throw GitException("tar failed while extracting $commit: ${tout.takeLast(1000).trim()}")
         } finally {
             Files.deleteIfExists(tar)
         }
-        return sha
+        return commit
     }
 
     override fun isDirty(worktree: Path, home: Path): Boolean =

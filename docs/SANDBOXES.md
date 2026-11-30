@@ -263,17 +263,22 @@ change. So Agern does it once:
   made room for a platform. The run page says `Sandbox from prepared image <key> (prepared <date>)`.
   Each sandbox is still its own fresh container with its own worktree mount, services and network:
   runs share the prepared starting point, never each other's files, processes or databases.
-- The **key** is made of the project, the platform, the approved version of this file, the local id
-  of the base image and Agern's own preparation scripts. A newly approved file, a base image that was
-  pulled again (a moved tag), another platform or a new Agern version that prepares the user
-  differently therefore prepares a new image; old ones are never reused. The project files a run gets
+- The **key** is made of the project, the platform, the approved version of this file, the commit
+  the run's sandbox definition was pinned to (see "Where setup runs"), the local id of the base image
+  and Agern's own preparation scripts. A newly approved file, a base image that was pulled again (a
+  moved tag), another platform or a new Agern version that prepares the user differently therefore
+  prepares a new image; old ones are never reused. Because the commit is part of the key, every new
+  commit on the default branch prepares the image again the first time a run uses it; older images
+  stay until they expire or an admin removes them. The project files a run gets
   (see "Project files") are part of the key too: uploading a new version of one prepares the image
   again, so what setup unpacked from it is never stale.
 - A prepared image is used for at most `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (default 7) days.
   After that setup runs again, so `apt-get update` and similar steps pick up security updates. Unused
   expired images are removed by the daily prune. An admin can remove all unused prepared images at any
   time (admin page, Sandboxes, or `agern sandbox prune --prepared`); `0` switches prepared images off
-  and runs setup in every new container, as before.
+  and runs setup in every new container, as before. Prepared images made by an Agern version before
+  definitions were pinned to a commit are discarded when the server starts (one still in use stays
+  until the daily prune; it is never reused).
 - A failed setup never stores anything. When two runs need the same missing image at the same time,
   the second waits for the first (at most the command limit) and starts from its image.
 
@@ -282,8 +287,12 @@ it must not depend on anything a run's agent could have written. Setup therefore
 worktree. The preparation container is created from the base image with the file's `env` and `user`,
 and it differs from a sandbox in these ways:
 
-- `/workspace` is a **read-only copy of the committed tree** of the commit this file was read from (the
-  default branch, as approved), exported fresh for each preparation: no uncommitted or untracked
+- `/workspace` is a **read-only copy of the committed tree** of the commit this file was read from:
+  the default branch (as approved), resolved to a commit in Agern's own clone once, when the run's
+  sandbox decision was made, and stored on the run (`definitionCommit`, also in
+  `factory_sandbox_info`). It is exported from Agern's clone, never through the run's worktree, with
+  git's replace objects off; if exactly that commit cannot be exported, nothing is prepared. Moving a
+  branch or replacing the worktree's `.git` during the run changes nothing. It is exported fresh for each preparation: no uncommitted or untracked
   files, no build output, no `node_modules`, no submodule content. Setup may read files from it (for
   example a version from a lock file), but it cannot write there.
 - The run's **project files** are mounted read-only at `/project-files`, as in every sandbox, so setup
