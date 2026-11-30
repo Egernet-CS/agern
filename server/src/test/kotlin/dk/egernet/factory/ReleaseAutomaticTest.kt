@@ -265,18 +265,23 @@ class ReleaseAutomaticTest {
     }
 
     @Test
-    fun `a manual release shows its checks and can be approved although a check failed`() {
+    fun `a manual release shows its checks and can be released over a failed check on purpose`() {
         gh.setCheckRun("demo-app", "release/mf", "tests", "completed", "failure")
         gh.setCheckRun("demo-app", "release/mf", "lint", "completed", "skipped")
         val r0 = release("mf", listOf(issue("Red but wanted")))
         start(r0.id)
         val r = awaitChecked(r0.id, ReleaseChecksState.FAILED)
         assertEquals("Failed: tests", r.checksDetail)
-        assertEquals(ReleaseChecksDto("failed", "Failed: tests", r.checksSha), r.toDto().checks)
+        assertEquals(
+            ReleaseChecksDto("failed", "Failed: tests", r.checksSha, passed = 1, total = 2, items = listOf(RunCheckItemDto("tests", "failed", "failure"))),
+            r.toDto().checks,
+        )
         tick()
         assertNull(s.releaseStore.get(r.id)!!.notice, "manual: shown on the page, no notice")
         assertEquals(0, comments(r.prNumber!!).count { it.contains("checks failed") }, "manual: no comment")
-        val done = runBlocking { s.releases.approve(alice, r.id) }
+        // A plain approval is refused; releasing over checks no rule requires is an explicit choice (issue #145).
+        assertEquals("release_checks_blocking", code { runBlocking { s.releases.approve(alice, r.id) } })
+        val done = runBlocking { s.releases.approve(alice, r.id, despiteChecks = true) }
         assertEquals(ReleaseStatus.RELEASED, done.status)
         assertFalse(done.releasedAutomatically)
     }
@@ -767,11 +772,11 @@ class ReleaseAutomaticTest {
         assertEquals(listOf(CheckItem("CI", "https://github.com/o/r/actions/runs/1")), queued.pending)
         // Startup failure: failed, with its conclusion and link.
         val startup = ChecksSummary.of(none, emptyList(), listOf(wr(2, "CI", "completed", "startup_failure")))
-        assertEquals(ChecksSummary("failed", "Failed: CI", listOf(CheckItem("CI", "https://github.com/o/r/actions/runs/2", "startup_failure"))), startup)
+        assertEquals(ChecksSummary("failed", "Failed: CI", listOf(CheckItem("CI", "https://github.com/o/r/actions/runs/2", "startup_failure")), total = 1), startup)
         assertEquals("failed", ChecksSummary.of(none, emptyList(), listOf(wr(3, "CI", "completed", "cancelled"))).state)
         // A passing workflow run is one passed check; an older failed run of the same workflow and event does not count.
         assertEquals(
-            ChecksSummary("passed", "1 check passed"),
+            ChecksSummary("passed", "1 check passed", passed = 1, total = 1),
             ChecksSummary.of(none, emptyList(), listOf(wr(4, "CI", "completed", "failure"), wr(5, "CI", "completed", "success"))),
         )
         // Another event of the same workflow is its own run.

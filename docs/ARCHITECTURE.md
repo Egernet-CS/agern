@@ -1665,13 +1665,24 @@ alike. Decided by these rules alone, never by an agent.
    checks" is `awaiting` until the head commit has been known for `FACTORY_RELEASE_CHECKS_SETTLE_SECONDS`. For a run
    the head is first seen when Agern pushes it (the pipeline's push and the follow-up review's push record the
    worktree HEAD and the time), else at the first evaluation that sees it; persisted, so a restart does not restart
-   the period.
+   the period. They are evaluated with the **rules of the pull request's base branch** (its `base.ref`, else the run's
+   base branch, else the default branch; §6 "Releasing", "Checks"): a required check that has not reported is a
+   pending item ("not reported yet") and keeps the run waiting, for the approver's `APPROVE` and the owner's approval
+   alike. Other rule violations (`ruleBlockers`: a missing approving review, a merge queue, rules that do not allow
+   squash merging — "GitHub's rules on `<base>` do not allow squash merging, which is how Agern merges a run's pull
+   request.") send the run to `needs_human` (`failedStep` `merge`) with the blocker and "Agern did not merge pull
+   request <ref>.". The recorded checks carry `byRules` (rules require a check that has not passed, or a blocker) and
+   the `base` they were read for.
 4. By state:
    - **`passed` or `none`**: squash-merged with the merge API's expected `sha` set to the evaluated commit. GitHub's
      409 (the head moved meanwhile) evaluates the new head (step 2) instead; a merge never happens for another commit
      than the one whose checks were evaluated. Other merge failures: `needs_human` with `failedStep` `merge`, as before —
      except a refusal for a conflict with the target (`merge_conflict`) of a single run whose automatic updating is
-     allowed, which starts an update round instead.
+     allowed, which starts an update round instead. A refusal is explained once, on one line (§6 "Releasing", "GitHub
+     refuses the merge"); one for GitHub's **required status checks** (rules Agern could not read, e.g. classic branch
+     protection) is not `needs_human`: the checks are recorded as `pending` with the explanation as detail and
+     `byRules`, the run waits, and the merge of that commit is not tried again for 5 minutes. The wait limit (step 5)
+     still ends it.
    - **`pending` or `awaiting`**: the run goes to `waiting_for_checks` (error cleared) and a job (cancelled by "Cancel
      run") evaluates again from step 1 every 30 s, on the pull request's then-current head: a new head gets a fresh
      settle period and fresh checks. Nobody approves again; it merges as soon as they pass. The run is published when
@@ -1707,7 +1718,9 @@ progress for `/api/internal/activity`. The advisor and "Review again" are refuse
 `POST /api/runs/{id}/merge-anyway` with `{ headSha }`, the commit whose checks they saw, from the web UI's confirmation
 dialog that names the checks. There is deliberately no MCP tool, MCP argument or `/factory` command for it, so no agent
 can override the checks. Allowed from `needs_human` or `waiting_for_checks` when the run has a pull request and its
-recorded checks are `failed`, `pending`, `awaiting` or `unknown` (else 409 `run_not_overridable`), and only for
+recorded checks are `failed`, `pending`, `awaiting` or `unknown` (else 409 `run_not_overridable`), never over GitHub's
+rules (recorded checks with `byRules`: 409 `rules_block_merge`, "GitHub's rules on `<base>` require checks that have not
+passed; Agern cannot merge over them."; the run page does not offer it then), and only for
 `headSha` equal to the recorded checks' commit (else 409 `checks_changed`); from `needs_human` the conversation gate of
 an approval applies (409 `review_required` / `review_in_progress` / `agent_busy`). A waiting job is stopped first (a
 run that turned out merged meanwhile is answered as is). The guards still run; the pull request is then squash-merged
@@ -2860,7 +2873,9 @@ automatic update round per run (trigger `release`).
   `pr_url`, `pr_body_sha`, `target_branch`, `merge_state`, `merge_method`, `notice`, `ready_at`, `ready_announced`,
   `released_at`, `released_by`, `merge_sha`, `cleanup_pending`; for the release mode (V12) `release_mode` (`manual` |
   `automatic`, checked), `released_automatically`, `checks_state`, `checks_sha`, `checks_detail`, `checks_failure_sha`,
-  `auto_merge_failed_sha`, `checks_head_seen_at`) and `release_issues` (`release_id`, `repo`, `issue_number`, `position`, `issue_title`, `issue_kind`,
+  `auto_merge_failed_sha`, `checks_head_seen_at`; for approvals that wait for checks (V39) `checks_info` (also on
+  `release_repos`), `approved_by` (→ `users`, `ON DELETE SET NULL`), `approved_at`, `approved_key`,
+  `merge_blocked_key`, `merge_blocked_at`, and the table `release_events`) and `release_issues` (`release_id`, `repo`, `issue_number`, `position`, `issue_title`, `issue_kind`,
   `added_by`, `added_at`, `state`, `run_id` = the issue's latest release run, `note`, and since V16 `retry_mode`
   (`continue` | `step` | `update` (V31) | null, checked; §6 "Retrying a run")). `runs` carry `release_id`
   (`ON DELETE SET NULL`) and `base_branch` (the branch the run starts from and merges into: `release/<name>`, a member's
@@ -3268,6 +3283,48 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   passed to GitHub's merge (`sha`), so a release branch that moves after the check is refused rather than merged
   unseen. Approvals of one release are serialised by its mutex; a second, concurrent approval finds it `released`
   and answers 409 `release_not_ready`. Check ("Check again", `POST …/check`) has the same owner rule.
+  After every refusal above comes the **gate** (issue #145), computed by one function (`ReleaseRecord.gate`) from the
+  stored checks of every release pull request that is not merged yet, with the checks just evaluated:
+  `blocked` (a rule blocker, or checks `failed` or `unknown`; `byRules` when there is a rule blocker or a failed check
+  is required), else `waiting` (checks `pending` or `awaiting`, or a head GitHub refused for its required checks;
+  `byRules` when a pending check is required or has not reported), else `clear`. Conflicts, migration conflicts, held
+  issues and an unusable method keep their refusals and come first. Then: `clear` merges as described; `waiting`
+  records the approval ("Approved, waiting for checks", below) and answers 200 with the release still `ready` and
+  `approval` set, without calling the merge API; `blocked` not by rules answers 409 `release_checks_blocking`
+  ("Checks have not passed on pull request <ref> (<detail>). Nothing was merged. Approve on the release page to
+  release anyway, or fix the checks."); `blocked` by rules always answers 409 `release_rules_blocking` ("<first
+  blocker, or Required checks failed: <names>> GitHub's rules on `<base>` do not let Agern merge this. Nothing was
+  merged."). **The owner may still release over Agern's own judgement** of failed, unreadable or pending checks that
+  no GitHub rule requires, by an explicit choice in the web UI: `POST …/approve` with `{ "despiteChecks": true }`
+  ("Release anyway", "Release now without waiting"). `/factory release approve` and `factory_approve_release` never
+  set it (no such argument), and nothing ever merges over GitHub's rules. Every merge is pinned (`sha`) to the commit
+  whose checks were judged. `/factory release approve` and `factory_approve_release` answer a waiting approval with
+  "Release "<name>" is approved and waits for checks on pull request <ref> (<detail>); Agern merges it when they pass."
+- **Approved, waiting for checks.** The approval stores who and when (`approved_by`, `approved_at`) and the **head
+  key** it holds for (`approved_key`: the head commit, or for a release of several repositories the SHA-256 over the
+  sorted `<repo>:<head>` of its unmerged pull requests). Recording it clears the notice, adds a history entry
+  (`approved`) and comments once on each open release pull request ("**Agern:** @<login> approved release `<name>`.
+  Agern merges this pull request when the checks on `<sha7>` have passed."). Approving again while it waits
+  re-evaluates and keeps the original approval (no second comment or entry). Every re-evaluation that is not inside
+  an approval (an event, "Check again", the periodic round — which fully evaluates every release with a pending
+  approval — and a restart) handles it before the automatic-mode logic: a **new head key** withdraws it ("The
+  approval by <username> was withdrawn: `<branch>` has a new commit (`<old7>` → `<new7>`). Look at it, then approve
+  again."); a refusal an approval would get now (conflict, migration conflict, no usable method) withdraws it with
+  that text; gate **`blocked`** merges nothing and withdraws it ("Not released: <failed checks with conclusions, or
+  the blocker> on `<sha7>` of pull request <ref>. The approval by <username> was withdrawn.", one comment per head
+  commit via `checks_failure_sha` naming the failed checks as links, history `checks_failed`); **`waiting`** does
+  nothing; **`clear`** (and `mergeState` `clean`) merges exactly as an approval by the approver would: their token,
+  the same method, the head pinned, "After the merge", `releasedBy` the approver (a release of several repositories
+  through `planMerges` / `mergeMulti`). Each withdrawal sets the notice, adds a history entry (`approval_withdrawn`)
+  and comments once on each open pull request ("**Agern:** @<login>, the approval by …"); such a notice is not
+  cleared by later evaluations. The owner or an admin can withdraw it: `DELETE /api/releases/{id}/approval` (404 / 403
+  as for cancel, 409 `release_not_approved` without one; history "Approval withdrawn by <username>.", one comment).
+  It also ends, with a history entry, when the release leaves `ready` (building again, cancelled, released) or a
+  sync run starts; while a sync run is `running` it is not acted on. It is stored, so it survives a restart, and has
+  no time limit. "As soon as the checks pass" means the next periodic round, at most 60 s later.
+- **Approval history.** `release_events` (`approved`, `approval_withdrawn`, `checks_failed`, `merge_refused`,
+  `released`, each with its time, actor and text): `GET /api/releases/{id}`, the action responses and feed frames
+  carry the newest 50 as `history`; lists carry none.
 - **Merge method: rebase, so each issue stays one commit.** Every issue reached the release branch as one squash
   commit `<title> (#<issue>)`. A *rebase merge* replays exactly those commits onto the default branch: one commit per
   issue, a linear history like the one single runs produce, and no extra commit. A *merge commit* also keeps them
@@ -3313,7 +3370,9 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     not merged unseen), and the same "After the merge". No language-model agent takes part in the decision.
   - *Blockers are never overridden*: held issues, a conflict, a database migration conflict, no usable merge method, an owner without a GitHub token
     and failed or unreadable checks all leave the release `ready` with the usual banner or notice. The owner can
-    still approve by hand at any time (approval is never blocked by checks).
+    still approve by hand: while checks are pending the approval waits for them, and the owner may release over
+    checks Agern judges failed, pending or unreadable only when no GitHub rule requires them (`despiteChecks`, web UI
+    only); nothing merges over GitHub's rules on the target branch (see "Approval").
   - *Failed checks*: `notice` "Checks failed on pull request #n (<detail>), so it is not released automatically. …"
     and **one** comment on the pull request per head commit (`checks_failure_sha`): "**Agern:** checks failed on this
     release pull request (<detail>). Release `<name>` is set to release automatically, so Agern will not merge it while
@@ -3326,7 +3385,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     refused the automatic merge of the release branch's current commit; …"). "Check again" by the owner, switching to
     automatic again, or a new commit on the release branch tries again.
   - *Periodic re-evaluation.* GitHub sends Agern no webhook, so `ReleaseMerger.startTicker` re-evaluates every 60 s
-    (`periodicMillis`; tests shorten it) each `ready` release that is automatic or whose checks are `pending` (so a
+    (`periodicMillis`; tests shorten it) each `ready` release that is automatic, has a pending approval, or whose checks are `pending` (so a
     manual release's page also shows when they finish; likewise `awaiting`), oldest first, each under its mutex; a release is published
     on the feed only when something changed. It runs in the services' scope and stops with them. Each round costs a
     handful of GitHub calls per such release with the owner's token (repository, pull request, combined status, check
@@ -3373,13 +3432,41 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   Comparing with the default branch's checks was considered and left out: workflows that run only on pushes, or
   only on pull requests, make it an unreliable signal. `none` and `passed` are green. A read GitHub refuses is `unknown` with the reason. Stored as
   `checks_state`, `checks_sha` and `checks_detail` ("Failed: build, lint", "Pending: ci/e2e", "3 checks passed", "No
-  checks") and shown on the release page in both modes; for a manual release they are information only. Agern does
-  not read branch protection: a required check that has not reported yet is invisible to it, and GitHub's own
-  refusal of the merge covers that case.
+  checks"), with `checks_info` (`passed`, `total`, the `items` that have not passed — at most 50, each `required` and
+  `expected` where it applies — and `ruleBlockers`), and shown on the release page in both modes.
+  **Rules.** Each evaluation also reads the rules of the pull request's base branch (`GET
+  /repos/{o}/{r}/rules/branches/{base}`, rulesets; the same token, no new scope; 404 = none; any other failed read is
+  logged and the checks are judged without rules, GitHub's own refusal covering that case). Agern uses
+  `required_status_checks` (their contexts, the union), `pull_request` (`required_approving_review_count`, the
+  highest; `allowed_merge_methods`, the intersection), `required_linear_history` (no merge commits) and `merge_queue`;
+  other rule types (code owners, deployments, signatures, bypass lists) are ignored, and a bypass is never used. A
+  required context matches commit statuses with that context and check runs with that name (a workflow run is never a
+  required check): a required check that has **not reported** is a pending item with `expected` ("not reported
+  yet"), so a commit with one is `pending`, never `none` or `awaiting`; matched items that fail or are pending are
+  `required`. `total` is passed plus the distinct failing and pending items, expected ones included, so "n of m" can
+  differ from GitHub's count of required checks only. Other violations are `ruleBlockers`, each ending "(required by
+  the repository's rules on `<base>`)": "Pull request <ref> needs k approving review(s) and has j." (the users whose
+  latest `APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` review is `APPROVED`; Agern does not wait for reviews), "`<base>`
+  uses a merge queue, which Agern cannot merge through.", and when the settings allow a method but the rules leave
+  neither rebase nor merge commits: "GitHub's rules on `<base>` allow neither rebase merging nor merge commits; Agern
+  never squashes a release." (`mergeMethod` `unavailable`; `methodFor` only picks a method the rules allow).
 - **GitHub refuses the merge** for another reason (branch protection, required checks, the head moved): the release
-  stays `ready`, the pull request is read again (not mergeable → `conflict`, its comment, 409 `release_conflict`),
-  otherwise `notice` = "Merging pull request #n failed: <GitHub's message>" and 409 `release_merge_failed` (a moved
-  head: "…the release branch changed since it was checked…; check again, then approve").
+  stays `ready`, the pull request is read again (not mergeable → `conflict`, its comment, 409 `release_conflict`); a
+  moved head (409): "…the release branch changed since it was checked…; check again, then approve". Every other
+  refusal — of releases and of runs, as notice, run error, comment or API message — goes through one function
+  (`MergeRefusal.classify`): GitHub's message is decoded (no literal `\n`), whitespace collapsed to one line, the
+  client's `GitHub … failed: <status>` prefix dropped, and classified: *required checks* ("required status check":
+  "GitHub's rules on `<base>` require M status checks; N have not succeeded yet (K have not reported)."), *review*
+  ("GitHub's rules on `<base>` require an approving review of pull request <ref>. Ask a reviewer to approve it on
+  GitHub, then approve again."), *other rule* ("rule violations", "protected branch": "GitHub's rules on `<base>`
+  refused the merge of pull request <ref>: <message>. Ask a repository admin."), else "Merging pull request <ref>
+  failed: <message>". For a release, *required checks* keeps the approval (or records it, when this was the approving
+  call, which then answers 200), the notice is the text plus " Agern will merge when they pass.", and the head is
+  remembered (`merge_blocked_key`, `merge_blocked_at`): while it is unchanged the gate reads `waiting` by rules, and
+  Agern tries the merge again at most every 5 minutes once its own evaluation is otherwise `clear`. Every other class
+  answers 409 `release_merge_failed` with the explained text and withdraws a pending approval. Automatic mode keeps
+  its rules (`auto_merge_failed_sha`, one comment). Every refused merge adds a `merge_refused` history entry with its
+  time; the notice holds the latest text once, and the release page shows it once.
 - **After the merge** (Agern's own, or one found by re-evaluation), exactly once: `ready` → `released` with
   `released_at`, `ended_at`, `released_by` (null when merged on GitHub), `merge_sha` (the default branch's commit
   after the merge), `merge_method`, notice cleared and `cleanup_pending` set — one conditional update (`WHERE status
@@ -3479,6 +3566,8 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   | ready and complete (also again after building again) | the pull request: "**Agern: release `<name>` is ready to release.** k issue(s) merged. @<owner> can approve it on <URL> or with `/factory release approve <name>`." — automatic: "… It is set to release automatically: Agern merges it for @<owner> once it merges cleanly and all checks on this pull request have passed. It can be switched to manual approval on <URL>." (not while it conflicts; posted once the conflict is resolved) |
   | automatic, checks failed (once per head commit) | the pull request (see "Release mode") |
   | automatic, GitHub refused the merge (once per head commit) | the pull request (see "Release mode") |
+  | approved while checks are pending; approval withdrawn (new commit, refusal, by the owner or an admin) | each open release pull request (see "Approved, waiting for checks") |
+  | approved, then checks failed (once per head commit) | the pull request (see "Approved, waiting for checks") |
   | ready with held issues | each held issue: "**Agern:** release `<name>` has finished building, but this issue is held. The release cannot be released until its run is approved or retried, or the issue is moved out: <URL>" |
   | paused on the usage limit | the interrupted issue (see "Usage limit") |
   | `mergeState` becomes `conflict` | the pull request (see "Conflicts") |
@@ -3507,6 +3596,11 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   `"conflict": true` makes its pull requests conflict (reported and refused on merge like `conflicting`) while the
   file says so; `"pull": "merged"` (with `"mergedBy"`) or `"pull": "closed"` merges or closes an open pull request of
   that head on its next read (§6 "Pull requests merged or closed on GitHub"); the e2e suite uses all of them.
+  GitHub's rules per branch (`setRules`, or `"rules": {"requiredChecks": [...], "requiredApprovals": n}` in the file of
+  a *base* branch) are answered by `branchRules` and enforced by every merge into that branch with GitHub's 405
+  "Repository rule violations found … N of M required status checks have not succeeded: K expected." (`rulesHidden`
+  enforces them without answering them, as classic branch protection would); approvals per pull request, and a count
+  of merge calls per pull request.
 
 ### Time and cost
 
@@ -3871,7 +3965,9 @@ issue (§6 "Workspace runs"); `factory_start_run`, `/factory run`, `factory_assi
 report the routing refusals as their message, including the `gh issue edit … --add-label` hint.
 `factory_approve_release { release }` (a name or id; chat agents only, refused for run-bound tokens) approves a
 `ready` release as the chat's owner, with the same checks and refusals as the HTTP endpoint (§6 "Releasing") as tool
-errors, and answers `Release "<name>" is released: pull request <url> merged into <default>, N issue(s) closed.`;
+errors, and answers `Release "<name>" is released: pull request <url> merged into <default>, N issue(s) closed.`, or
+while checks are pending `Release "<name>" is approved and waits for checks on pull request <ref> (<detail>); Agern
+merges it when they pass.` (it has no argument to release over checks; its description says the merge waits for them);
 the chat prompt tells the agent to call it only when the person explicitly tells it to release that specific release.
 There is deliberately no tool for the release mode (§6 "Release mode"), and `factory_create_release` ignores any
 `mode` argument: a release created by the chat agent is manual, and only a person can make one release by itself.
@@ -4040,14 +4136,24 @@ type Release = { id: string; repo: string; name: string; description: string;
   mergeCommit: string | null;               // the default branch's commit after the merge
   mode: 'manual' | 'automatic';             // §6 "Release mode"
   releasedAutomatically: boolean;           // merged by Agern for the owner (automatic mode)
-  checks: { state: 'unknown' | 'awaiting' | 'none' | 'pending' | 'passed' | 'failed';   // on the pull request's head commit
-            detail: string | null; sha: string | null } | null;           // null until there is a pull request
+  checks: ReleaseChecks | null;             // on the pull request's head commit; null until there is a pull request
+  gate: { state: 'clear' | 'waiting' | 'blocked'; byRules: boolean;      // §6 "Approval"; null unless ready, complete
+          passed: number; total: number; reason: string | null } | null; //   and every unmerged pull request is open
+  approval: { by: { username: string; displayName: string }; at: string } | null;  // approved, waiting for checks
+  history: { at: string; kind: 'approved' | 'approval_withdrawn' | 'checks_failed' | 'merge_refused' | 'released';
+             actor: string | null; text: string }[];   // newest first, at most 50; [] in lists
   mergePolicy: MergePolicy;                 // the project's current policy (§6 "Merge policy")
   repositories: ReleaseRepo[];              // §6 "Several repositories"; [] unless multi-repository
   behindBy: number | null;                  // commits on targetBranch not on the release branch, as last compared
   migrationConflict: boolean;               // its migrations collide with targetBranch's (last evaluation)
   syncNeeded: boolean;                      // "Bring up to date" is offered (§6 "Bringing a release up to date")
   sync: ReleaseSync | null };               // its latest sync run
+
+type ReleaseChecks = { state: 'unknown' | 'awaiting' | 'none' | 'pending' | 'passed' | 'failed';
+  detail: string | null; sha: string | null;
+  passed: number; total: number;              // required checks that have not reported count as pending
+  items: RunCheckItem[];                      // the checks that have not passed, at most 50
+  ruleBlockers: string[] };                   // other rules of the target branch the merge would violate
 
 type ReleaseSync = { runId: string; state: 'running' | 'done' | 'failed' | 'unreviewed';
   by: { username: string; displayName: string }; startedAt: string; endedAt: string | null;
@@ -4175,9 +4281,16 @@ type RunOverlap = { runId: string; issueNumber: number; issueTitle: string; owne
 
 type RunChecks = { state: 'awaiting' | 'pending' | 'passed' | 'failed' | 'none' | 'unknown';
   sha: string; detail: string;                // the head commit they were read for; e.g. "Failed: build, lint"
-  items: { name: string; state: 'failed' | 'pending'; conclusion: string | null; url: string | null }[];  // not passed; at most 50; url only https://
+  items: RunCheckItem[];                      // not passed; at most 50
   waitingSince: string | null; deadline: string | null;   // set only while waiting_for_checks
-  overriddenBy: string | null; overriddenAt: string | null };  // the owner merged anyway
+  overriddenBy: string | null; overriddenAt: string | null;  // the owner merged anyway
+  byRules: boolean;                           // GitHub's rules require checks that have not passed: no "Merge anyway"
+  base: string | null };                      // the base branch whose rules were read
+
+type RunCheckItem = { name: string; state: 'failed' | 'pending'; conclusion: string | null;
+  url: string | null;                         // only https://
+  required: boolean;                          // the target branch's rules require it
+  expected: boolean };                        // required, but not reported on the commit yet
 
 type RetryOptions = { runId: string;       // '' for a release issue without a run
   recommended: 'step' | 'continue' | 'start_over'; reason: string;   // one line
@@ -4541,7 +4654,8 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/releases/{id}/resume` | → `Release` | owner only; `paused` → `building` (else 409 `release_not_paused`); 422 `claude_credential_required`. For reason `network` this is "Retry now" |
 | `POST /api/releases/{id}/network/give-up` | → `Release` | owner or admin; only `paused` with reason `network` (else 409 `release_not_waiting_for_network`): holds the issue that could not start and goes on with the next one (§6 "Transient failures") |
 | `POST /api/releases/{id}/cancel` | → `Release` | owner or admin; `building`/`paused`/`ready` → `cancelled` (else 409 `release_not_building`; released: 409 `release_not_editable`); cancels the release's active runs; a release pull request is left open with a comment |
-| `POST /api/releases/{id}/approve` | → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
+| `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
+| `DELETE /api/releases/{id}/approval` | → `Release` | the owner or an admin (403 otherwise; 404 when not visible); withdraws an approval that waits for checks (history entry, one comment); 409 `release_not_approved` without one (§6 "Approved, waiting for checks") |
 | `PUT /api/releases/{id}/mode` | `{ mode: 'manual' \| 'automatic' }` → `Release` | §6 "Release mode": `planning` anyone; `scheduled`/started: automatic owner only, manual owner or admin (403); 400 missing or unknown mode; 409 `release_not_editable` (released), `release_closed` (cancelled), `release_mode_not_allowed`. A `ready` release is re-evaluated in the background (switched to automatic and green, it is merged) |
 | `POST /api/releases/{id}/sync` | → `Release` | "Bring up to date" (§6 "Bringing a release up to date"): owner or admin; 404 not visible, 409 `release_not_ready`, 403, 409 `release_sync_unsupported`, 422 `claude_credential_required`, GitHub token as everywhere, 409 `release_sync_merge_commits_disallowed`, then under the mutex 409 `release_not_ready`, `release_sync_running`, `release_up_to_date`; starts a sync run owned by the caller and answers the release |
 | `POST /api/releases/{id}/check` | → `Release` | owner only; `ready` only (409 `release_not_ready`): re-reads the pull request (opens it when the release is complete and has none, replaces one closed without merging, finishes the release when it was merged on GitHub) and its mergeability |
@@ -4652,7 +4766,9 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
   scheduling: `release_not_schedulable`, `release_not_scheduled`, `release_scheduled` (409);
   releasing: `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`,
   `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_failed`,
-  `release_merge_method_unavailable`, `release_partially_merged`, `release_not_editable` (409).
+  `release_merge_method_unavailable`, `release_partially_merged`, `release_not_editable`, `release_checks_blocking`,
+  `release_rules_blocking`, `release_not_approved` (409); runs: `rules_block_merge` (409, "Merge anyway" over
+  GitHub's rules).
 - Project files (§5 "Project files"): 400 `invalid_file_name`; 422 `empty_file`, `checksum_mismatch`; 413
   `file_too_large`, `project_quota_exceeded`, `total_quota_exceeded`; 409 `name_conflict`, `too_many_files`,
   `upload_offset_mismatch`, `upload_busy`, `upload_incomplete`; 507 `insufficient_storage`; 403 `download_disabled`,
@@ -5478,26 +5594,41 @@ section shows the checks as a pill ("checks passed", "checks pending", "checks f
 unknown", "waiting for checks to appear") with the detail ("This pull request has no checks; that counts as green." for none) and, for an automatic
 release that could be approved, a line `.release-auto`: "Set to release automatically: Agern merges it once all
 checks have passed." (pending, unknown), "…: Agern is merging it." (green) or "…, but a check failed: Agern will not
-merge it until the checks pass.". Approval stays available in both modes and is never blocked by checks; the
-confirmation dialog warns "Checks failed on this pull request (<detail>). Approving merges it anyway.", "Some checks
-have not finished yet (<detail>). Approving merges it without waiting for them." or "The checks on this pull request
-could not be read. Approving merges it without them." or, while `awaiting`, "No checks have appeared on this pull request
-yet; CI may not have started. Approving merges it without waiting for them.". A released automatic release reads "Released automatically
+merge it until the checks pass.". Approval follows the gate (§6 "Approval", issue #145), in `ReleasePullSection`:
+the status line `#release-ready-status` (`role="status"`, chosen by a pure function in `web/src/lib`) reads, after
+the incomplete, empty, conflict and merge-method lines, the gate's `reason` when `blocked` (`release-status--blocked`),
+"Approved by <name>, waiting for checks (n of m passed). Agern releases it when they pass." with a pending approval,
+"Waiting for checks (n of m passed)." (or "Waiting for checks to appear.") while `waiting` (both
+`release-status--waiting`), and "Ready to release. Merges cleanly into <target>." — the only green case — for `clear`
+with `mergeState` `clean`. Under the checks pill one item per check that has not passed: the name (a new-tab link
+for an `https://` URL, the shared `CheckName`), "failed (<conclusion>)", "pending" or "not reported yet", and for a
+required one a "required" pill and "by the repository's rules on `<target>`". The owner's buttons: with a pending
+approval "Withdraw approval" (and "Release now…" when not by rules); `blocked` by rules disables "Approve and release"
+(`aria-describedby` the status line); otherwise "Approve and release". Its dialog while `waiting`: "Some checks have
+not finished yet (n of m passed): <names>. Agern releases it as soon as they pass; you do not need to come back. A new
+commit on <branch> withdraws the approval." (by rules adding "They are required by the repository's rules on <target>,
+so it cannot be merged before they pass."), with "Cancel" (focused), "Approve" and, when not by rules, "Release now
+without waiting" (`despiteChecks`); while `blocked` not by rules it warns "Checks failed on this pull request
+(<detail>). Approving merges it anyway." or "The checks on this pull request could not be read. …" with the primary
+"Release anyway" (`despiteChecks`). The notice is rendered once (the page's error line is left out when it equals the
+notice), and an "Approval history" section lists `history` (local time, text, actor). Non-owners see the status line,
+the checks and the history, without buttons. A released automatic release reads "Released automatically
 <time ago> for <owner>". The start dialog adds "It is set to release automatically: … Agern merges it into the
 default branch with your GitHub token, without asking you." (manual: "When everything is built, it waits for your
 approval before anything reaches the default branch."), and the schedule dialog's hint a similar sentence. The
 "New release" dialog has a radio group "When it is ready": "Manual approval" (default) and "Release automatically",
 each with a one-line explanation. On the project page an automatic release that is not finished adds "· automatic"
-to its row. The mock implements the mode with the server's rules and seeds `1.2` with pending checks and
-`cart-fixes` as automatic with failed checks.
+to its row. The mock implements the mode and the gate with the server's rules and seeds `1.2` with pending checks (a
+required check that has not reported), `cart-fixes` as automatic with failed checks no rule requires, and `newsletter`
+approved and waiting for checks, with a history.
 
 Project page, releasing: a `ready` row shows the pill "ready to release" and "k of n merged", plus "· h held" or "·
 conflict". Released and cancelled releases leave the list and appear in a collapsed `<details>` "History (N)" below it
 (newest first by `releasedAt`, else `updatedAt`; name, pill, "N issue(s)", and for released ones the relative time),
 which is not rendered when empty; both update live. Released and cancelled releases are not
 offered as targets in the issues panel's selects or the release page's "Add an open issue"; `ready` ones are (owner
-rules as for building). The mock seeds `web-shop` with a ready and clean release (`1.2`), a conflicting one
-(`cart-fixes`), an incomplete one (`payments`), a released one (`1.1`) and a cancelled one (`promo`), and implements
+rules as for building). The mock seeds `web-shop` with a ready release waiting for checks (`1.2`), one with failed
+checks (`cart-fixes`), one approved and waiting (`newsletter`), an incomplete one (`payments`), a released one (`1.1`) and a cancelled one (`promo`), and implements
 approve and check with the server's rules and error codes.
 
 **Merge policy** (§6 "Merge policy"). The project page shows everyone a row under the header, "Merge policy:
@@ -5557,7 +5688,10 @@ name rules and stores the default branch's name as null.
 **Checks before a merge** (§6 "Checks before a merge"). A `waiting_for_checks` run shows a status notice (`role="status"`):
 "Waiting for checks on `<sha7>`. <detail>. The pull request is merged automatically when they pass; Agern stops waiting at
 <local time>.", with the pending checks below it as links (new tab) when GitHub gave an `https://` URL. The owner sees
-"Merge anyway…" and "Cancel run"; others "Waiting for checks; it merges by itself." A `needs_human` run whose checks
+"Merge anyway…" and "Cancel run" — except when the checks are required by GitHub's rules (`checks.byRules`): then no
+"Merge anyway…", and the notice says "Required by the repository's rules on `<base>`; it merges by itself when they
+pass." (in `needs_human`: "… fix them, then approve again."), and each required check shows a "required" pill;
+others "Waiting for checks; it merges by itself." A `needs_human` run whose checks
 block the merge shows the reason in the error banner and gives the owner "✓ Approve & merge" (evaluates again) and
 "Merge anyway…". That dialog ("Merge without passing checks?", the shared `Dialog`: focus trap, Escape, "Don't merge"
 focused) lists each check that has not passed with "failed (<conclusion>)" or "pending" (else the detail), the

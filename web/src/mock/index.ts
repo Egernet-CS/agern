@@ -66,6 +66,7 @@ import {
   retryRun,
   updateRunFromBase,
   approveRelease,
+  withdrawReleaseApproval,
   checkRelease,
   syncRelease,
   setReleaseMode,
@@ -645,7 +646,8 @@ export const mockApi: Api = {
       const i = r.issues.find((x) => x.number === n);
       return retryOptionsFor(i?.runId ? db.runs.get(i.runId) : undefined);
     }),
-  approveRelease: (id) => ok(() => withRelease(id, (r) => approveRelease(r, me()))),
+  approveRelease: (id, despiteChecks) => ok(() => withRelease(id, (r) => approveRelease(r, me(), despiteChecks))),
+  withdrawReleaseApproval: (id) => ok(() => withRelease(id, (r) => withdrawReleaseApproval(r, me()))),
   checkRelease: (id) => ok(() => withRelease(id, (r) => checkRelease(r, me()))),
   syncRelease: (id) => ok(() => withRelease(id, (r) => syncRelease(r, me()))),
   setReleaseMode: (id, mode) => ok(() => withRelease(id, (r) => setReleaseMode(r, mode, me()))),

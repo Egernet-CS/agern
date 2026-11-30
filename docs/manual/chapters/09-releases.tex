@@ -119,6 +119,14 @@ its checks (CI on GitHub). A release with held issues is incomplete and cannot b
     The release is \ui{released} and moves to the project's release history.
 \end{enumerate}
 
+If the checks are still running when you approve, Agern does not merge yet: the release shows
+\ui{Approved by \ldots, waiting for checks} and Agern merges it by itself as soon as they have
+passed; you do not need to come back. A new commit on the release branch, or a failing check,
+withdraws the approval and the page says why. \ui{Withdraw approval} takes it back. Checks that
+the repository's rules on GitHub require must pass before Agern can merge; other checks you may
+release over with \ui{Release anyway} or \ui{Release now without waiting}. The page lists each
+approval, withdrawal and refused merge under \ui{Approval history}.
+
 With \ui{Automatic} mode, Agern does this step itself once the checks pass.
 
 \screenshot{39-release-ready-desktop}{A release that is ready: its pull request, merge state, checks and the approve button.}{release-ready}

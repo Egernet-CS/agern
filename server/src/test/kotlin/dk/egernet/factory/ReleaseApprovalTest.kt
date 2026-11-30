@@ -772,6 +772,8 @@ class ReleaseApprovalTest {
         val s2 = Services(world.cfg, s.db, gh, world.git, world.launcher)
         extraServices += s2
         s2.releaseMerger.mergeablePollMillis = 20
+        s2.releaseMerger.checksSettleSeconds = 0
+        s2.orchestrator.checksSettleSeconds = 0
         s2.start()
 
         val after1 = awaitRelease(r1.id, "pull request after restart", s2) { it.prNumber != null && it.mergeState == ReleaseMergeState.CLEAN }

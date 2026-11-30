@@ -219,6 +219,67 @@ class FakeGitHub(private val org: String) : GitHub {
         else m[name] = GhWorkflowRun(workflowRunIds.incrementAndGet(), name, name.hashCode().toLong(), "pull_request", status, conclusion, url)
     }
 
+    /**
+     * GitHub's rules per branch (`"<repo>:<branch>"`, rulesets): what [Client.branchRules] answers and what merging into
+     * that branch enforces (required checks on the head, approving reviews). The checks file of a base branch may set them
+     * too (`"rules": {"requiredChecks": [...], "requiredApprovals": n}`); this map takes precedence.
+     */
+    val rules = java.util.concurrent.ConcurrentHashMap<String, GhBranchRules>()
+    fun setRules(repo: String, branch: String, r: GhBranchRules?) {
+        if (r == null) rules.remove("$repo:$branch") else rules["$repo:$branch"] = r
+    }
+    /** The rules are enforced, but [Client.branchRules] answers none (as for classic branch protection Agern cannot read). */
+    @Volatile var rulesHidden = false
+    /** Lets tests make reading the rules fail with this HTTP status. */
+    @Volatile var rulesFailure: Int? = null
+    /** Approving reviewers per pull request number. */
+    val approvals = java.util.concurrent.ConcurrentHashMap<Int, MutableSet<String>>()
+    /** Merge calls (squash or not, refused ones included) per pull request number. */
+    val mergeCalls = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicInteger>()
+    fun mergeCallsOf(number: Int): Int = mergeCalls[number]?.get() ?: 0
+
+    private fun rulesOf(repo: String, branch: String): GhBranchRules =
+        rules["$repo:$branch"] ?: checksFile(repo, branch)?.rules?.let {
+            GhBranchRules(it.requiredChecks.toSet(), it.requiredApprovals)
+        } ?: GhBranchRules.NONE
+
+    /**
+     * GitHub's refusal (405, as a ruleset words it, with real newlines) of merging pull request [number] while a check the
+     * base branch's rules require has not succeeded on its head, or an approving review is missing; null when allowed.
+     */
+    private fun ruleViolation(repo: String, number: Int, m: PullMeta): GitHubException? {
+        val r = rulesOf(repo, m.base)
+        if (r.requiredChecks.isNotEmpty()) {
+            val head = m.head
+            val statuses = statuses["$repo:$head"]?.takeIf { it.isNotEmpty() } ?: checksFile(repo, head)?.statuses.orEmpty()
+            val runs = (checkRunsByBranch["$repo:$head"]?.values?.takeIf { it.isNotEmpty() } ?: checksFile(repo, head)?.checkRuns.orEmpty())
+            var expected = 0
+            var notOk = 0
+            for (c in r.requiredChecks) {
+                val st = statuses[c]
+                val run = runs.firstOrNull { it.name == c }
+                when {
+                    st == null && run == null -> { expected++; notOk++ }
+                    st != null && st != "success" -> notOk++
+                    run != null && (run.status != "completed" || run.conclusion !in setOf("success", "neutral", "skipped")) -> notOk++
+                }
+            }
+            if (notOk > 0) {
+                return GitHubException(
+                    405,
+                    "GitHub merge pull request failed: 405 Repository rule violations found\n\n$notOk of ${r.requiredChecks.size} required " +
+                        "status checks have not succeeded: $expected expected.\n\n",
+                )
+            }
+        }
+        if (r.requiredApprovals > (approvals[number]?.size ?: 0)) {
+            return GitHubException(
+                405, "GitHub merge pull request failed: 405 Repository rule violations found\n\nAt least ${r.requiredApprovals} approving review is required by reviewers with write access.\n\n",
+            )
+        }
+        return null
+    }
+
     /** As if someone pushed a commit titled [title] to [branch]: the head SHA of its pull request changes. */
     fun addCommit(repo: String, branch: String, title: String) = synchronized(this) {
         commitList(repo, branch) += title
@@ -250,7 +311,12 @@ class FakeGitHub(private val org: String) : GitHub {
         val workflowRuns: List<GhWorkflowRun> = emptyList(), val conflict: Boolean = false,
         /** `merged` or `closed`: what a person did to the open pull request of this head on GitHub. */
         val pull: String? = null, val mergedBy: String? = null,
+        /** In the file of a base branch: GitHub's rules for merging into it ([rules]). */
+        val rules: RulesFile? = null,
     )
+
+    @kotlinx.serialization.Serializable
+    private data class RulesFile(val requiredChecks: List<String> = emptyList(), val requiredApprovals: Int = 0)
 
     /** Whether pull requests from [head] of [repo] conflict: an entry of [conflicting], or the checks file says so. */
     private fun conflicts(repo: String, head: String): Boolean = "$repo:$head" in conflicting || checksFile(repo, head)?.conflict == true
@@ -678,6 +744,8 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?) = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+            pullMeta[number]?.takeIf { it.repo == repo && it.state == "open" }?.let { m -> ruleViolation(repo, number, m)?.let { throw it } }
             if (failMerge) throw GitHubException(405, "Pull Request is not mergeable")
             pullMeta[number]?.let { if ("$repo:${it.head}" in conflicting) throw GitHubException(405, "Pull Request has merge conflicts") }
             if (failingMerge(repo)) throw GitHubException(405, "Base branch was modified. Review and try the merge again.")
@@ -774,6 +842,8 @@ class FakeGitHub(private val org: String) : GitHub {
                 repo(org, repo)
                 require(method in NON_SQUASH_MERGE_METHODS) { "Unsupported merge method $method" }
                 val m = pullMeta[number]?.takeIf { it.repo == repo } ?: throw GitHubException(404, "Not Found")
+                mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+                if (m.state == "open") ruleViolation(repo, number, m)?.let { throw it }
                 if (method == "rebase" && allowRebaseMerge == false) throw GitHubException(405, "Rebase merges are not allowed on this repository.")
                 if (method == "merge" && allowMergeCommit == false) throw GitHubException(405, "Merge commits are not allowed on this repository.")
                 if (m.state != "open") throw GitHubException(405, "Pull Request is not mergeable")
@@ -833,6 +903,19 @@ class FakeGitHub(private val org: String) : GitHub {
             val branch = branchOfSha(sha)
             (workflowRunsByBranch["$repo:$branch"]?.values?.takeIf { it.isNotEmpty() } ?: checksFile(repo, branch)?.workflowRuns.orEmpty())
                 .sortedByDescending { it.id }
+        }
+
+        override fun branchRules(org: String, repo: String, branch: String): GhBranchRules = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            rulesFailure?.let { throw GitHubException(it, "GitHub GET branch rules failed: $it Resource not accessible by personal access token") }
+            if (rulesHidden) GhBranchRules.NONE else rulesOf(repo, branch)
+        }
+
+        override fun approvingReviews(org: String, repo: String, number: Int): Int = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            approvals[number]?.size ?: 0
         }
 
         override fun commitExists(org: String, repo: String, sha: String): Boolean = synchronized(this@FakeGitHub) {
