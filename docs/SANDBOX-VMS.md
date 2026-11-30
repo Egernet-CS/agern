@@ -36,7 +36,8 @@ two files are approved independently of each other and of `.agern/deploy.yml`.
    port, user, *pinned host key*) and the commands that install a commit on it. An admin approves the
    exact content (by its SHA-256). Any change needs a new approval.
 3. **A decision per run.** When an issue run starts, Agern reads the file from the commit the run starts
-   from (the same commit and repository as the container sandbox's file) and records on the run whether
+   from (the same commit and repository as the container sandbox's file: resolved once in Agern's own
+   clone when the run's sandbox decision is made, never through the run's worktree) and records on the run whether
    it has a VM: switched off, no file, invalid, not approved, or approved. Runs that bring a release up
    to date get no VM.
 4. **Tools for the builder, a button for the owner.** Only the builder of a run with an approved file
