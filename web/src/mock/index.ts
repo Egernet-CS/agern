@@ -19,9 +19,7 @@ import { releaseTotalsOf, runTotalsOf } from './totals';
  * A light-theme sketch of a shop page with an open cart drawer (demo content, 320×200), used for every mock
  * screenshot a reviewer attaches: recognisable in the run page and in the manual's figures.
  */
-const SCREENSHOT_SVG =
-  'data:image/svg+xml;charset=utf-8,' +
-  encodeURIComponent(
+const SCREENSHOT_RAW =
     '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200" font-family="sans-serif">' +
       '<rect width="320" height="200" fill="#f6f4ef"/>' +
       '<rect width="320" height="24" fill="#ffffff"/><rect x="10" y="8" width="44" height="8" rx="2" fill="#2d6a4f"/>' +
@@ -32,7 +30,16 @@ const SCREENSHOT_SVG =
       [0, 1, 2].map((i) => `<rect x="210" y="${52 + i * 28}" width="20" height="20" rx="3" fill="#e3ddd0"/><rect x="236" y="${55 + i * 28}" width="50" height="5" rx="2" fill="#8a8476"/><rect x="236" y="${64 + i * 28}" width="26" height="5" rx="2" fill="#c9c4b8"/><text x="310" y="${64 + i * 28}" font-size="7" text-anchor="end" fill="#1f2421">24.99</text>`).join('') +
       '<line x1="210" y1="140" x2="310" y2="140" stroke="#e3ddd0"/><text x="210" y="154" font-size="8" fill="#1f2421">Total</text><text x="310" y="154" font-size="8" font-weight="700" text-anchor="end" fill="#1f2421">74.97 kr</text>' +
       '<rect x="210" y="164" width="100" height="22" rx="4" fill="#2d6a4f"/><text x="260" y="179" font-size="8" font-weight="700" text-anchor="middle" fill="#ffffff">Checkout</text>' +
-      '</svg>',
+      '</svg>';
+const SCREENSHOT_SVG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(SCREENSHOT_RAW);
+/** The "before" of a mock before/after pair: the same page with the bug (the total in red, the button pushed out of the drawer). */
+const SCREENSHOT_BEFORE_SVG =
+  'data:image/svg+xml;charset=utf-8,' +
+  encodeURIComponent(
+    SCREENSHOT_RAW
+      .replace('font-weight="700" text-anchor="end" fill="#1f2421">74.97 kr', 'font-weight="700" text-anchor="end" fill="#c0392b">59.98 kr')
+      .replace('<rect x="210" y="164" width="100" height="22"', '<rect x="250" y="164" width="100" height="22"')
+      .replace('<text x="260" y="179"', '<text x="300" y="179"'),
   );
 import { isRunActive, isSessionActive, type AgentSession, type CreateProjectBody, type NewProjectOptions, type Project, type Attachment, type ClientConfig, type Issue, type LoginStep, type McpToken, type Preferences, type Release, type Run, type StageRole, type User } from '../api/types';
 import {
@@ -45,6 +52,7 @@ import {
   deleteRelease,
   effective,
   getRelease,
+  screenshotSide,
   releaseOfIssue,
   releasesOf,
   reorderRelease,
@@ -64,6 +72,9 @@ import {
   setReleaseMode,
   approveRun,
   setRunPartial,
+  setBlocker,
+  startBlockerCheck,
+  stopBlockerCheck,
   mergeAnywayRun,
   approveSandbox,
   cancelRun,
@@ -692,6 +703,9 @@ export const mockApi: Api = {
       setRunPartial(r, me(), partial);
       return r;
     }),
+  setBlocker: (id, n, state, note) => ok(() => setBlocker(run(id), me(), n, state, note)),
+  startBlockerCheck: (id, n) => ok(() => startBlockerCheck(run(id), me(), n)),
+  stopBlockerCheck: (id, n) => ok(() => stopBlockerCheck(run(id), me(), n)),
   updateRun: (id) =>
     ok(() => {
       needClaude();
@@ -810,8 +824,8 @@ export const mockApi: Api = {
       URL.revokeObjectURL(a.url);
       attachments.delete(id);
     }),
-  // One demo sketch stands in for every screenshot (the mock has no image bytes).
-  screenshotUrl: () => SCREENSHOT_SVG,
+  // One demo sketch stands in for every screenshot (the mock has no image bytes); the "before" of a pair shows the bug.
+  screenshotUrl: (runId, id) => (screenshotSide(runId, id) === 'before' ? SCREENSHOT_BEFORE_SVG : SCREENSHOT_SVG),
   sessionImages: (id) => ok(() => images.sessionImages(session(id).id)),
   issueImages: (repo, n) =>
     ok(() => {

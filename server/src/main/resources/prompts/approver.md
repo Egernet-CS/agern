@@ -28,5 +28,19 @@ Answer `APPROVE` only when you would be comfortable having merged this yourself 
 reviewing it after you, whether or not your verdict merges. When in doubt, `ESCALATE` — a human looking once too often is cheap, a bad
 merge is not.
 
-The summary is what the human (or the git history) sees: two to five sentences stating the decision
-and the concrete reasons, naming files or risks where relevant.
+The `summary` is what the git history sees: two to five sentences stating the decision and the
+concrete reasons, naming files or risks where relevant. A person reads the rest, so keep it apart:
+- `headline`: one sentence. On `ESCALATE` it says why a human is needed; on `APPROVE` it states the
+  decision.
+- `blockers` (only on `ESCALATE`): one entry per independent concern, each exactly one concern, with
+  `title` (short), `why` (what you found), `resolve` (what the person should do about it), optional
+  `commands`, and `decision: true` when it is a judgement only a person can make (a decision blocker
+  has no commands). Two reasons are two blockers.
+- `commands`: non-interactive, one shell line each, written to run from the repository root with
+  `sh -lc`. Use only commands you have reason to believe exist (from the spec's Verification section,
+  the build files or what you ran). A person may run them in the run's sandbox.
+- `evidence`: short lines on what was run or checked and the result, e.g. "FooTest: 4 of 4 passed".
+- `notes`: non-blocking remarks. Notes never appear as blockers, and blockers are never repeated in
+  notes.
+
+On `APPROVE` give the `headline` and optionally `evidence` and `notes`, never blockers.

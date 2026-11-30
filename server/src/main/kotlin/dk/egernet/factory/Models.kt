@@ -217,6 +217,10 @@ data class ReleaseIssueDto(
     val updateRounds: Int = 0,
     val maxUpdateRounds: Int = 0,
     val updateSummary: String? = null,
+    /** Open blockers of the linked run's structured escalation while it needs a human; null otherwise or without blockers. */
+    val openBlockers: Int? = null,
+    /** How many screenshots the linked run's reviewers attached; the release page links to them (docs/ARCHITECTURE.md §10). */
+    val screenshots: Int = 0,
 )
 
 /**
@@ -439,8 +443,86 @@ data class AgentSessionDto(
     val live: Boolean,
 )
 
+/**
+ * A reviewer's finding (docs/ARCHITECTURE.md §6 "Verdicts"). [detail] is always set: the free text of the old format,
+ * or composed from the structured parts ([problem], [impact], [reproduce], [fix]). [previous]: the 1-based number of
+ * the same finding in the role's previous verdict, as the reviewer reported it. [diffAnchor]: `diff-<sha256(file)>`,
+ * set by the server for a finding with a [file].
+ */
 @Serializable
-data class FindingDto(val severity: String, val file: String?, val detail: String)
+data class FindingDto(
+    val severity: String, val file: String?, val detail: String,
+    val line: Int? = null, val endLine: Int? = null,
+    val problem: String? = null, val impact: String? = null, val reproduce: List<String> = emptyList(), val fix: String? = null,
+    val previous: Int? = null, val diffAnchor: String? = null,
+)
+
+/** What a structured verdict says besides its summary and findings: stored in `stages.details`. */
+@Serializable
+data class StageDetailsDto(
+    val headline: String? = null, val checked: List<String> = emptyList(),
+    val blockers: List<EscalationBlockerDto> = emptyList(), val evidence: List<String> = emptyList(), val notes: List<String> = emptyList(),
+)
+
+/** A blocker as the approver wrote it (docs/ARCHITECTURE.md §6 "Escalation blockers"). */
+@Serializable
+data class EscalationBlockerDto(
+    val title: String, val why: String? = null, val resolve: String? = null, val commands: List<String> = emptyList(),
+    val decision: Boolean = false,
+)
+
+/** [RunBlockerDto.state]. */
+object BlockerState {
+    const val OPEN = "open"
+    const val RESOLVED = "resolved"
+    const val CONFIRMED = "confirmed"
+}
+
+/** [BlockerCheckDto.state]. */
+object BlockerCheckState {
+    const val RUNNING = "running"
+    const val PASSED = "passed"
+    const val FAILED = "failed"
+    const val ERROR = "error"
+    const val STOPPED = "stopped"
+}
+
+/** One command of a blocker check; [output] is the last 4000 characters of the tail the sandbox returned. */
+@Serializable
+data class BlockerCheckResultDto(
+    val command: String, val exitCode: Int? = null, val timedOut: Boolean = false, val durationMs: Long = 0,
+    val output: String = "", val truncated: Boolean = false,
+)
+
+/** The latest "Run in sandbox" of a blocker. [message]: why it could not run, or was stopped. */
+@Serializable
+data class BlockerCheckDto(
+    val state: String, val by: String, val startedAt: String, val endedAt: String? = null, val message: String? = null,
+    val results: List<BlockerCheckResultDto> = emptyList(),
+)
+
+/** A blocker of a run's escalation with the owner's progress on it. [note]: the owner's note, or the decision text. */
+@Serializable
+data class RunBlockerDto(
+    val title: String, val why: String? = null, val resolve: String? = null, val commands: List<String> = emptyList(),
+    val decision: Boolean = false,
+    val state: String = BlockerState.OPEN, val note: String? = null, val by: String? = null, val at: String? = null,
+    val check: BlockerCheckDto? = null,
+)
+
+/** A structured escalation of the approver (docs/ARCHITECTURE.md §6 "Escalation blockers"), kept after the run ends. */
+@Serializable
+data class RunEscalationDto(
+    val headline: String, val evidence: List<String> = emptyList(), val notes: List<String> = emptyList(),
+    val blockers: List<RunBlockerDto> = emptyList(),
+) {
+    /** The number of blockers still open. */
+    val openCount: Int get() = blockers.count { it.state == BlockerState.OPEN }
+}
+
+/** `PUT /api/runs/{id}/blockers/{n}`: `resolved` (with an optional note, or the decision text) or `open`. */
+@Serializable
+data class BlockerReq(val state: String, val note: String? = null)
 
 @Serializable
 data class StageDto(
@@ -453,6 +535,13 @@ data class StageDto(
     val images: List<GeneratedImageDto> = emptyList(),
     /** A warning the server recorded on the stage, e.g. "UI change reviewed without screenshots: …"; null: none. */
     val warning: String? = null,
+    /** A structured verdict's one-sentence headline; null for the old format. */
+    val headline: String? = null,
+    /** Reviewers: what was verified and found fine. */
+    val checked: List<String> = emptyList(),
+    /** The approver: what was run or checked, and non-blocking remarks. */
+    val evidence: List<String> = emptyList(),
+    val notes: List<String> = emptyList(),
 )
 
 /** A warning on a run: the stage warnings of one [round], by the [roles] that carry it (docs/ARCHITECTURE.md §6 "Screenshots"). */
@@ -464,6 +553,10 @@ data class RunWarningDto(val round: Int, val roles: List<String>, val text: Stri
 data class ScreenshotDto(
     val id: String, val caption: String, val mediaType: String, val size: Long, val width: Int, val height: Int,
     val createdAt: String,
+    /** One side of a before/after pair (docs/ARCHITECTURE.md §6 "Screenshots"): the pair id (scoped to run and role) and `before` or `after`. */
+    val pair: String? = null, val side: String? = null,
+    /** Where a paired screenshot was taken, decided by the server: the full commit sha and the ref name (target branch or run branch). */
+    val commit: String? = null, val ref: String? = null,
 )
 
 @Serializable
@@ -530,6 +623,8 @@ data class RunDto(
     val partialSetBy: String? = null,
     /** The spec's Delivery plan; null when the spec has none. Untrusted text from the agent: render as plain text. */
     val delivery: RunDeliveryDto? = null,
+    /** The approver's structured escalation with the owner's progress on its blockers; null without one. */
+    val escalation: RunEscalationDto? = null,
     /** The project files the run had (docs/ARCHITECTURE.md §5 "Project files"); null for runs from before project files. */
     val projectFiles: RunProjectFilesDto? = null,
 )
@@ -773,6 +868,12 @@ data class RunSandboxDto(
     val commands: List<RunSandboxCommandDto> = emptyList(),
     /** How many commands the builder started in the build sandbox (all of them, also those not in [commands]). */
     val commandCount: Int = 0,
+    /**
+     * The commit the definition was read from: the definition ref resolved in the owner's clone when this decision was
+     * made, and what a prepared image's tree is exported from (docs/ARCHITECTURE.md §5). Null for `disabled`, when the
+     * ref could not be resolved, and for older runs.
+     */
+    val definitionCommit: String? = null,
 )
 
 /**

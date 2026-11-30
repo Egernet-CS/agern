@@ -460,6 +460,11 @@ export function ReleasePage() {
                     {started && (i.state === 'held' || i.state === 'skipped' || i.state === 'waiting') && i.note && (
                       <span className="ro-note small">{i.note}</span>
                     )}
+                    {started && i.state === 'held' && i.openBlockers != null && (
+                      <span className={`ro-note ro-blockers small ${i.openBlockers > 0 ? 'ro-blockers--open' : ''}`}>
+                        {i.openBlockers === 0 ? 'all blockers resolved' : `${i.openBlockers} open blocker${i.openBlockers === 1 ? '' : 's'}`}
+                      </span>
+                    )}
                     {started && i.state === 'waiting' && i.retryMode && (
                       <span className="ro-note small">
                         {i.retryMode === 'update'
@@ -482,6 +487,11 @@ export function ReleasePage() {
                   {i.runId && (
                     <Link to={`/p/${repo}/runs/${i.runId}`} className="ro-run small" aria-label={`run of #${i.number}`}>
                       run
+                    </Link>
+                  )}
+                  {i.runId && (i.screenshots ?? 0) > 0 && (
+                    <Link to={`/p/${repo}/runs/${i.runId}#screenshots`} className="ro-run small" aria-label={`screenshots of #${i.number}`}>
+                      screenshots
                     </Link>
                   )}
                   {started && issueWaitNote(i, now) && <span className="ro-note ro-wait small">{issueWaitNote(i, now)}</span>}

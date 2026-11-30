@@ -108,7 +108,7 @@ data class GhIssue(
 )
 
 @Serializable
-data class GhComment(val user: GhLogin? = null, val body: String? = null, @SerialName("created_at") val createdAt: String = "")
+data class GhComment(val user: GhLogin? = null, val body: String? = null, @SerialName("created_at") val createdAt: String = "", val id: Long = 0)
 
 @Serializable data class GhPull(val number: Int, @SerialName("html_url") val htmlUrl: String, val state: String = "open")
 
@@ -448,6 +448,17 @@ interface GitHubClient {
     fun listComments(org: String, repo: String, number: Int): List<GhComment>
     fun createIssue(org: String, repo: String, title: String, body: String, labels: List<String>): GhIssue
     fun comment(org: String, repo: String, number: Int, body: String)
+    /** Comments on issue or pull request [number] and returns the new comment's id. */
+    fun createComment(org: String, repo: String, number: Int, body: String): Long
+    /** Replaces the body of comment [commentId]; a deleted comment surfaces as [GitHubException] with status 404. */
+    fun updateComment(org: String, repo: String, commentId: Long, body: String)
+    /**
+     * Writes [files] (path → bytes) in one commit to [branch] through the Git Data API and returns the commit's sha. The
+     * branch is created as a root commit when it does not exist; otherwise the commit has its tip as parent and its tree
+     * as base, and the branch moves by fast-forward only. A rejected move is retried from the new tip, at most 3 times.
+     * Never touches another branch (docs/ARCHITECTURE.md §6 "Screenshots").
+     */
+    fun uploadFiles(org: String, repo: String, branch: String, files: Map<String, ByteArray>, message: String): String
     fun addLabels(org: String, repo: String, number: Int, labels: List<String>)
     fun removeLabel(org: String, repo: String, number: Int, label: String)
     fun closeIssue(org: String, repo: String, number: Int)
@@ -556,6 +567,8 @@ interface GitHub {
     fun client(token: String): GitHubClient
     /** Clone URL for a repo (no credentials in it; auth is injected via environment). */
     fun cloneUrl(org: String, repo: String): String
+    /** The web address that serves the raw bytes of [path] at commit [sha] (for images in comments). */
+    fun blobUrl(org: String, repo: String, sha: String, path: String): String
     val isFake: Boolean get() = false
 }
 
@@ -572,6 +585,7 @@ class HttpGitHub(
 
     override fun client(token: String): GitHubClient = Client(token)
     override fun cloneUrl(org: String, repo: String) = "$webUrl/$org/$repo.git"
+    override fun blobUrl(org: String, repo: String, sha: String, path: String) = "$webUrl/$org/$repo/blob/$sha/$path?raw=true"
 
     private inner class Client(private val token: String) : GitHubClient {
         /** The token's fingerprint for the rate-limit observations; the token itself never reaches [health]. */
@@ -694,6 +708,56 @@ class HttpGitHub(
 
         override fun comment(org: String, repo: String, number: Int, body: String) {
             ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/issues/$number/comments", buildJsonObject { put("body", body) }), "comment")
+        }
+
+        override fun createComment(org: String, repo: String, number: Int, body: String): Long {
+            val r = ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/issues/$number/comments", buildJsonObject { put("body", body) }), "comment")
+            return shaOf(r, "id")?.toLongOrNull() ?: throw GitHubException(502, "GitHub comment returned no id")
+        }
+
+        override fun updateComment(org: String, repo: String, commentId: Long, body: String) {
+            ok(send("PATCH", "/repos/${enc(org)}/${enc(repo)}/issues/comments/$commentId", buildJsonObject { put("body", body) }), "update comment")
+        }
+
+        override fun uploadFiles(org: String, repo: String, branch: String, files: Map<String, ByteArray>, message: String): String {
+            require(files.isNotEmpty()) { "No file to upload" }
+            val base = "/repos/${enc(org)}/${enc(repo)}/git"
+            // The blobs do not depend on the tip: created once, reused by every attempt.
+            val blobs = files.mapValues { (_, bytes) ->
+                shaOf(ok(send("POST", "$base/blobs", buildJsonObject {
+                    put("content", java.util.Base64.getEncoder().encodeToString(bytes)); put("encoding", "base64")
+                }), "create blob"), "sha") ?: throw GitHubException(502, "GitHub create blob returned no sha")
+            }
+            var last: GitHubException? = null
+            repeat(3) {
+                val tip = branchSha(org, repo, branch)
+                val parentTree = tip?.let {
+                    shaOf(ok(send("GET", "$base/commits/${enc(it)}"), "GET commit"), "tree", "sha")
+                        ?: throw GitHubException(502, "GitHub GET commit returned no tree")
+                }
+                val tree = shaOf(ok(send("POST", "$base/trees", buildJsonObject {
+                    parentTree?.let { put("base_tree", it) }
+                    putJsonArray("tree") {
+                        for ((path, sha) in blobs) {
+                            add(buildJsonObject { put("path", path); put("mode", "100644"); put("type", "blob"); put("sha", sha) })
+                        }
+                    }
+                }), "create tree"), "sha") ?: throw GitHubException(502, "GitHub create tree returned no sha")
+                val commit = shaOf(ok(send("POST", "$base/commits", buildJsonObject {
+                    put("message", message)
+                    put("tree", tree)
+                    putJsonArray("parents") { tip?.let { add(it) } }
+                }), "create commit"), "sha") ?: throw GitHubException(502, "GitHub create commit returned no sha")
+                try {
+                    if (tip == null) createBranch(org, repo, branch, commit) else forceUpdateBranch(org, repo, branch, commit, force = false)
+                    return commit
+                } catch (e: GitHubException) {
+                    // 422: the branch was created or moved meanwhile; try again from its new tip.
+                    if (e.status != 422) throw e
+                    last = e
+                }
+            }
+            throw last ?: GitHubException(409, "GitHub update branch failed")
         }
 
         override fun addLabels(org: String, repo: String, number: Int, labels: List<String>) {

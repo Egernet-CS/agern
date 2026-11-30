@@ -133,6 +133,16 @@ class FakeGitHub(private val org: String) : GitHub {
 
     /** Clone URLs by repository instead of `fake://…` (a test with real remotes: local bare repositories). */
     val cloneUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val commentIds = java.util.concurrent.atomic.AtomicLong(1000)
+    /** Files written by [GitHubClient.uploadFiles], by `"<repo>:<branch>"` and path. */
+    val uploads = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, ByteArray>>()
+    /** Makes [GitHubClient.uploadFiles] fail (403). */
+    @Volatile var failUpload = false
+
+    /** Deletes comment [id] of [repo], as a person could on GitHub; true when it existed. */
+    fun deleteComment(repo: String, id: Long): Boolean = synchronized(this) {
+        repos[repo]?.comments?.values?.any { l -> l.removeIf { it.id == id } } == true
+    }
 
     /**
      * Gitlinks (submodule pointers) per `"<repo>:<branch>"`, by path: what [Client.gitlinkAt] answers. A branch starts
@@ -358,6 +368,7 @@ class FakeGitHub(private val org: String) : GitHub {
 
     override val isFake = true
     override fun cloneUrl(org: String, repo: String) = cloneUrls[repo] ?: "fake://$org/$repo"
+    override fun blobUrl(org: String, repo: String, sha: String, path: String) = "https://github.com/$org/$repo/blob/$sha/$path?raw=true"
 
     fun addRepo(
         name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null, isTemplate: Boolean = false,
@@ -638,14 +649,40 @@ class FakeGitHub(private val org: String) : GitHub {
             return addIssue(repo, title, body, labels, login)
         }
 
-        override fun comment(org: String, repo: String, number: Int, body: String) = synchronized(this@FakeGitHub) {
+        override fun comment(org: String, repo: String, number: Int, body: String) {
+            createComment(org, repo, number, body)
+        }
+
+        override fun createComment(org: String, repo: String, number: Int, body: String): Long = synchronized(this@FakeGitHub) {
             outage()
             val r = repo(org, repo)
-            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString())
+            val id = commentIds.incrementAndGet()
+            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id)
             r.issues.replaceAll { if (it.number == number) it.copy(comments = it.comments + 1) else it }
             actions += "comment $repo#$number ${body.lineSequence().first()}"
+            id
+        }
+
+        override fun updateComment(org: String, repo: String, commentId: Long, body: String) = synchronized(this@FakeGitHub) {
+            outage()
+            val r = repo(org, repo)
+            val list = r.comments.values.firstOrNull { l -> l.any { it.id == commentId } }
+                ?: throw failure(404, "update comment", "GitHub update comment failed: 404 Not Found")
+            list.replaceAll { if (it.id == commentId) it.copy(body = body) else it }
+            actions += "edit-comment $repo $commentId"
             Unit
         }
+
+        override fun uploadFiles(org: String, repo: String, branch: String, files: Map<String, ByteArray>, message: String): String =
+            synchronized(this@FakeGitHub) {
+                outage()
+                repo(org, repo)
+                require(files.isNotEmpty()) { "No file to upload" }
+                if (failUpload) throw failure(403, "create blob", "Resource not accessible by personal access token")
+                uploads.getOrPut("$repo:$branch") { mutableMapOf() }.putAll(files)
+                actions += "upload $repo $branch ${files.size} file(s)"
+                "sha-upload-${actions.count { it.startsWith("upload ") }}"
+            }
 
         override fun addLabels(org: String, repo: String, number: Int, labels: List<String>) = synchronized(this@FakeGitHub) {
             outage()

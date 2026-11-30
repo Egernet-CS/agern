@@ -201,7 +201,8 @@ class Services(
         ?: dk.egernet.factory.pipeline.ReleaseModePolicy { repo -> projectSettings.get(repo).mergePolicy == MergePolicy.AUTOMATIC }
     val orchestrator = Orchestrator(cfg, runs, users, access, agents, workspaces, settings, prompts, bus, scope, preferences, sandboxes, screenshotStore,
         sessions, events, images, workspaceDefs, releaseStore, projectSettings, clock, sandboxVms, projectFiles, projectBranches)
-    val screenshots = dk.egernet.factory.agent.Screenshots(cfg, screenshotStore, runs, workspaces, publishRun = { orchestrator.publish(it) })
+    val screenshots = dk.egernet.factory.agent.Screenshots(cfg, screenshotStore, runs, workspaces, publishRun = { orchestrator.publish(it) },
+        refs = { orchestrator.reviewRefs(it) })
     val releaseLocks = dk.egernet.factory.pipeline.ReleaseLocks()
     val releaseMerger = dk.egernet.factory.pipeline.ReleaseMerger(
         cfg, releaseStore, users, access, workspaces, bus, releaseLocks, scope, modePolicy, clock,
@@ -267,7 +268,8 @@ class Services(
         // then those worktrees, then the releases (which may start new runs). Bounded, so a hanging Podman cannot keep
         // the server from starting; what is left is removed by the next start or `agern sandbox prune`.
         if (sandboxes.enabled) {
-            runCatching { runBlocking { withTimeoutOrNull(120_000) { sandboxes.reapOrphans() } } }
+            // Then the prepared images of an older key format (made before definitions were pinned to a commit): never forced.
+            runCatching { runBlocking { withTimeoutOrNull(120_000) { sandboxes.reapOrphans(); sandboxes.discardOutdatedPrepared() } } }
                 .onFailure { LoggerFactory.getLogger("dk.egernet.factory").warn("Reaping sandboxes failed: {}", it.message) }
         }
         // Worktrees of runs that have ended (including the ones just failed); needs_human runs keep theirs.

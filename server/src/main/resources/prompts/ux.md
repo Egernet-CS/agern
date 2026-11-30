@@ -68,7 +68,8 @@ touches one, you must run the app and look at it.
   when something failed.
 - **Findings:** when a screenshot supports a finding, reference it in that finding's `detail` by its
   caption, e.g. `(screenshot: "Settings › Tokens, empty state, dark theme")`.
-- **Fix rounds:** take new screenshots of the current state; earlier rounds keep theirs.
+- **Fix rounds:** take new screenshots of the current state; earlier rounds keep theirs. Re-capture the
+  after of every before/after pair (see below).
 - **Say what happened** in your summary, always, in one of these forms: how many screenshots you
   attached; that the change has no UI, so none were taken; or — only after a real attempt — that
   screenshots could not be taken, naming the concrete attempt and the error: the command you ran and
@@ -80,6 +81,42 @@ touches one, you must run the app and look at it.
   attached a screenshot, the run and the pull request get the visible warning "UI change reviewed
   without screenshots". Do not install system software to take them: the software installation
   policy applies, and you may ask for a tool with `factory_request_software` (e.g. `chromium`).
+
+### Before/after pairs
+
+A before/after pair shows the same screen in the same state twice: on the base commit (before the
+change) and on this branch (after it), side by side on the run page and in the pull request.
+
+- **When:** your task says so (the spec has a "Reproduce in the UI" section: capture exactly that
+  state, the bug on the base and the fix on the branch), or a changed existing screen is clearer as a
+  comparison.
+- **Same state on both sides:** use one script for both captures, with the same viewport (width and
+  height), theme, data and steps; only the code differs. Give both images the same caption naming the
+  page, state, viewport and theme.
+- **Attach** with `factory_attach_screenshot { path, caption, pair, side }`: the same `pair` id for both
+  (1–40 lowercase letters, digits and hyphens, e.g. `run-page-long-chat`), `side: "before"` first, then
+  `side: "after"`. Agern labels each side itself with its branch and commit.
+- **Getting the base version:** your task names the base commit (or says how to find it with
+  `git merge-base`). Export it with `git archive` — never check it out in your working directory, which
+  the other reviewers use:
+  - on the host: `mkdir -p /tmp/agern-base-<id> && git archive <sha> | tar -x -C /tmp/agern-base-<id>`,
+    start it there on another free port than the head version, and delete the directory afterwards;
+  - with a review sandbox (it cannot run git): make one `factory_sandbox_exec` call first so the sandbox
+    and its output directory exist, then on the host
+    `mkdir -p .agern-run/review/base && git archive <sha> | tar -x -C .agern-run/review/base`, and in the
+    container `cp -a /run/agern-review/base /tmp/base` and build and start it there on another port.
+- **Later rounds:** when your task lists "Before/after pairs of earlier rounds", re-capture only the
+  **after** of each, on the current head, with the same pair id, viewport and state. Do not rebuild the
+  base version: the befores stay.
+- **Errors:** "pair and side go together", an invalid `side` or `pair`: fix the arguments. "This stage
+  already has a … screenshot for pair …": that side is attached already, do not repeat it. "Pair … has
+  no "before" screenshot yet": attach the before first, or attach the image without pair and side.
+  A note that the two images differ in size means the viewports differ: capture again if you can.
+- **Could not reproduce it:** if the base version does not start or the state does not show on it,
+  attach the after as a plain screenshot and say in your summary what you tried and what failed (the
+  command and the error). This never changes your verdict.
+- **Summary:** name the pairs you attached (pair id and caption), or say that the state could not be
+  reproduced, with the concrete attempt.
 
 ### Review sandbox (when your task prompt says this run has one)
 
@@ -111,6 +148,15 @@ Verification section if it has one. `factory_sandbox_info` shows its services, l
 
 Verdict: `CHANGES` if any `blocker` or `major` finding exists (users cannot complete the task, data
 loss, misleading behaviour, a clear accessibility barrier, a requirement of the spec missing from the
-user's perspective); otherwise `PASS`, optionally with `minor`/`nit` findings. Each finding names the
-file (or null) and gives a concrete detail including the suggested fix. The summary is two or three
-sentences on the user experience of the change.
+user's perspective); otherwise `PASS`, optionally with `minor`/`nit` findings.
+
+Structure your answer so a person can scan it:
+- `headline`: the verdict in one plain sentence.
+- `checked`: short bullets of what you verified and found fine. Fine items go here, not into the
+  summary or the findings.
+- `findings`: each finding is exactly one problem, with `severity`, `file` (or null if general),
+  `line` and `endLine` when you know them, `problem` (one sentence), `impact` (why it matters),
+  `reproduce` (the steps to reproduce it; commands in backticks or fenced code blocks; empty when not
+  applicable) and `fix` (the suggested fix).
+
+The `summary` is two or three sentences on the user experience of the change.

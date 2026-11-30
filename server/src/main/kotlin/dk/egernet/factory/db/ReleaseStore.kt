@@ -43,6 +43,10 @@ data class ReleaseIssueRecord(
     val runWait: RunWait? = null, val runStatus: String? = null,
     /** From [runId]: whether "Update and merge" can start now, its update rounds and limit, the latest update's summary. */
     val updateAvailable: Boolean = false, val updateRounds: Int = 0, val maxUpdateRounds: Int = 0, val updateSummary: String? = null,
+    /** Open blockers of [runId]'s structured escalation while it needs a human; null otherwise or without blockers. */
+    val openBlockers: Int? = null,
+    /** How many screenshots [runId]'s reviewers attached (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    val screenshots: Int = 0,
 )
 
 /**
@@ -280,7 +284,7 @@ data class ReleaseRecord(
                 it.number, it.title, it.kind, it.state, it.runId?.toString(), it.note, it.prNumber, it.prUrl, it.retryMode, it.targetRepo, it.targetDir,
                 waiting = it.runWait?.takeIf { _ -> it.state == ReleaseIssueState.RUNNING && it.runStatus in WAITABLE_STATUSES }?.toDto(),
                 updateAvailable = it.updateAvailable, updateRounds = it.updateRounds, maxUpdateRounds = it.maxUpdateRounds,
-                updateSummary = it.updateSummary,
+                updateSummary = it.updateSummary, openBlockers = it.openBlockers, screenshots = it.screenshots,
             )
         },
         owner = if (ownerId != null && ownerUsername != null) OwnerDto(ownerUsername, ownerDisplayName ?: ownerUsername) else null,
@@ -457,6 +461,9 @@ class ReleaseStore(private val db: Db) {
             rs.getInt("run_update_rounds"), rs.getInt("run_max_update_rounds"),
         ),
         updateRounds = rs.getInt("run_update_rounds"), maxUpdateRounds = rs.getInt("run_max_update_rounds"),
+        openBlockers = rs.getString("run_escalation")?.takeIf { rs.getString("run_status") == RunStatus.NEEDS_HUMAN }
+            ?.let { decodeEscalation(it) }?.takeIf { it.blockers.isNotEmpty() }?.openCount,
+        screenshots = rs.getInt("run_screenshots"),
     )
 
     private fun issuesOf(ids: List<UUID>): Map<UUID, List<ReleaseIssueRecord>> {
@@ -465,7 +472,8 @@ class ReleaseStore(private val db: Db) {
             "SELECT ri.release_id, ri.issue_number, ri.issue_title, ri.issue_kind, ri.state, ri.run_id, ri.note, ri.retry_mode, ru.pr_number, ru.pr_url, " +
                 "ru.target_repo, ru.target_dir, ru.status AS run_status, ru.wait_reason, ru.wait_since, ru.wait_next_at, ru.wait_attempts, ru.wait_detail, " +
                 "ru.failure_kind AS run_failure_kind, ru.branch AS run_branch, COALESCE(ru.update_rounds, 0) AS run_update_rounds, " +
-                "COALESCE(ru.max_update_rounds, 0) AS run_max_update_rounds " +
+                "COALESCE(ru.max_update_rounds, 0) AS run_max_update_rounds, ru.escalation::text AS run_escalation, " +
+                "(SELECT count(*) FROM stage_screenshots ss WHERE ss.run_id = ri.run_id) AS run_screenshots " +
                 "FROM release_issues ri LEFT JOIN runs ru ON ru.id = ri.run_id WHERE ri.release_id IN (" +
                 ids.joinToString(",") { "?" } + ") ORDER BY ri.position, ri.added_at",
             *ids.toTypedArray(),

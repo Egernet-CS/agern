@@ -14,6 +14,16 @@ import dk.egernet.factory.security.Tokens
 const val SANDBOX_FILE = ".agern/sandbox.yml"
 
 /**
+ * Where a run's sandbox definitions come from (docs/ARCHITECTURE.md §5 "The run's decision"): [commit] of the clone at
+ * [repoDir] (the owner's clone, or the target member's; never a run's worktree), resolved from [ref] once, when the
+ * sandbox decision is made. [ref] is only for messages. [commit] null means the resolution failed and [error] says why.
+ */
+data class DefinitionSource(val repoDir: java.nio.file.Path, val ref: String, val commit: String?, val error: String? = null) {
+    /** The reason of the `invalid` decision when [commit] could not be resolved. */
+    val unresolvedReason: String get() = "Could not resolve $ref to a commit: ${error ?: "unknown error"}"
+}
+
+/**
  * How the server learns that a sidecar accepts connections: [command] is run with `sh -c` inside the service's
  * container (e.g. `pg_isready -h 127.0.0.1`) until it exits 0, for at most [timeoutSeconds].
  */

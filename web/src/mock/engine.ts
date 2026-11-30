@@ -22,7 +22,11 @@ import type {
   RetryMode,
   RetryOptions,
   Run,
+  RunEscalation,
+  BlockerCheck,
+  Finding,
   RunUpdate,
+  Screenshot,
   PendingSandbox,
   PreparedImage,
   RunSandbox,
@@ -783,7 +787,57 @@ type Plan = {
   refuseMerge?: 'migration' | 'conflict';
   /** `build: host` projects: the commands the first builder round runs in the sandbox (default: the service-dependent tests). */
   hostSandboxCommands?: string[];
+  /** A structured `ESCALATE` (docs/ARCHITECTURE.md §6 "Escalation blockers"); without it an escalation is the old format. */
+  escalation?: PlanEscalation;
+  /** Structured reviewer verdicts by role, indexed by round (they replace `changes` for that role and round). */
+  structured?: Partial<Record<StageRole, (StructuredReview | undefined)[]>>;
+  /**
+   * A UI bug with a "Reproduce in the UI" section: the ux reviewer attaches a before/after pair with this id and caption
+   * (before and after in the build round, a new after in each fix round), besides its plain screenshots.
+   */
+  pair?: { id: string; caption: string };
 };
+
+/** What the approver of a structured escalation says besides its summary. */
+export type PlanEscalation = {
+  headline: string;
+  blockers: { title: string; why?: string; resolve?: string; commands?: string[]; decision?: boolean }[];
+  evidence: string[];
+  notes: string[];
+};
+
+/** A reviewer's structured verdict in one round; its findings get their diff anchors when it is played. */
+export type StructuredReview = {
+  verdict: 'PASS' | 'CHANGES';
+  headline: string;
+  summary: string;
+  checked: string[];
+  findings: Finding[];
+};
+
+/**
+ * The mock's stand-in for the server's `diff-<sha256(path)>` anchor: 64 hex characters from FNV-1a over the path (the
+ * browser has no synchronous SHA-256). The link still opens the pull request's files.
+ */
+export function mockDiffAnchor(path: string): string {
+  let out = '';
+  for (let k = 0; k < 8; k++) {
+    let h = (0x811c9dc5 ^ Math.imul(k + 1, 0x9e3779b1)) >>> 0;
+    for (const ch of `${k}:${path}`) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+    out += h.toString(16).padStart(8, '0');
+  }
+  return `diff-${out}`;
+}
+
+/** Like the server: the `detail` of a structured finding, composed from its parts. */
+function composeDetail(f: Finding): string {
+  const parts: string[] = [];
+  if (f.problem) parts.push(f.problem);
+  if (f.impact) parts.push(`**Why it matters:** ${f.impact}`);
+  if (f.reproduce?.length) parts.push(`**How to reproduce:**\n${f.reproduce.map((x, i) => `${i + 1}. ${x}`).join('\n')}`);
+  if (f.fix) parts.push(`**Suggested fix:** ${f.fix}`);
+  return parts.join('\n\n');
+}
 
 /** Like the backend's warning (docs/ARCHITECTURE.md §6 "Screenshots") for the mock diff of a UI change. */
 const UI_WARNING =
@@ -813,9 +867,21 @@ const screenshotCaptions: Record<string, (round: number) => string[]> = {
     : ['Cart drawer at 375 px width after the fix, light theme'],
 };
 
-function attachScreenshot(r: Run, stage: Stage, caption: string, ts: string) {
-  stage.screenshots.push({ id: uid(), caption, mediaType: 'image/svg+xml', size: 2400, width: 320, height: 200, createdAt: ts });
+function attachScreenshot(r: Run, stage: Stage, caption: string, ts: string, paired?: Pick<Screenshot, 'pair' | 'side' | 'commit' | 'ref'>) {
+  stage.screenshots.push({ id: uid(), caption, mediaType: 'image/svg+xml', size: 2400, width: 320, height: 200, createdAt: ts, ...paired });
   touchRun(r, ts);
+}
+
+/** The merge base the mock labels every "before" of a run with (one per run, like the server's merge base). */
+const baseShas = new Map<string, string>();
+
+/** Like the backend: the before (round 0 only) and the after of the plan's pair, labelled with branch and commit. */
+function attachPair(r: Run, stage: Stage, pair: { id: string; caption: string }, ts: string) {
+  if (!baseShas.has(r.id)) baseShas.set(r.id, fakeSha());
+  if (stage.round === 0) {
+    attachScreenshot(r, stage, pair.caption, ts, { pair: pair.id, side: 'before', ref: r.baseBranch ?? 'main', commit: baseShas.get(r.id) });
+  }
+  attachScreenshot(r, stage, pair.caption, ts, { pair: pair.id, side: 'after', ref: r.branch, commit: fakeSha() });
 }
 
 function findRun(idOrPrefix: string) {
@@ -924,15 +990,22 @@ function runStage(r: Run, role: StageRole, round: number, plan: Plan, startMs: n
     summary = plan.approver === 'APPROVE'
       ? 'All reviewers pass; merging.\n\n- **Security:** cart ownership is checked in `CartRoutes.kt`.\n- **Code:** quantity handling now lives in `mergeQuantities()`.\n- **Tests:** `./gradlew build` is green.'
       : 'New payment-provider dependency not covered by the spec. A human should confirm.';
+    if (plan.approver === 'ESCALATE' && plan.escalation) {
+      Object.assign(stage, { headline: plan.escalation.headline, evidence: plan.escalation.evidence, notes: plan.escalation.notes });
+    }
   } else {
     const ch = round === 0 ? plan.changes[role] : undefined;
-    verdict = ch ? 'CHANGES' : 'PASS';
-    summary = ch ? `${ch.length} issue${ch.length > 1 ? 's' : ''} to fix before this can merge.` : passSummary[role];
-    findings = ch
-      ? ch.map((d, i) => ({ severity: i === 0 ? (role === 'security' ? 'high' : 'medium') : 'low', file: role === 'security' ? 'src/main/kotlin/shop/cart/CartRoutes.kt' : 'src/main/kotlin/shop/cart/CartService.kt', detail: d }))
-      : role === 'ux'
-        ? [{ severity: 'info', file: null, detail: 'Consider a toast when carts are merged on login.' }]
-        : [];
+    const sr = plan.structured?.[role]?.[round];
+    verdict = sr ? sr.verdict : ch ? 'CHANGES' : 'PASS';
+    summary = sr ? sr.summary : ch ? `${ch.length} issue${ch.length > 1 ? 's' : ''} to fix before this can merge.` : passSummary[role];
+    findings = sr
+      ? sr.findings.map((f) => ({ ...f, detail: f.detail || composeDetail(f), diffAnchor: f.file ? mockDiffAnchor(f.file) : null }))
+      : ch
+        ? ch.map((d, i) => ({ severity: i === 0 ? 'major' : 'minor', file: role === 'security' ? 'src/main/kotlin/shop/cart/CartRoutes.kt' : 'src/main/kotlin/shop/cart/CartService.kt', detail: d }))
+        : role === 'ux'
+          ? [{ severity: 'nit', file: null, detail: 'Consider a toast when carts are merged on login.' }]
+          : [];
+    if (sr) Object.assign(stage, { headline: sr.headline, checked: sr.checked });
     steps = reviewerScript(role, verdict, summary);
     // Like the backend: an approved run's ux reviewer starts the app in the read-only review sandbox.
     const reviewDef = r.sandbox?.state === 'approved' ? db.sandboxFiles.get(r.repo)?.definition : null;
@@ -946,6 +1019,14 @@ function runStage(r: Run, role: StageRole, round: number, plan: Plan, startMs: n
     if (plan.noScreenshots && (role === 'ux' || role === 'ui-design'))
       summary += " Screenshots could not be taken: `npm run dev -- --port 41234` failed with \"Cannot find module 'vite'\".";
     if (captions.length) summary += ` Attached ${captions.length} screenshot${captions.length > 1 ? 's' : ''}.`;
+    const pair = role === 'ux' ? plan.pair : undefined;
+    if (pair) {
+      summary += round === 0 ? ` Attached the before/after pair \`${pair.id}\`.` : ` Re-captured the after of pair \`${pair.id}\`.`;
+      if (!live) attachPair(r, stage, pair, iso(p.endMs));
+      else setTimeout(() => {
+        if (stage.status === 'running' && stage.sessionId === s.id) attachPair(r, stage, pair, iso(Date.now()));
+      }, reviewerMs[role] * 1500 * 0.2);
+    }
     captions.forEach((caption, i) => {
       if (!live) attachScreenshot(r, stage, caption, iso(p.endMs));
       // While the stage runs, one after the other, so the run page shows them arriving.
@@ -1022,11 +1103,14 @@ function pipeline(r: Run, plan: Plan, owner: User, startMs: number) {
       if (fail()) return;
       // Like the server: what the verdict does follows the policy stored on the run (ARCHITECTURE §6 "Merge policy").
       if (r.mergePolicy === 'github') {
+        r.escalation = stage.verdict === 'ESCALATE' && plan.escalation ? escalationFrom(plan.escalation) : null;
         r.error = null;
         setRunStatus(r, 'ready', iso(t2 + 1500));
         return;
       }
-      if (stage.verdict === 'ESCALATE') r.error = `The approver escalated: ${stage.summary}`;
+      // Like the server: a structured escalation is stored with every blocker open, and the error names its headline.
+      r.escalation = stage.verdict === 'ESCALATE' && plan.escalation ? escalationFrom(plan.escalation) : null;
+      if (stage.verdict === 'ESCALATE') r.error = `The approver escalated: ${r.escalation?.headline ?? stage.summary}`;
       else if (r.mergePolicy === 'owner_approves') {
         r.error = `The approver recommends merging: ${stage.summary} This project requires the run owner's approval before every merge.`;
       }
@@ -1106,6 +1190,7 @@ export function updateRun(r: Run, by: User, trigger: RunUpdate['trigger'] = 'own
   const adv = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
   if (adv && (adv.status === 'running' || adv.status === 'starting')) throw new MockError(409, 'agent_busy', 'The agent is still answering; wait for it or interrupt it');
   const kind = onDemand ? 'clean' : r.failureKind === 'migration_conflict' ? 'migration' : 'conflict';
+  stopBlockerChecks(r, "The run's sandbox was removed");
   const round = Math.max(...r.stages.map((x) => x.round)) + 1;
   const t = targetOf(r);
   r.updateRounds = (r.updateRounds ?? 0) + 1;
@@ -1125,6 +1210,8 @@ export function updateRun(r: Run, by: User, trigger: RunUpdate['trigger'] = 'own
   r.round = round;
   if (adv) setStatus(adv, 'idle', iso(Date.now()));
   for (const role of ['builder', ...reviewers, 'approver'] as StageRole[]) pendingStage(r, role, round);
+  // Like the server: the round's own approver decides again; the previous escalation no longer applies.
+  r.escalation = null;
   syncUpdateFields(r);
   // instantAt: a seeded round from the past, played at once.
   const plan: Plan = { changes: {}, approver: 'APPROVE', liveFrom: () => instantAt === undefined };
@@ -1583,6 +1670,157 @@ export function startRun(repo: string, issueNumber: number, owner: User, started
   return r;
 }
 
+// ---------------------------------------------------------------- escalation blockers (docs/ARCHITECTURE.md §6 "Escalation blockers")
+
+/** A structured escalation as the server stores it: every blocker open, no check yet. */
+function escalationFrom(e: PlanEscalation): RunEscalation {
+  return {
+    headline: e.headline, evidence: [...e.evidence], notes: [...e.notes],
+    blockers: e.blockers.map((b) => ({
+      title: b.title, why: b.why ?? null, resolve: b.resolve ?? null, commands: b.commands ?? [], decision: !!b.decision,
+      state: 'open', note: null, by: null, at: null, check: null,
+    })),
+  };
+}
+
+/** Like the server's `openBlockers` of a release issue: open blockers while its run needs a human; null otherwise. */
+/** The side of a mock screenshot of a before/after pair; null for a plain one or an unknown id. */
+export function screenshotSide(runId: string, id: string): 'before' | 'after' | null {
+  const run = db.runs.get(runId);
+  return run?.stages.flatMap((st) => st.screenshots).find((x) => x.id === id)?.side ?? null;
+}
+
+/** How many screenshots a run's reviewers attached (the release row links to them). */
+export const shotsOf = (run: Run): number => run.stages.reduce((n, st) => n + st.screenshots.length, 0);
+
+export function openBlockersOf(run: Run): number | null {
+  const b = run.escalation?.blockers;
+  if (run.status !== 'needs_human' || !b?.length) return null;
+  return b.filter((x) => x.state === 'open').length;
+}
+
+/** The release issue of [run] shows the current number of open blockers. */
+function syncReleaseBlockers(run: Run) {
+  const rel = run.releaseId ? db.releases.get(run.releaseId) : undefined;
+  const it = rel?.issues.find((i) => i.runId === run.id);
+  if (!rel || !it) return;
+  it.openBlockers = openBlockersOf(run);
+  touchRelease(rel);
+}
+
+/** A run's running check: the blocker it runs for, its timers and the command in flight. */
+const checkJobs = new Map<string, { n: number; timers: ReturnType<typeof setTimeout>[] }>();
+
+/** Like the server's common refusals of the blocker routes, in order (403, 409, 404); visibility is checked by the caller. */
+function requireBlocker(r: Run, by: User, n: number) {
+  if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can work on its blockers');
+  if (r.status !== 'needs_human') throw new MockError(409, 'run_not_waiting', `Run is ${r.status}; its blockers can only be worked on while it needs a human`);
+  const b = r.escalation?.blockers[n - 1];
+  if (!b || !Number.isInteger(n) || n < 1) throw new MockError(404, 'blocker_not_found', `Blocker ${n} not found`);
+  return b;
+}
+
+/** `PUT /api/runs/{id}/blockers/{n}`: resolve (a decision blocker: confirm with its text) or reopen. Never changes the check. */
+export function setBlocker(r: Run, by: User, n: number, state: string, note?: string): Run {
+  const b = requireBlocker(r, by, n);
+  if (state !== 'resolved' && state !== 'open') throw new MockError(400, 'bad_request', 'state must be resolved or open');
+  if (note != null && note.length > 2000) throw new MockError(400, 'bad_request', 'note is too long (at most 2000 characters)');
+  const text = note?.trim() || null;
+  const at = iso(Date.now());
+  if (state === 'open') Object.assign(b, { state: 'open', note: null, by: by.username, at });
+  else if (b.decision) {
+    if (!text) throw new MockError(422, 'decision_required', 'Write the decision to confirm this blocker');
+    Object.assign(b, { state: 'confirmed', note: text, by: by.username, at });
+  } else Object.assign(b, { state: 'resolved', note: text, by: by.username, at });
+  touchRun(r, at);
+  syncReleaseBlockers(r);
+  return r;
+}
+
+/** Like the sandbox tool: a command that contains `exit <n>` (n ≠ 0) or `false` fails. */
+function mockExit(command: string): number {
+  const m = /\bexit\s+(\d+)/.exec(command);
+  if (m && Number(m[1]) !== 0) return Number(m[1]);
+  return /\bfalse\b/.test(command) ? 1 : 0;
+}
+
+/** `POST /api/runs/{id}/blockers/{n}/check`: runs the blocker's commands one by one (simulated, ~600 ms each). */
+export function startBlockerCheck(r: Run, by: User, n: number): Run {
+  const b = requireBlocker(r, by, n);
+  if (!b.commands.length) throw new MockError(409, 'blocker_has_no_commands', 'This blocker has no commands to run');
+  if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'The changes from the conversation are being reviewed; continue when the reviews are in');
+  const adv = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
+  if (adv && (adv.status === 'running' || adv.status === 'starting' || db.players.has(adv.id))) throw new MockError(409, 'agent_busy', 'The agent is still answering; wait for it or interrupt it');
+  if (checkJobs.has(r.id) || r.escalation?.blockers.some((x) => x.check?.state === 'running'))
+    throw new MockError(409, 'check_running', 'The commands of a blocker are running in the sandbox; wait for them or stop them');
+  if (r.sandbox?.state !== 'approved') throw new MockError(409, 'sandbox_unavailable', `This run has no sandbox: ${r.sandbox?.reason ?? 'The run has no sandbox decision.'}`);
+  const now = Date.now();
+  const check: BlockerCheck = { state: 'running', by: by.username, startedAt: iso(now), endedAt: null, message: null, results: [] };
+  b.check = check;
+  const approver = [...r.stages].reverse().find((x) => x.role === 'approver' && x.sessionId);
+  const sid = approver?.sessionId ?? null;
+  // Like the server: a sandbox is created for the check and removed afterwards.
+  const image = r.sandbox.image ?? 'sandbox';
+  db.runningSandboxes.set(r.id, { createdAt: iso(now), builderSessionId: sid ?? '', containers: [{ platform: 'default', image, createdAt: iso(now), kind: 'build' }] });
+  feed({ type: 'sandboxes', runId: r.id, change: 'created' });
+  const job = { n, timers: [] as ReturnType<typeof setTimeout>[] };
+  checkJobs.set(r.id, job);
+  const finish = (state: BlockerCheck['state']) => {
+    checkJobs.delete(r.id);
+    Object.assign(check, { state, endedAt: iso(Date.now()) });
+    dropSandbox(r.id);
+    touchRun(r);
+  };
+  const step = (i: number) => {
+    if (i >= b.commands.length) return finish('passed');
+    job.timers.push(setTimeout(() => {
+      if (check.state !== 'running') return;
+      const command = b.commands[i];
+      const exitCode = mockExit(command);
+      const output = exitCode === 0 ? `ran: ${command}\n` : `ran: ${command}\nerror: the command failed with status ${exitCode}\n`;
+      const durationMs = 600;
+      check.results = [...check.results, { command, exitCode, timedOut: false, durationMs, output, truncated: false }];
+      if (r.sandbox) {
+        r.sandbox.commands = [...(r.sandbox.commands ?? []), { command: command.split('\n')[0].slice(0, 200), platform: null }].slice(0, 50);
+        r.sandbox.commandCount = (r.sandbox.commandCount ?? 0) + 1;
+      }
+      if (sid) {
+        emit(sid, 'system', {
+          level: exitCode === 0 ? 'info' : 'warn',
+          text: `Sandbox \`${command}\`: exit ${exitCode} in ${durationMs / 1000} s`,
+          sandbox: { kind: 'exec', command, exitCode, timedOut: false, durationMs, output, outputTruncated: false, platform: null },
+        }, iso(Date.now()));
+      }
+      if (exitCode !== 0) return finish('failed');
+      touchRun(r);
+      step(i + 1);
+    }, 600));
+  };
+  step(0);
+  touchRun(r, iso(now));
+  return r;
+}
+
+/** Ends run [r]'s running check `stopped` with [message] (Stop, approve, cancel, update); its sandbox is removed. */
+function stopBlockerChecks(r: Run, message: string) {
+  const job = checkJobs.get(r.id);
+  if (!job) return;
+  job.timers.forEach(clearTimeout);
+  checkJobs.delete(r.id);
+  const c = r.escalation?.blockers[job.n - 1]?.check;
+  if (c?.state === 'running') Object.assign(c, { state: 'stopped', endedAt: iso(Date.now()), message });
+  dropSandbox(r.id);
+  touchRun(r);
+}
+
+/** `DELETE /api/runs/{id}/blockers/{n}/check`: stops that blocker's running check. */
+export function stopBlockerCheck(r: Run, by: User, n: number): Run {
+  requireBlocker(r, by, n);
+  if (checkJobs.get(r.id)?.n !== n) throw new MockError(409, 'check_not_running', 'No check of this blocker is running');
+  stopBlockerChecks(r, `Stopped by ${by.username}`);
+  return r;
+}
+
 /**
  * The owner marks a `needs_human` run as a partial delivery or a complete one (docs/ARCHITECTURE.md §6 "Partial delivery").
  */
@@ -1616,6 +1854,7 @@ export function approveRun(r: Run, by: User, closeIssue?: boolean) {
   if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'Changes from the conversation are being reviewed; wait for the reviews.');
   if (adv && (adv.status === 'running' || adv.status === 'starting')) throw new MockError(409, 'agent_busy', 'The agent is still answering; wait for it or interrupt it');
   if (r.conversation.review === 'required') throw new MockError(409, 'review_required', 'Changes from the conversation have not been reviewed yet. Review them again first.');
+  stopBlockerChecks(r, "The run's sandbox was removed");
   if (adv) setStatus(adv, 'done', iso(Date.now()));
   r.error = null;
   setRunStatus(r, 'merged', iso(Date.now()));
@@ -1631,12 +1870,14 @@ export function mergeAnywayRun(r: Run, by: User, headSha: string) {
     throw new MockError(409, 'rules_block_merge', `GitHub's rules on \`${c.base ?? r.baseBranch ?? 'main'}\` require checks that have not passed; Agern cannot merge over them.`);
   if (c.sha !== headSha) throw new MockError(409, 'checks_changed', 'The checks changed since you looked. Look at them again before merging.');
   const now = iso(Date.now());
+  stopBlockerChecks(r, "The run's sandbox was removed");
   r.checks = { ...c, waitingSince: null, deadline: null, overriddenBy: by.username, overriddenAt: now };
   r.error = null;
   setRunStatus(r, 'merged', now);
 }
 
 export function cancelRun(r: Run) {
+  stopBlockerChecks(r, "The run's sandbox was removed");
   const adv = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
   if (adv && !['done', 'failed', 'stopped'].includes(adv.status)) stopSession(adv);
   if (r.conversation.review === 'running') r.conversation.review = 'required';
@@ -1668,6 +1909,7 @@ export function talkToRun(r: Run, text: string, by: User): { status: 'accepted';
   if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'Changes from the conversation are being reviewed; wait for the reviews.');
   let s = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
   if (s && (s.status === 'running' || s.status === 'starting' || db.players.has(s.id))) throw new MockError(409, 'agent_busy', 'The agent is still answering; wait for it or interrupt it');
+  if (checkJobs.has(r.id)) throw new MockError(409, 'check_running', 'The commands of a blocker are running in the sandbox; wait for them or stop them');
   if (!by.claudeCredentialKind) throw new MockError(422, 'claude_credential_required', 'Register a Claude credential in Settings first');
   const ts = iso(Date.now());
   if (!s) {
@@ -1785,6 +2027,11 @@ export function releaseOfIssue(repo: string, n: number): { id: string; name: str
 export function getRelease(id: string): Release {
   const r = db.releases.get(id);
   if (!r) throw new MockError(404, 'not_found', 'Release not found');
+  // Like the server: each row counts its run's screenshots when it is read.
+  for (const it of r.issues) {
+    const run = it.runId ? db.runs.get(it.runId) : undefined;
+    it.screenshots = run ? shotsOf(run) : 0;
+  }
   return r;
 }
 
@@ -2397,6 +2644,7 @@ function releaseRunEnded(run: Run) {
   Object.assign(it, {
     updateAvailable: updatable(run), updateRounds: run.updateRounds ?? 0, maxUpdateRounds: run.maxUpdateRounds ?? 0,
     updateSummary: run.updates?.length ? updateSummary(run.updates[run.updates.length - 1]) : null,
+    openBlockers: openBlockersOf(run),
   });
   if (run.status === 'merged') {
     it.state = 'merged';
@@ -2824,7 +3072,63 @@ function seed() {
     },
   ];
   syncUpdateFields(run47);
-  startRun('design-system', 12, alice, null, { changes: {}, liveFrom: never, noScreenshots: true }, Date.now() - 5 * 86400_000);
+  // Its code reviewer answered in the structured format over two rounds: two findings resolved, one still open, one new.
+  const badge = 'src/components/Badge.tsx';
+  startRun('design-system', 12, alice, null, {
+    changes: {}, liveFrom: never, noScreenshots: true,
+    structured: {
+      code: [
+        {
+          verdict: 'CHANGES',
+          headline: 'The new Badge breaks the Button\'s focus ring and has no tests for its variants.',
+          summary: 'The tokens are used consistently, but Badge overrides the shared focus style and its variants are untested. One magic number is worth naming.',
+          checked: ['Colours come from `tokens.css` in both themes', 'No new dependencies', 'The exports in `index.ts` are sorted'],
+          findings: [
+            {
+              severity: 'major', file: 'src/components/Button.tsx', line: 48, endLine: 61, detail: '',
+              problem: 'Badge inside a Button removes the Button\'s focus ring.',
+              impact: 'Keyboard users cannot see which button has focus when it carries a badge.',
+              reproduce: ['Run `npm run storybook`', 'Open "Button / with badge"', 'Press Tab until the button is focused: no ring is drawn'],
+              fix: 'Drop `outline: none` from `.badge` and let the Button\'s `:focus-visible` rule apply.',
+            },
+            {
+              severity: 'minor', file: badge, line: 12, endLine: 30, detail: '',
+              problem: 'The `tone` variants have no tests.',
+              impact: 'A broken variant ships unnoticed.',
+              reproduce: ['Run `npm test -- Badge`', 'Only the default tone is rendered'],
+              fix: 'Add one test per tone that checks the class name.',
+            },
+            {
+              severity: 'nit', file: badge, line: 7, detail: '',
+              problem: 'The max count 99 is a magic number.',
+              impact: 'The next change to the cap is easy to miss in one of the two places.',
+              fix: 'Name it `MAX_COUNT`.',
+            },
+          ],
+        },
+        {
+          verdict: 'PASS',
+          headline: 'The focus ring is back; the tone variants are still untested, which does not block the merge.',
+          summary: 'Badge no longer touches the focus style, and the cap is named. The variants still lack tests.',
+          checked: ['`Button.tsx` keeps its `:focus-visible` rule', '`MAX_COUNT` is used in both places'],
+          findings: [
+            {
+              severity: 'minor', file: badge, line: 14, endLine: 32, detail: '', previous: 2,
+              problem: 'The `tone` variants still have no tests.',
+              impact: 'A broken variant ships unnoticed.',
+              fix: 'Add one test per tone.',
+            },
+            {
+              severity: 'nit', file: 'src/components/Badge.stories.tsx', line: 20, detail: '',
+              problem: 'The story uses a hard-coded count of 120.',
+              impact: 'The story does not show what happens at the cap.',
+              fix: 'Use `MAX_COUNT + 1`.',
+            },
+          ],
+        },
+      ],
+    },
+  }, Date.now() - 5 * 86400_000);
   // Recent enough to stay among the 12 runs the project page lists: the manual's retry screenshot clicks it there.
   const failed = startRun('web-shop', 44, bob, null, { changes: {}, liveFrom: never }, Date.now() - 6 * 3600_000);
   for (const st of failed.stages.slice(2)) {
@@ -2851,7 +3155,35 @@ function seed() {
   }, Date.now() - 25 * 60 * 60_000);
 
   // Waiting for a human (alice owns it).
-  startRun('billing-service', 17, alice, null, { changes: {}, approver: 'ESCALATE', liveFrom: never }, Date.now() - 40 * 60_000);
+  // A structured escalation (docs/ARCHITECTURE.md §6 "Escalation blockers"): the manual's "needs a human" screenshot.
+  const run17 = startRun('billing-service', 17, alice, null, {
+    changes: {}, approver: 'ESCALATE', liveFrom: never,
+    escalation: {
+      headline: 'The payment tests could not run, and switching providers needs your decision.',
+      blockers: [
+        {
+          title: 'Server and end-to-end tests for the new provider did not run',
+          why: 'the approver has no sandbox; `ProviderClientTest` and the checkout e2e test never started',
+          resolve: 'Run the server and end-to-end tests and check they pass',
+          commands: ['./gradlew test', 'cd web && npm run e2e'],
+        },
+        {
+          title: 'Card payments move to a new provider',
+          why: 'the spec does not name the vendor; it changes the fees and the data processor for every card payment',
+          resolve: 'Confirm that this provider is the one the business chose',
+          decision: true,
+        },
+      ],
+      evidence: ['`ProviderWebhookTest`: 6 of 6 passed', '`./gradlew build` was not run (no sandbox)'],
+      notes: ['Two log lines in `ProviderClient.kt` print the raw provider response', 'The settings page still says "Old provider" in one label'],
+    },
+  }, Date.now() - 40 * 60_000);
+  // Like the server's decision for an approved definition, so "Run in sandbox" works on it.
+  run17.sandbox = {
+    ...(run17.sandbox ?? { platforms: [], platformsUsed: [] }),
+    state: 'approved', reason: 'Sandbox definition 9b1f2c3d4e5a approved by root; image docker.io/library/eclipse-temurin:21-jdk. It is created on the builder\'s first sandbox command.',
+    sha256: '9b1f2c3d4e5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e', image: 'docker.io/library/eclipse-temurin:21-jdk',
+  };
   // Partial deliveries (docs/ARCHITECTURE.md §6 "Partial delivery"): the spec-writer split the issue into steps. One waits
   // for alice (the approver escalated), one was merged and left its issue open.
   const plan70 = {
@@ -2953,6 +3285,7 @@ function seed() {
     it.runId = run.id;
     it.state = run.status === 'merged' ? 'merged' : run.status === 'needs_human' ? 'held' : 'running';
     it.note = it.state === 'held' ? run.error : null;
+    it.openBlockers = openBlockersOf(run);
   };
   // #53 needed two runs: the first one's builder was stopped before it reported a cost, then the issue was retried.
   const failed53 = startRun('web-shop', 53, alice, null, { changes: {}, liveFrom: never }, Date.now() - 50 * 60_000, building);
@@ -2982,7 +3315,7 @@ function seed() {
     issues.forEach(([n, plan], k) => {
       const run = startRun('web-shop', n, owner, null, { changes: {}, liveFrom: never, ...plan }, Date.now() - (startedMin - k * 20) * 60_000, r);
       const it = r.issues.find((i) => i.number === n)!;
-      Object.assign(it, { runId: run.id, prNumber: run.prNumber, prUrl: run.prUrl, state: run.status === 'merged' ? 'merged' : 'held', note: run.status === 'merged' ? null : run.error });
+      Object.assign(it, { runId: run.id, prNumber: run.prNumber, prUrl: run.prUrl, state: run.status === 'merged' ? 'merged' : 'held', note: run.status === 'merged' ? null : run.error, openBlockers: openBlockersOf(run), screenshots: shotsOf(run) });
     });
     return r;
   };
@@ -2999,7 +3332,11 @@ function seed() {
     ],
     ruleBlockers: [],
   });
-  const ready = finished('1.2', 'Footer and receipt fixes.', alice, [[61, {}], [62, {}]], 300);
+  // #62 is a UI bug: its run has a before/after pair (build round and fix round 1) and the row links to it.
+  const ready = finished('1.2', 'Footer and receipt fixes.', alice, [[61, {}], [62, {
+    changes: { code: ['Round the VAT once per line, as the invoice does.'] },
+    pair: { id: 'receipt-vat', caption: 'Receipt page, order with three lines, 1280×800, dark theme' },
+  }]], 300);
   advanceRelease(ready);
   // Ready and clean, set to release automatically, but a check no rule requires failed: it waits; alice may release it
   // anyway by hand.
@@ -3035,7 +3372,19 @@ function seed() {
   ];
   if (approved.approval) approved.approval.at = ago(18);
   // Ready but incomplete: one issue is held (bob's release).
-  const incomplete = finished('payments', 'MobilePay and refunds.', bob, [[65, {}], [66, { approver: 'ESCALATE' }]], 700);
+  const incomplete = finished('payments', 'MobilePay and refunds.', bob, [[65, {}], [66, {
+    approver: 'ESCALATE',
+    escalation: {
+      headline: 'Refunds for split payments were not tested against the provider, and partial refunds need a decision.',
+      blockers: [
+        { title: 'Refund tests did not run', why: 'the provider sandbox was unreachable', resolve: 'Run the refund tests', commands: ['./gradlew test --tests "*RefundTest"'] },
+        { title: 'Partial refunds are rounded down', why: 'the spec does not say how to round', resolve: 'Confirm rounding down is intended', decision: true },
+        { title: 'The refund e-mail is not translated', why: 'only the English text exists', resolve: 'Add the Danish text or accept English for now' },
+      ],
+      evidence: ['`SplitPaymentTest`: 4 of 4 passed'],
+      notes: ['The refund button has no loading state'],
+    },
+  }]], 700);
   advanceRelease(incomplete);
   // Released two days ago (history), and a cancelled one.
   const old = finished('1.1', 'Reviews and SEO.', alice, [[67, {}], [68, {}]], 3 * 1440);

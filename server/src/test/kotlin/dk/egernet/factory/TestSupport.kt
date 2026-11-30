@@ -243,13 +243,28 @@ class FakeGitOps : GitOps {
     val files = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Every [readFile], as `"<ref>:<path>"`. */
     val reads = CopyOnWriteArrayList<String>()
-    /** Every [exportTree], as `"<ref> <dest>"`; the export holds [files] (committed content). */
+    /** Every [exportTree], as `"<commit> <dest>"`; the export holds [files] (committed content). */
     val exports = CopyOnWriteArrayList<String>()
-    override fun exportTree(dir: Path, ref: String, dest: Path, home: Path): String {
-        exports += "$ref $dest"
+    /** The repository directory of every [exportTree], in the same order as [exports]. */
+    val exportDirs = CopyOnWriteArrayList<Path>()
+    override fun exportTree(dir: Path, commit: String, dest: Path, home: Path): String {
+        exports += "$commit $dest"
+        exportDirs.add(dir)
         Files.createDirectories(dest)
         for ((path, content) in files) Files.createDirectories(dest.resolve(path).parent).also { Files.writeString(dest.resolve(path), content) }
-        return "e".repeat(40)
+        return commit
+    }
+    /** Every [resolveCommit], as `"<dir> <ref>"`. */
+    val resolves = CopyOnWriteArrayList<String>()
+    /** What [resolveCommit] answers per ref; refs not in it get [resolvedDefault]. */
+    val resolved = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile var resolvedDefault = "c0ffee".padEnd(40, '0')
+    /** When set, [resolveCommit] throws a [dk.egernet.factory.git.GitException] with this message. */
+    @Volatile var resolveError: String? = null
+    override fun resolveCommit(dir: Path, ref: String, home: Path): String {
+        resolves += "$dir $ref"
+        resolveError?.let { throw dk.egernet.factory.git.GitException(it) }
+        return resolved[ref] ?: resolvedDefault
     }
     override fun readFile(dir: Path, ref: String, path: String, home: Path, maxBytes: Int): String? {
         reads += "$ref:$path"
@@ -282,6 +297,9 @@ class FakeGitOps : GitOps {
     /** What [head] answers; tests move it to simulate a commit. */
     @Volatile var headSha = "0000000000000000000000000000000000000001"
     override fun head(worktree: Path, home: Path) = headSha
+    /** What [mergeBaseSha] answers. */
+    @Volatile var mergeBase: String? = "00000000000000000000000000000000000000b0"
+    override fun mergeBaseSha(worktree: Path, baseRef: String, home: Path) = mergeBase
     /** What [isDirty] answers. */
     @Volatile var dirty = false
     override fun isDirty(worktree: Path, home: Path) = dirty

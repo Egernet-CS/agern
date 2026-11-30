@@ -449,6 +449,24 @@ class FactoryService(
         return runs.toDto(orchestrator.setPartial(user, runId, partial))
     }
 
+    /** The owner resolves, confirms or reopens blocker [n] of a run's escalation (docs/ARCHITECTURE.md §6 "Escalation blockers"). */
+    suspend fun setRunBlocker(user: UserRecord, runId: UUID, n: Int, state: String, note: String?): RunDto {
+        visibleRun(user, runId)
+        return runs.toDto(withContext(Dispatchers.IO) { orchestrator.setBlocker(user, runId, n, state, note) })
+    }
+
+    /** "Run in sandbox" for blocker [n]: owner only; the run with the check `running`. */
+    suspend fun startRunBlockerCheck(user: UserRecord, runId: UUID, n: Int): RunDto {
+        visibleRun(user, runId)
+        return runs.toDto(orchestrator.startBlockerCheck(user, runId, n))
+    }
+
+    /** Stops the running check of blocker [n]: owner only. */
+    suspend fun stopRunBlockerCheck(user: UserRecord, runId: UUID, n: Int): RunDto {
+        visibleRun(user, runId)
+        return runs.toDto(orchestrator.stopBlockerCheck(user, runId, n))
+    }
+
     /** "Update from base branch" (docs/ARCHITECTURE.md §6 "Retrying a run"): owner only; the run, now `building`. */
     suspend fun updateRun(user: UserRecord, runId: UUID): RunDto {
         visibleRun(user, runId)

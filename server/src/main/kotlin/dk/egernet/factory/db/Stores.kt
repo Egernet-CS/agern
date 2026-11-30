@@ -364,10 +364,14 @@ data class StageRecord(
     val summary: String?, val findings: List<FindingDto>, val sessionId: UUID?, val startedAt: Instant?, val endedAt: Instant?,
     /** A warning the server recorded on the stage (docs/ARCHITECTURE.md §6 "Screenshots"); null: none. */
     val warning: String? = null,
+    /** What a structured verdict says besides summary and findings; null for old stages and unstructured verdicts. */
+    val details: dk.egernet.factory.StageDetailsDto? = null,
 ) {
     fun toDto(screenshots: List<dk.egernet.factory.ScreenshotDto> = emptyList(), images: List<dk.egernet.factory.GeneratedImageDto> = emptyList()) = StageDto(
         id.toString(), role, round, model, status, verdict, summary, findings, sessionId?.toString(), startedAt?.iso(), endedAt?.iso(),
         screenshots, images, warning,
+        headline = details?.headline, checked = details?.checked.orEmpty(),
+        evidence = details?.evidence.orEmpty(), notes = details?.notes.orEmpty(),
     )
 }
 
@@ -437,6 +441,10 @@ data class RunRecord(
     val deliveryJson: String? = null,
     /** JSON of [dk.egernet.factory.RunProjectFilesDto]: the project files the run got; null for runs from before. */
     val projectFilesJson: String? = null,
+    /** JSON of [dk.egernet.factory.RunEscalationDto]: the approver's structured escalation; null without one. */
+    val escalationJson: String? = null,
+    /** The id of the run's "Agern: before/after screenshots" pull request comment (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    val screenshotsCommentId: Long? = null,
 ) {
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
 
@@ -466,7 +474,14 @@ data class RunRecord(
     /** [deliveryJson] decoded; null when there is none (or it cannot be read). */
     val delivery: dk.egernet.factory.RunDeliveryDto?
         get() = deliveryJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunDeliveryDto.serializer(), it) }.getOrNull() }
+
+    /** [escalationJson] decoded; null when there is none (or it cannot be read). */
+    val escalation: dk.egernet.factory.RunEscalationDto?
+        get() = escalationJson?.let { decodeEscalation(it) }
 }
+
+internal fun decodeEscalation(json: String): dk.egernet.factory.RunEscalationDto? =
+    runCatching { AppJson.decodeFromString(dk.egernet.factory.RunEscalationDto.serializer(), json) }.getOrNull()
 
 internal val overlapListSer = ListSerializer(dk.egernet.factory.RunOverlapDto.serializer())
 internal val updatePullListSer = ListSerializer(dk.egernet.factory.RunUpdatePullDto.serializer())
@@ -582,7 +597,7 @@ class RunStore(private val db: Db) {
     private val screenshots = ScreenshotStore(db)
     private val images = ImageStore(db)
     private val findingsSer = ListSerializer(FindingDto.serializer())
-    private val select = """SELECT r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, u.username AS owner_username, u.display_name AS owner_display_name
+    private val select = """SELECT r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, u.username AS owner_username, u.display_name AS owner_display_name
         FROM runs r JOIN users u ON u.id = r.owner_id"""
 
     private fun map(rs: ResultSet) = RunRecord(
@@ -601,6 +616,8 @@ class RunStore(private val db: Db) {
         rs.getString("sandbox_vm"), rs.getInt("update_rounds"), rs.getInt("max_update_rounds"), rs.getString("other_runs_text"),
         rs.getBoolean("partial"), rs.getString("partial_set_by"), rs.getString("delivery_text"),
         projectFilesJson = rs.getString("project_files"),
+        escalationJson = rs.getString("escalation_text"),
+        screenshotsCommentId = rs.getLong("screenshots_comment_id").takeUnless { rs.wasNull() },
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -608,6 +625,7 @@ class RunStore(private val db: Db) {
         rs.getString("verdict"), rs.getString("summary"),
         AppJson.decodeFromString(findingsSer, rs.getString("findings_text")),
         rs.uuidOrNull("session_id"), rs.instantOrNull("started_at"), rs.instantOrNull("ended_at"), rs.getString("warning"),
+        rs.getString("details_text")?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.StageDetailsDto.serializer(), it) }.getOrNull() },
     )
 
     /**
@@ -677,7 +695,7 @@ class RunStore(private val db: Db) {
     fun latestSyncs(releaseIds: Collection<UUID>): Map<UUID, RunRecord> {
         if (releaseIds.isEmpty()) return emptyMap()
         return db.query(
-            "SELECT DISTINCT ON (r.release_id) r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, u.username AS owner_username, u.display_name AS owner_display_name " +
+            "SELECT DISTINCT ON (r.release_id) r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, u.username AS owner_username, u.display_name AS owner_display_name " +
                 "FROM runs r JOIN users u ON u.id = r.owner_id WHERE r.kind = 'sync' AND r.release_id IN (" +
                 releaseIds.joinToString(",") { "?" } + ") ORDER BY r.release_id, r.created_at DESC",
             *releaseIds.toTypedArray(), map = ::map,
@@ -1044,6 +1062,9 @@ class RunStore(private val db: Db) {
     fun setBranch(id: UUID, branch: String) = db.update("UPDATE runs SET branch = ?, updated_at = now() WHERE id = ?", branch, id)
     fun setPr(id: UUID, number: Int, url: String) =
         db.update("UPDATE runs SET pr_number = ?, pr_url = ?, updated_at = now() WHERE id = ?", number, url, id)
+    /** The run's before/after screenshots comment on its pull request (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    fun setScreenshotsCommentId(id: UUID, commentId: Long?) =
+        db.update("UPDATE runs SET screenshots_comment_id = ? WHERE id = ?", commentId, id)
 
     /**
      * Binds [sessionId] as the run's advisor unless it already has one (concurrent first messages); records
@@ -1081,9 +1102,9 @@ class RunStore(private val db: Db) {
         return stage(id)!!
     }
 
-    fun stage(id: UUID) = db.queryOne("SELECT *, findings::text AS findings_text FROM stages WHERE id = ?", id, map = ::mapStage)
+    fun stage(id: UUID) = db.queryOne("SELECT *, findings::text AS findings_text, details::text AS details_text FROM stages WHERE id = ?", id, map = ::mapStage)
     fun stages(runId: UUID) = db.query(
-        """SELECT *, findings::text AS findings_text FROM stages WHERE run_id = ?
+        """SELECT *, findings::text AS findings_text, details::text AS details_text FROM stages WHERE run_id = ?
            ORDER BY round, CASE role WHEN 'spec-writer' THEN 0 WHEN 'builder' THEN 1 WHEN 'security' THEN 2 WHEN 'ux' THEN 3
              WHEN 'ui-design' THEN 4 WHEN 'code' THEN 5 ELSE 6 END, ordinal""", runId, map = ::mapStage,
     )
@@ -1092,10 +1113,41 @@ class RunStore(private val db: Db) {
         "UPDATE stages SET status = 'running', session_id = ?, model = ?, started_at = now() WHERE id = ?", sessionId, model, id,
     )
 
-    fun finishStage(id: UUID, status: String, verdict: String?, summary: String?, findings: List<FindingDto>) = db.update(
-        "UPDATE stages SET status = ?, verdict = ?, summary = ?, findings = ?, ended_at = now() WHERE id = ?",
-        status, verdict, summary, JsonbParam(AppJson.encodeToString(findingsSer, findings)), id,
+    fun finishStage(
+        id: UUID, status: String, verdict: String?, summary: String?, findings: List<FindingDto>,
+        details: dk.egernet.factory.StageDetailsDto? = null,
+    ) = db.update(
+        "UPDATE stages SET status = ?, verdict = ?, summary = ?, findings = ?, details = ?, ended_at = now() WHERE id = ?",
+        status, verdict, summary, JsonbParam(AppJson.encodeToString(findingsSer, findings)),
+        details?.let { JsonbParam(AppJson.encodeToString(dk.egernet.factory.StageDetailsDto.serializer(), it)) }, id,
     )
+
+    /** Stores (or with null clears) run [id]'s escalation (docs/ARCHITECTURE.md §6 "Escalation blockers"). */
+    fun setEscalation(id: UUID, escalation: dk.egernet.factory.RunEscalationDto?) = db.update(
+        "UPDATE runs SET escalation = ?, updated_at = now() WHERE id = ?",
+        escalation?.let { JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunEscalationDto.serializer(), it)) }, id,
+    )
+
+    /**
+     * Changes run [id]'s escalation with [transform] under a row lock, so that a check's result and the owner's resolve
+     * never overwrite each other. [transform] sees the stored escalation (null without one) and returns the new one, or
+     * null to leave it unchanged. Returns the escalation as stored afterwards.
+     */
+    fun <T> updateEscalation(
+        id: UUID, transform: (dk.egernet.factory.RunEscalationDto?) -> Pair<dk.egernet.factory.RunEscalationDto?, T>,
+    ): T = db.tx { c ->
+        val current = c.prepare("SELECT escalation::text AS e FROM runs WHERE id = ? FOR UPDATE", arrayOf<Any?>(id)).use { ps ->
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getString("e")?.let { decodeEscalation(it) } else null }
+        }
+        val (next, result) = transform(current)
+        if (next != null) {
+            c.prepare(
+                "UPDATE runs SET escalation = ?, updated_at = now() WHERE id = ?",
+                arrayOf<Any?>(JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunEscalationDto.serializer(), next)), id),
+            ).use { it.executeUpdate() }
+        }
+        result
+    }
 
     /** Records a warning on a stage (docs/ARCHITECTURE.md §6 "Screenshots"); it never changes the stage's status. */
     fun setStageWarning(id: UUID, warning: String?) = db.update("UPDATE stages SET warning = ? WHERE id = ?", warning, id)
@@ -1137,7 +1189,7 @@ class RunStore(private val db: Db) {
             updates = updates(r.id).map { it.toDto() },
             updateOnDemand = r.updateOnDemand, overlaps = r.overlaps,
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
-            projectFiles = r.projectFiles,
+            projectFiles = r.projectFiles, escalation = r.escalation,
         )
     }
 
@@ -1174,7 +1226,28 @@ class RunStore(private val db: Db) {
         val ids = db.query("SELECT id FROM runs WHERE review_state = 'running'") { it.uuid("id") }
         db.update("UPDATE runs SET review_state = 'required', updated_at = now() WHERE review_state = 'running'")
         db.query("SELECT id FROM runs WHERE status = 'needs_human'") { it.uuid("id") }.forEach { closeOpenStages(it) }
+        stopRunningChecks("The server restarted")
         return ids
+    }
+
+    /**
+     * Every blocker check still `running` (on any run) ends `stopped` with [message]: after a restart no check job exists.
+     * Returns the runs changed.
+     */
+    fun stopRunningChecks(message: String): List<UUID> {
+        val ids = db.query("SELECT id FROM runs WHERE escalation IS NOT NULL AND escalation::text LIKE '%\"running\"%'") { it.uuid("id") }
+        val now = Instant.now().iso()
+        return ids.filter { id ->
+            updateEscalation(id) { e ->
+                if (e == null || e.blockers.none { it.check?.state == dk.egernet.factory.BlockerCheckState.RUNNING }) null to false
+                else e.copy(blockers = e.blockers.map { b ->
+                    val c = b.check
+                    if (c?.state == dk.egernet.factory.BlockerCheckState.RUNNING) {
+                        b.copy(check = c.copy(state = dk.egernet.factory.BlockerCheckState.STOPPED, endedAt = now, message = message))
+                    } else b
+                }) to true
+            }
+        }
     }
 }
 

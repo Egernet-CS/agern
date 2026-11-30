@@ -221,6 +221,13 @@ export const httpApi: Api = {
   runTotals: (id) => get(`/api/runs/${enc(id)}/totals`),
   approveRun: (id, closeIssue) => post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined ? undefined : { closeIssue }),
   setRunPartial: (id, partial) => put(`/api/runs/${enc(id)}/partial`, { partial }),
+  setBlocker: (id, n, state, note) => put(`/api/runs/${enc(id)}/blockers/${n}`, note === undefined ? { state } : { state, note }),
+  // 202 Accepted: request() drops that body, so the run is read again (it shows the check running).
+  startBlockerCheck: async (id, n) => {
+    await post(`/api/runs/${enc(id)}/blockers/${n}/check`);
+    return get(`/api/runs/${enc(id)}`);
+  },
+  stopBlockerCheck: (id, n) => del(`/api/runs/${enc(id)}/blockers/${n}/check`),
   updateRun: (id) => post(`/api/runs/${enc(id)}/update`),
   mergeAnywayRun: (id, headSha) => post(`/api/runs/${enc(id)}/merge-anyway`, { headSha }),
   cancelRun: (id) => post(`/api/runs/${enc(id)}/cancel`),

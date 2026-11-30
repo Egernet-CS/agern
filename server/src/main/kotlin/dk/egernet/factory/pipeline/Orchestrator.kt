@@ -50,6 +50,7 @@ import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.MergeRefusal
 import dk.egernet.factory.github.GitHubClient
 import dk.egernet.factory.github.GitHubException
+import dk.egernet.factory.sandbox.DefinitionSource
 import dk.egernet.factory.ReleaseChecksState
 import dk.egernet.factory.RunCheckItemDto
 import dk.egernet.factory.RunChecksDto
@@ -84,18 +85,10 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-/** Verdict schemas handed to `--json-schema`. */
+/** Verdict schemas handed to `--json-schema` (docs/ARCHITECTURE.md §6 "Verdicts"). */
 object Schemas {
-    val REVIEW = """{"type":"object","additionalProperties":false,"properties":{""" +
-        """"verdict":{"type":"string","enum":["PASS","CHANGES"]},""" +
-        """"summary":{"type":"string"},""" +
-        """"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{""" +
-        """"severity":{"type":"string","enum":["blocker","major","minor","nit"]},""" +
-        """"file":{"type":["string","null"]},"detail":{"type":"string"}},"required":["severity","detail"]}}},""" +
-        """"required":["verdict","summary","findings"]}"""
-    val APPROVAL = """{"type":"object","additionalProperties":false,"properties":{""" +
-        """"verdict":{"type":"string","enum":["APPROVE","ESCALATE"]},"summary":{"type":"string"}},""" +
-        """"required":["verdict","summary"]}"""
+    val REVIEW = Verdicts.REVIEW
+    val APPROVAL = Verdicts.APPROVAL
 }
 
 /**
@@ -118,8 +111,6 @@ internal class StageFailed(
  * and whether it failed on the owner's usage limit or a rejected (or missing) Claude credential.
  */
 data class RunOutcome(val run: RunRecord, val usageLimit: UsageLimit? = null, val credentialRejected: Boolean = false)
-
-data class Verdict(val verdict: String, val summary: String, val findings: List<FindingDto>)
 
 /**
  * The pipeline as a deterministic state machine:
@@ -158,6 +149,11 @@ class Orchestrator(
 ) {
     private val log = LoggerFactory.getLogger(Orchestrator::class.java)
     private val jobs = ConcurrentHashMap<UUID, Job>()
+    /** The refs of each run's current review round, for the before/after labels of screenshots (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    private val reviewRefs = ConcurrentHashMap<UUID, dk.egernet.factory.agent.ReviewRefs>()
+
+    /** What [dk.egernet.factory.agent.Screenshots] labels a paired screenshot with while the run's reviewers work. */
+    fun reviewRefs(runId: UUID): dk.egernet.factory.agent.ReviewRefs? = reviewRefs[runId]
     /** Per run: serialises the conversation's commands (talk, review, approve's checks) against each other. */
     private val talkLocks = ConcurrentHashMap<UUID, Mutex>()
     /** Per run: serialises reconciles (after a turn and after an exit of the same process). */
@@ -883,6 +879,8 @@ class Orchestrator(
                 publish(runId)
                 throw reviewRequired()
             }
+            // A blocker check ends with its sandbox, before anything else uses the worktree.
+            stopCheckJob(runId, "The run's sandbox was removed")
             ending += runId
             try {
                 r.advisorSessionId?.let { agents.stopAdvisor(it, ended = false) }
@@ -908,6 +906,7 @@ class Orchestrator(
     private suspend fun endRun(runId: UUID, merged: Boolean, proceed: (RunRecord) -> Boolean, finish: () -> Unit): Boolean {
         ending += runId
         try {
+            stopCheckJob(runId, "The run's sandbox was removed")
             jobs[runId]?.let { it.cancel(); it.join() }
             runs.get(runId)?.advisorSessionId?.let { agents.stopAdvisor(it, ended = true) }
             sandboxes.release(runId)
@@ -991,6 +990,7 @@ class Orchestrator(
                 throw conflict("The run's worktree is gone, so it cannot be updated; retry it from scratch instead", "run_worktree_missing")
             }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
+            stopCheckJob(runId, "The run's sandbox was removed")
             ending += runId
             try {
                 // One conditional update: of two concurrent starts only one wins.
@@ -1259,9 +1259,10 @@ class Orchestrator(
             publish(runId)
 
             // 2. The sandbox decision, made again as at the run's start; only the builder uses it.
-            val definitionRef = sandboxDefinitionRef(start, owner, id, memberReleaseBase(start), base.baseRef, base.targetBranch, base.defaultBranch, home)
+            // Pinned again here: the definition's commit of this decision, from the owner's clone (docs/ARCHITECTURE.md §5).
+            val definition = sandboxDefinitionSource(start, owner, id, memberReleaseBase(start), base.baseRef, base.targetBranch, base.defaultBranch, home)
             val sandbox = sandboxes.prepare(
-                runId, start.repo, base.worktree, definitionRef, home, definitionRepo = prRepo(start), runDir = base.root, projectFiles = base.projectFilesDir,
+                runId, start.repo, base.worktree, definition, home, definitionRepo = prRepo(start), runDir = base.root, projectFiles = base.projectFilesDir,
             )
             val runFiles = base.projectFiles?.let { withContext(Dispatchers.IO) { markRequired(runId, it, sandbox) } }
             val ctx = base.copy(sandbox = sandbox, projectFiles = runFiles)
@@ -1275,6 +1276,8 @@ class Orchestrator(
                 runs.createStage(runId, "approver", round, eff.model("approver"))
             }
             runs.setRound(runId, round)
+            // The round's own approver decides again: the previous escalation no longer applies.
+            runs.setEscalation(runId, null)
             publish(runId)
             val last = runs.stages(runId).filter { it.role == "builder" && it.sessionId != null && it.round < round }.maxByOrNull { it.round }
             val claude = last?.sessionId?.let { sessions.get(it)?.claudeSessionId }
@@ -1345,6 +1348,7 @@ class Orchestrator(
                 "review the whole change, with attention to what the update changed)"
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, afterText = after) }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
             if (runs.get(runId)!!.reviewedSha != null) {
                 runs.setReviewedSha(runId, state.head)
@@ -1373,28 +1377,8 @@ class Orchestrator(
                 finishStage(runId, "approver", round, null, "No valid verdict in the agent's output", emptyList(), failed = true)
                 throw StageFailed("The approver did not return a valid verdict")
             }
-            finishStage(runId, "approver", round, v.verdict, v.summary, emptyList())
             // As after the pipeline's approver: the policy stored on the run decides what the verdict does.
-            when (runs.get(runId)!!.mergePolicy) {
-                MergePolicy.OWNER_APPROVES -> {
-                    runs.setFailure(runId, null, null)
-                    needsHuman(
-                        runs.get(runId)!!, owner,
-                        if (v.verdict == "APPROVE") "The approver recommends merging: ${v.summary} This project requires the run owner's approval before every merge."
-                        else "The approver escalated: ${v.summary}",
-                    )
-                }
-                MergePolicy.GITHUB -> withContext(Dispatchers.IO) { readyForGitHub(runs.get(runId)!!, owner, v) }
-                else -> if (v.verdict == "APPROVE") {
-                    val again = mergeWithChecks(runId, approvedBy = null, waitForNetwork = true)
-                    runs.get(runId)?.takeIf { it.status == RunStatus.MERGED }?.advisorSessionId?.let { agents.endAdvisor(it) }
-                    publish(runId)
-                    if (again != null) return again
-                } else {
-                    runs.setFailure(runId, null, null)
-                    needsHuman(runs.get(runId)!!, owner, "The approver escalated: ${v.summary}")
-                }
-            }
+            concludeApproval(runId, round, owner, v, inUpdate = true)?.let { return it }
         } catch (e: CancellationException) {
             withContext(NonCancellable) { runs.finishUpdate(u.id, dk.egernet.factory.db.UpdateStatus.CANCELLED) }
             throw e
@@ -1653,6 +1637,8 @@ class Orchestrator(
             requireWaiting(r)
             if (r.reviewState == ReviewState.RUNNING) throw reviewInProgress()
             r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
+            // The check's sandbox bind-mounts the worktree the advisor would change.
+            if (checkJobs.containsKey(runId)) throw checkRunning()
             if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
             if (r.advisorSessionId?.let { agents.isLive(it) } != true && !agents.hasFreeSlot(user)) {
                 throw conflict("You already have ${cfg.maxAgentsPerUser} agents running", "too_many_agents")
@@ -1764,6 +1750,7 @@ class Orchestrator(
             val summary = advisor?.let { events.lastResultText(it) }?.trim().orEmpty()
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, followUp = n) }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
             val sha7 = head.take(7)
             val changes = REVIEWER_ROLES.filter { reviews[it]?.verdict == "CHANGES" }
@@ -1952,8 +1939,7 @@ class Orchestrator(
                 append("### $role — no verdict\n\n")
                 continue
             }
-            append("### $role — ${roundName(run, st.round)} — ${st.verdict}\n${st.summary.orEmpty()}\n")
-            st.findings.forEach { f -> append("- [${f.severity}] ${f.file ?: "(general)"}: ${f.detail}\n") }
+            append(Verdicts.reviewBlock("### $role — ${roundName(run, st.round)} — ${st.verdict}", st.details?.headline, st.summary, st.findings))
             append('\n')
         }
         append("</reviews>\n")
@@ -1961,6 +1947,18 @@ class Orchestrator(
         append("\n<approver>\n")
         if (approver?.verdict != null) append("${approver.verdict}: ${approver.summary.orEmpty()}\n")
         else append("The approver did not run (${approver?.status ?: "no stage"}).\n")
+        run.escalation?.let { e ->
+            append("Headline: ${e.headline}\n")
+            if (e.blockers.isNotEmpty()) append("Blockers (the run owner resolves them on the run page):\n")
+            e.blockers.forEachIndexed { i, b ->
+                append("${i + 1}. [${b.state}] ${b.title}")
+                b.why?.let { append(" — ").append(it) }
+                b.resolve?.let { append("; to resolve: ").append(it) }
+                if (b.commands.isNotEmpty()) append("; commands: ").append(b.commands.joinToString(" ; ") { "`$it`" })
+                b.note?.let { append("; note: ").append(it) }
+                append('\n')
+            }
+        }
         append("</approver>\n")
         append("</run_context>")
     }
@@ -2118,7 +2116,9 @@ class Orchestrator(
         val worktree = setUp.worktree
         val baseRef = setUp.baseRef
         if (!resuming) runs.setBranch(run.id, branch)
-        // The sandbox decision is made once, from the base commit (a run cannot approve its own change to the file). A
+        // The sandbox decision is made once, from the commit the definition ref names now, resolved in the owner's clone
+        // and pinned on the run (a run cannot approve its own change to the file, nor later move the ref or its worktree's
+        // `.git` to change what root setup bakes into a prepared image). A
         // release run reads it from the default branch, as fetched with the clone, not from the release branch it starts
         // from: earlier runs of the release merge into that branch without a human, and approvals are of the default
         // branch's file (docs/ARCHITECTURE.md §5 "The run's decision"). baseRef is `origin/<target>` (or `<target>` for
@@ -2126,14 +2126,14 @@ class Orchestrator(
         // target member's: its file at the member's base ref, approved for the member repository; for a member release
         // run that is the member's base branch (fetched), never its release branch.
         val memberBase = memberReleaseBase(run)
-        val definitionRef = sandboxDefinitionRef(run, owner, id, memberBase, baseRef, target, repoInfo.defaultBranch, home)
+        val definition = sandboxDefinitionSource(run, owner, id, memberBase, baseRef, target, repoInfo.defaultBranch, home)
         // The project files the run gets: a snapshot made now (a step retry keeps its own when it still exists).
         val files = withContext(Dispatchers.IO) { runs.get(run.id)!!.let { if (resuming) ensureProjectFiles(it) else snapshotProjectFiles(it) } }
-        val sandbox = sandboxes.prepare(run.id, run.repo, worktree, definitionRef, home, definitionRepo = prRepo(run), runDir = root, projectFiles = files?.second)
+        val sandbox = sandboxes.prepare(run.id, run.repo, worktree, definition, home, definitionRepo = prRepo(run), runDir = root, projectFiles = files?.second)
         val runFiles = files?.let { withContext(Dispatchers.IO) { markRequired(run.id, it.first, sandbox) } }
         requireProjectFiles(sandbox, runFiles)
-        // The sandbox VM's decision: from the same commit and for the same repository as the sandbox's (docs/SANDBOX-VMS.md).
-        val sandboxVm = vms?.prepare(run.id, worktree, definitionRef, home, prRepo(run))
+        // The sandbox VM's decision: from the same pinned commit and for the same repository as the sandbox's (docs/SANDBOX-VMS.md).
+        val sandboxVm = vms?.prepare(run.id, definition, home, prRepo(run))
         // Images selected for the issue in a chat go into the agents' working directory (docs/ARCHITECTURE.md §6 "Generated images").
         val prepared = withContext(Dispatchers.IO) { images.handOver(runs.get(run.id)!!, root) }
         publish(run.id)
@@ -2362,6 +2362,7 @@ class Orchestrator(
                 reviewPrompt(ctx, role, reviewRound, spec, builderSummary, reviewSandbox = role in SCREENSHOT_ROLES && reviewSandbox)
             }
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(run.id)!!, client, round) } }
+            withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(run.id)!!, owner, ctx, client, round) } }
             val changes = lastReviews.filterValues { it.verdict == "CHANGES" }
             if (changes.isEmpty()) break
@@ -2404,23 +2405,42 @@ class Orchestrator(
             finishStage(run.id, "approver", round, null, "No valid verdict in the agent's output", emptyList(), failed = true)
             throw StageFailed("The approver did not return a valid verdict")
         }
-        finishStage(run.id, "approver", round, v.verdict, v.summary, emptyList())
         // What the verdict does follows the policy stored on the run, never the project's current one.
-        when (runs.get(run.id)!!.mergePolicy) {
-            MergePolicy.OWNER_APPROVES -> needsHuman(
-                runs.get(run.id)!!, owner,
-                if (v.verdict == "APPROVE") "The approver recommends merging: ${v.summary} This project requires the run owner's approval before every merge."
-                else "The approver escalated: ${v.summary}",
-            )
-            MergePolicy.GITHUB -> withContext(Dispatchers.IO) { readyForGitHub(runs.get(run.id)!!, owner, v) }
+        concludeApproval(run.id, round, owner, v, inUpdate = false)?.let { updateAfterGate(run.id, it) }
+    }
+
+    /**
+     * After an approver of [round] returned [v] (the pipeline's or an update round's, [inUpdate]): finishes its stage,
+     * stores the run's escalation (a structured `ESCALATE`, every blocker open) or clears it, and does what the run's
+     * merge policy says. Returns the gate's [MergeStep.Update] when an approved merge found the target moved.
+     */
+    private suspend fun concludeApproval(runId: UUID, round: Int, owner: UserRecord, v: Verdict, inUpdate: Boolean): MergeStep.Update? {
+        finishStage(runId, "approver", round, v.verdict, v.summary, emptyList(), v.details())
+        val escalation = v.escalation()
+        runs.setEscalation(runId, escalation)
+        val escalated = "The approver escalated: " + (escalation?.headline ?: v.summary)
+        when (runs.get(runId)!!.mergePolicy) {
+            MergePolicy.OWNER_APPROVES -> {
+                if (inUpdate) runs.setFailure(runId, null, null)
+                needsHuman(
+                    runs.get(runId)!!, owner,
+                    if (v.verdict == "APPROVE") "The approver recommends merging: ${v.summary} This project requires the run owner's approval before every merge."
+                    else escalated,
+                    escalation,
+                )
+            }
+            MergePolicy.GITHUB -> withContext(Dispatchers.IO) { readyForGitHub(runs.get(runId)!!, owner, v) }
             else -> if (v.verdict == "APPROVE") {
-                val again = mergeWithChecks(run.id, approvedBy = null, waitForNetwork = true)
-                publish(run.id)
-                again?.let { updateAfterGate(run.id, it) }
+                val again = mergeWithChecks(runId, approvedBy = null, waitForNetwork = true)
+                if (inUpdate) runs.get(runId)?.takeIf { it.status == RunStatus.MERGED }?.advisorSessionId?.let { agents.endAdvisor(it) }
+                publish(runId)
+                return again
             } else {
-                needsHuman(runs.get(run.id)!!, owner, "The approver escalated: ${v.summary}")
+                if (inUpdate) runs.setFailure(runId, null, null)
+                needsHuman(runs.get(runId)!!, owner, escalated, escalation)
             }
         }
+        return null
     }
 
     /**
@@ -2508,6 +2528,210 @@ class Orchestrator(
         if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human", "run_not_waiting")
         applyPartial(user, run, partial)
         return runs.get(runId)!!
+    }
+
+    // ------------------------------------------------------------ escalation blockers (docs/ARCHITECTURE.md §6 "Escalation blockers")
+
+    /** A running "Run in sandbox" of blocker [blocker] (1-based); [stopMessage] is set by whoever stops it. */
+    private class BlockerCheckJob(val blocker: Int, val job: Job) {
+        @Volatile var stopMessage: String? = null
+    }
+
+    /** Per run: its running blocker check (at most one), outside [jobs] so that it never blocks the pipeline's own jobs. */
+    private val checkJobs = ConcurrentHashMap<UUID, BlockerCheckJob>()
+
+    /** Whether a blocker check of run [runId] is running now. */
+    fun checkRunning(runId: UUID): Boolean = checkJobs.containsKey(runId)
+
+    /**
+     * The refusals every blocker route shares, in order: 403 for everyone but the owner (admins included), 409
+     * `run_not_waiting` unless the run needs a human, 404 `blocker_not_found` when the run has no escalation or no
+     * blocker [n] (1-based). Returns the run and the blocker.
+     */
+    private fun requireBlocker(user: UserRecord, runId: UUID, n: Int): Pair<RunRecord, dk.egernet.factory.RunBlockerDto> {
+        val run = runs.get(runId) ?: throw notFound("Run not found")
+        if (run.ownerId != user.id) throw forbidden("Only the owner of this run can work on its blockers")
+        if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}; its blockers can only be worked on while it needs a human", "run_not_waiting")
+        val blocker = run.escalation?.blockers?.getOrNull(n - 1) ?: throw blockerNotFound(n)
+        return run to blocker
+    }
+
+    /**
+     * The owner resolves blocker [n] ([state] `resolved`, with an optional [note]; a decision blocker needs the decision
+     * text as [note] and becomes `confirmed`) or reopens it ([state] `open`, which clears the note). Never changes its check.
+     */
+    fun setBlocker(user: UserRecord, runId: UUID, n: Int, state: String, note: String?): RunRecord {
+        requireBlocker(user, runId, n)
+        if (state != dk.egernet.factory.BlockerState.RESOLVED && state != dk.egernet.factory.BlockerState.OPEN) {
+            throw badRequest("state must be resolved or open")
+        }
+        if (note != null && note.length > Verdicts.NOTE_CAP) throw badRequest("note is too long (at most ${Verdicts.NOTE_CAP} characters)")
+        val text = note?.trim()?.takeIf { it.isNotEmpty() }
+        val at = now().iso()
+        runs.updateEscalation(runId) { e ->
+            val b = e?.blockers?.getOrNull(n - 1) ?: throw blockerNotFound(n)
+            val next = when {
+                state == dk.egernet.factory.BlockerState.OPEN -> b.copy(state = dk.egernet.factory.BlockerState.OPEN, note = null, by = user.username, at = at)
+                b.decision -> {
+                    if (text == null) throw unprocessable("Write the decision to confirm this blocker", "decision_required")
+                    b.copy(state = dk.egernet.factory.BlockerState.CONFIRMED, note = text, by = user.username, at = at)
+                }
+                else -> b.copy(state = dk.egernet.factory.BlockerState.RESOLVED, note = text, by = user.username, at = at)
+            }
+            e.copy(blockers = e.blockers.mapIndexed { i, old -> if (i == n - 1) next else old }) to Unit
+        }
+        log.info("Run {}: blocker {} set to {} by {}", runId, n, state, user.username)
+        publish(runId)
+        publishRelease(runId)
+        return runs.get(runId)!!
+    }
+
+    /** The run's release on the feed, so that its held row shows the current number of open blockers. */
+    private fun publishRelease(runId: UUID) {
+        val releaseId = runs.get(runId)?.releaseId ?: return
+        runCatching { releaseStore?.get(releaseId)?.let { bus.emitFeed(FeedItem.Release(it.toDto())) } }
+            .onFailure { log.warn("Publishing release {} failed: {}", releaseId, it.message) }
+    }
+
+    /**
+     * "Run in sandbox" for blocker [n]: its stored commands run in order in a sandbox created for the check and removed
+     * afterwards (docs/ARCHITECTURE.md §6 "Escalation blockers"). Answers at once with the check `running`.
+     */
+    suspend fun startBlockerCheck(user: UserRecord, runId: UUID, n: Int): RunRecord {
+        requireBlocker(user, runId, n)
+        talkLocks.computeIfAbsent(runId) { Mutex() }.withLock {
+            val (r, b) = requireBlocker(user, runId, n)
+            if (b.commands.isEmpty()) throw conflict("This blocker has no commands to run", "blocker_has_no_commands")
+            if (r.reviewState == ReviewState.RUNNING) throw reviewInProgress()
+            r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
+            if (checkJobs.containsKey(runId) || r.escalation?.blockers?.any { it.check?.state == dk.egernet.factory.BlockerCheckState.RUNNING } == true) {
+                throw checkRunning()
+            }
+            val decision = r.sandboxJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunSandboxDto.serializer(), it) }.getOrNull() }
+            if (!sandboxes.enabled || decision?.state != "approved") {
+                val why = if (!sandboxes.enabled) "Sandboxes are switched off on this server." else decision?.reason ?: "The run has no sandbox decision."
+                throw conflict("This run has no sandbox: $why", "sandbox_unavailable")
+            }
+            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+                throw conflict("The run's worktree is gone, so its commands cannot run", "run_worktree_missing")
+            }
+            val check = dk.egernet.factory.BlockerCheckDto(dk.egernet.factory.BlockerCheckState.RUNNING, user.username, now().iso())
+            runs.updateEscalation(runId) { e ->
+                (e?.copy(blockers = e.blockers.mapIndexed { i, old -> if (i == n - 1) old.copy(check = check) else old }) ?: throw blockerNotFound(n)) to Unit
+            }
+            val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) { runBlockerCheck(runId, n, b.commands) }
+            val entry = BlockerCheckJob(n, job)
+            checkJobs[runId] = entry
+            job.invokeOnCompletion { checkJobs.remove(runId, entry) }
+            job.start()
+        }
+        log.info("Run {}: {} runs the commands of blocker {} in the sandbox", runId, user.username, n)
+        publish(runId)
+        return runs.get(runId)!!
+    }
+
+    private fun blockerNotFound(n: Int) = ApiException(io.ktor.http.HttpStatusCode.NotFound, "blocker_not_found", "Blocker $n not found")
+
+    /** 409 `check_running`. */
+    private fun checkRunning() = conflict("The commands of a blocker are running in the sandbox; wait for them or stop them", "check_running")
+
+    /** Stops the running check of blocker [n] ("Stop"): its sandbox is removed and the check ends `stopped`. */
+    suspend fun stopBlockerCheck(user: UserRecord, runId: UUID, n: Int): RunRecord {
+        requireBlocker(user, runId, n)
+        val entry = checkJobs[runId]?.takeIf { it.blocker == n } ?: throw conflict("No check of this blocker is running", "check_not_running")
+        entry.stopMessage = "Stopped by ${user.username}"
+        entry.job.cancel()
+        entry.job.join()
+        publish(runId)
+        return runs.get(runId)!!
+    }
+
+    /** Stops run [runId]'s blocker check, if one runs, and waits for it to record [message] and remove its sandbox. */
+    private suspend fun stopCheckJob(runId: UUID, message: String) {
+        val entry = checkJobs[runId] ?: return
+        if (entry.stopMessage == null) entry.stopMessage = message
+        entry.job.cancel()
+        entry.job.join()
+    }
+
+    /**
+     * The check job: the sandbox decision made again as an update round makes it, then [commands] one by one with the
+     * sandbox tool (logged in the latest approver stage's transcript), stopping at the first that fails. The sandbox is
+     * always released, and the result recorded on blocker [n].
+     */
+    private suspend fun runBlockerCheck(runId: UUID, n: Int, commands: List<String>) {
+        val results = mutableListOf<dk.egernet.factory.BlockerCheckResultDto>()
+        var state = dk.egernet.factory.BlockerCheckState.ERROR
+        var message: String? = null
+        try {
+            val run = runs.get(runId) ?: return
+            val owner = owner(run)
+            val home = workspaces.home(owner.username)
+            val base = runContext(run, owner)
+            val id = identity(owner)
+            val definition = sandboxDefinitionSource(run, owner, id, memberReleaseBase(run), base.baseRef, base.targetBranch, base.defaultBranch, home)
+            val decision = sandboxes.prepare(
+                runId, run.repo, base.worktree, definition, home, definitionRepo = prRepo(run), runDir = base.root, projectFiles = base.projectFilesDir,
+            )
+            val session = runs.stages(runId).lastOrNull { it.role == "approver" && it.sessionId != null }?.sessionId
+            when {
+                decision.state != "approved" -> message = decision.reason
+                session == null -> message = "The run has no approver transcript to log the commands in."
+                else -> {
+                    state = dk.egernet.factory.BlockerCheckState.PASSED
+                    for (command in commands) {
+                        val answer = sandboxes.exec(runId, session, command, timeoutSeconds = null)
+                        if (answer.isError) {
+                            state = dk.egernet.factory.BlockerCheckState.ERROR
+                            message = answer.text
+                            break
+                        }
+                        val o = runCatching { AppJson.parseToJsonElement(answer.text) as JsonObject }.getOrNull()
+                        val exit = o?.get("exitCode")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                        val timedOut = o?.get("timedOut")?.jsonPrimitive?.contentOrNull == "true"
+                        results += dk.egernet.factory.BlockerCheckResultDto(
+                            command, exit, timedOut,
+                            o?.get("durationMs")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0,
+                            o?.get("output")?.jsonPrimitive?.contentOrNull.orEmpty().takeLast(Verdicts.CHECK_OUTPUT_CAP),
+                            o?.get("truncated")?.jsonPrimitive?.contentOrNull == "true" ||
+                                (o?.get("output")?.jsonPrimitive?.contentOrNull?.length ?: 0) > Verdicts.CHECK_OUTPUT_CAP,
+                        )
+                        recordCheck(runId, n, null, null, results)
+                        if (timedOut || exit != 0) {
+                            state = dk.egernet.factory.BlockerCheckState.FAILED
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            state = dk.egernet.factory.BlockerCheckState.STOPPED
+            message = checkJobs[runId]?.stopMessage ?: "The run's sandbox was removed"
+            throw e
+        } catch (e: Exception) {
+            log.warn("Run {}: the check of blocker {} failed: {}", runId, n, Transient.describe(e))
+            state = dk.egernet.factory.BlockerCheckState.ERROR
+            message = e.message ?: Transient.describe(e)
+        } finally {
+            withContext(NonCancellable) {
+                sandboxes.release(runId)
+                runCatching { recordCheck(runId, n, state, message?.let { Verdicts.cap(it.trim(), Verdicts.NOTE_CAP) }, results) }
+                    .onFailure { log.warn("Run {}: recording the check of blocker {} failed: {}", runId, n, it.message) }
+                publish(runId)
+            }
+        }
+    }
+
+    /** Records the results so far of blocker [n]'s running check, and with [state] its end. */
+    private fun recordCheck(runId: UUID, n: Int, state: String?, message: String?, results: List<dk.egernet.factory.BlockerCheckResultDto>) {
+        runs.updateEscalation(runId) { e ->
+            val b = e?.blockers?.getOrNull(n - 1)
+            val c = b?.check?.takeIf { it.state == dk.egernet.factory.BlockerCheckState.RUNNING } ?: return@updateEscalation null to Unit
+            val next = if (state == null) c.copy(results = results.toList())
+                else c.copy(state = state, endedAt = now().iso(), message = message, results = results.toList())
+            e.copy(blockers = e.blockers.mapIndexed { i, old -> if (i == n - 1) old.copy(check = next) else old }) to Unit
+        }
+        if (state == null) publish(runId)
     }
 
     /** 409 `partial_not_supported`: a release or sync run cannot be a partial delivery. */
@@ -2617,6 +2841,28 @@ class Orchestrator(
     }
 
     /**
+     * Where the run's sandbox definitions come from for this decision (docs/ARCHITECTURE.md §5 "The run's decision"):
+     * [sandboxDefinitionRef] resolved to a commit once, now, in the owner's clone (the target member's for a workspace
+     * run), never through the run's worktree. Both definition files are read from that commit, and a prepared image is
+     * made from it. A failed resolution is returned with its error (the decisions are then `invalid`), not thrown.
+     */
+    private suspend fun sandboxDefinitionSource(
+        run: RunRecord, owner: UserRecord, id: AgentIdentity, memberBase: String?, baseRef: String, target: String, defaultBranch: String, home: Path,
+    ): DefinitionSource {
+        val ref = sandboxDefinitionRef(run, owner, id, memberBase, baseRef, target, defaultBranch, home)
+        val mainDir = workspaces.mainDir(owner.username, run.repo)
+        return pinDefinition(run.id, if (run.targetRepo != null) workspaces.memberPath(mainDir, run.targetDir!!) else mainDir, ref, home)
+    }
+
+    /** [ref] resolved to a commit in the clone [cloneDir] (never a run's worktree); a failure is returned with its error. */
+    private suspend fun pinDefinition(runId: UUID, cloneDir: Path, ref: String, home: Path): DefinitionSource = try {
+        DefinitionSource(cloneDir, ref, withContext(Dispatchers.IO) { workspaces.git.resolveCommit(cloneDir, ref, home) })
+    } catch (e: Exception) {
+        log.warn("Run {}: resolving the sandbox definition ref {} failed: {}", runId, ref, e.message)
+        DefinitionSource(cloneDir, ref, null, e.message ?: e.javaClass.simpleName)
+    }
+
+    /**
      * The ref the run's sandbox definition is read from (docs/ARCHITECTURE.md §5 "The run's decision"): [baseRef] for a
      * single run, the default branch for a release run, the member's base branch (fetched) for a member release run
      * ([memberBase]). The same rule at the run's start and in an update round.
@@ -2646,6 +2892,9 @@ class Orchestrator(
     private suspend fun reviewers(
         runId: UUID, round: Int, owner: UserRecord, ctx: RunContext, reviewSandbox: Boolean = false, prompt: (String) -> String,
     ): Map<String, Verdict> = (try {
+        reviewRefs[runId] = withContext(Dispatchers.IO) { currentRefs(ctx, owner) }
+        // As the review prompts list them: a `previous` reference is checked against the same list.
+        val previousCounts = REVIEWER_ROLES.associateWith { previousFindingsOf(runId, it, round)?.size ?: 0 }
         coroutineScope {
             REVIEWER_ROLES.map { role ->
                 async {
@@ -2655,22 +2904,38 @@ class Orchestrator(
                         extraTools = if (!ui) emptySet()
                             else Screenshots.TOOLS + (if (reviewSandbox) dk.egernet.factory.sandbox.SandboxManager.TOOLS else emptySet()),
                         sandboxScope = SandboxScope.REVIEW)
-                    val v = parseVerdict(r, setOf("PASS", "CHANGES"))
+                    val v = parseVerdict(r, setOf("PASS", "CHANGES"), previousCount = previousCounts[role] ?: 0)
                     if (v == null) {
                         finishStage(runId, role, round, null, "No valid verdict in the agent's output", emptyList(), failed = true)
                         null
                     } else {
-                        finishStage(runId, role, round, v.verdict, v.summary, v.findings)
+                        finishStage(runId, role, round, v.verdict, v.summary, v.findings, v.details())
                         role to v
                     }
                 }
             }.awaitAll()
         }
     } finally {
+        reviewRefs.remove(runId)
         if (reviewSandbox) withContext(NonCancellable) { sandboxes.releaseReview(runId) }
     }).let { list ->
         if (list.any { it == null }) throw StageFailed("A reviewer did not return a valid verdict")
         list.filterNotNull().toMap()
+    }
+
+    /**
+     * Where the reviewers of a round work (see [dk.egernet.factory.agent.ReviewRefs]): the target branch and the merge
+     * base of the base ref and HEAD for a "before", the run's branch and HEAD for an "after". Each value is null when
+     * git cannot tell. Blocking.
+     */
+    private fun currentRefs(ctx: RunContext, owner: UserRecord): dk.egernet.factory.agent.ReviewRefs {
+        val home = workspaces.home(owner.username)
+        return dk.egernet.factory.agent.ReviewRefs(
+            baseName = ctx.targetBranch,
+            baseSha = runCatching { workspaces.git.mergeBaseSha(ctx.worktree, ctx.baseRef, home) }.getOrNull(),
+            branch = ctx.branch,
+            headSha = runCatching { workspaces.git.head(ctx.worktree, home) }.getOrNull(),
+        )
     }
 
     // ------------------------------------------------------------ sync runs (docs/ARCHITECTURE.md §6 "Bringing a release up to date")
@@ -2704,8 +2969,10 @@ class Orchestrator(
         val defaultRef = setUp.defaultRef
         val start = setUp.start
         val files = withContext(Dispatchers.IO) { snapshotProjectFiles(runs.get(run.id)!!) }
-        // The sandbox decision is the default branch's, as for release runs (docs/ARCHITECTURE.md §5 "The run's decision").
-        val sandbox = sandboxes.prepare(run.id, run.repo, root, defaultRef, home, projectFiles = files?.second)
+        // The sandbox decision is the default branch's, as for release runs, pinned to its commit in the owner's clone
+        // (docs/ARCHITECTURE.md §5 "The run's decision").
+        val definition = pinDefinition(run.id, workspaces.mainDir(owner.username, run.repo), defaultRef, home)
+        val sandbox = sandboxes.prepare(run.id, run.repo, root, definition, home, projectFiles = files?.second)
         val runFiles = files?.let { withContext(Dispatchers.IO) { markRequired(run.id, it.first, sandbox) } }
         publish(run.id)
         requireProjectFiles(sandbox, runFiles)
@@ -2971,11 +3238,14 @@ class Orchestrator(
                 " Requesting reviewers failed: ${(e.message ?: e.javaClass.simpleName).take(300)}."
             }
         }
+        // A structured escalation is summed up by its headline, with its blockers after the last paragraph.
+        val escalation = v.escalation()
         val text = "**Agern: ready for review.** Pull request ${run.prUrl} passed all reviewers. Approver's assessment " +
-            "(${v.verdict}): ${v.summary}\n\nThis project merges on GitHub: review and merge the pull request there. Agern does " +
-            "not merge it and follows it until it is merged or closed.$note"
+            "(${v.verdict}): ${escalation?.headline ?: v.summary}\n\nThis project merges on GitHub: review and merge the pull request there. Agern does " +
+            "not merge it and follows it until it is merged or closed.$note" +
+            (escalation?.let { Verdicts.escalationMarkdown(it) }?.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty())
         bestEffort { client.comment(org, run.repo, run.issueNumber, text) }
-        if (run.targetRepo != null) bestEffort { client.comment(org, prRepo(run), pr, text) }
+        if (run.targetRepo != null || escalation != null) bestEffort { client.comment(org, prRepo(run), pr, text) }
         bestEffort { client.removeLabel(org, run.repo, run.issueNumber, "needs-human") }
         // The pushed branch and the open pull request stay; the local worktree is no longer needed.
         cleanupWorktree(run.id, merged = false)
@@ -3085,14 +3355,61 @@ class Orchestrator(
     }
 
     /**
-     * After a review round: one comment on the pull request listing the screenshots the reviewers of [round] attached,
-     * pointing at the run page (docs/ARCHITECTURE.md §6 "Screenshots"). Nothing for a round without screenshots; the
-     * images themselves never go to GitHub. Blocking.
+     * After a review round: one comment on the pull request listing the unpaired screenshots the reviewers of [round]
+     * attached, pointing at the run page (docs/ARCHITECTURE.md §6 "Screenshots"). Nothing for a round without them; these
+     * images never go to GitHub (pairs get [screenshotPairsComment]). Blocking.
      */
     private fun screenshotNote(run: RunRecord, client: GitHubClient, round: Int) {
         val pr = run.prNumber ?: return
         screenshotNoteText(cfg, run.repo, run.id, round, runs.stages(run.id), screenshots.forRun(run.id))
             ?.let { client.comment(org, prRepo(run), pr, it) }
+    }
+
+    /**
+     * After a review round in which a reviewer attached a paired screenshot: creates or edits the run's one "Agern:
+     * before/after screenshots" comment on its pull request (docs/ARCHITECTURE.md §6 "Screenshots"). The images it shows
+     * are uploaded to [ScreenshotPairs.BRANCH] first when [Config.screenshotPrImages] is on; without them (switched off,
+     * or the upload failed) the cells point at the run page. A deleted comment is created again. Blocking.
+     */
+    private fun screenshotPairsComment(run: RunRecord, client: GitHubClient, round: Int) {
+        val pr = run.prNumber ?: return
+        val stages = runs.stages(run.id)
+        val shots = screenshots.forRun(run.id)
+        val thisRound = stages.filter { it.round == round }.map { it.id }.toSet()
+        if (shots.none { it.pair != null && it.stageId in thisRound }) return
+        val pairs = ScreenshotPairs.pairs(stages, shots)
+        if (pairs.isEmpty()) return
+        val repo = prRepo(run)
+        val urls = if (!cfg.screenshotPrImages) emptyMap() else {
+            val shown = ScreenshotPairs.shown(pairs)
+            val stored = shown.mapNotNull { m -> m.githubUrl?.let { m.id to it } }.toMap()
+            val missing = shown.filter { it.githubUrl == null }
+            val uploaded = if (missing.isEmpty()) emptyMap() else runCatching {
+                val files = missing.mapNotNull { m -> screenshots.data(m.id)?.let { ScreenshotPairs.uploadPath(run.id, m) to (m to it) } }.toMap()
+                if (files.isEmpty()) return@runCatching emptyMap()
+                val sha = client.uploadFiles(org, repo, ScreenshotPairs.BRANCH, files.mapValues { it.value.second },
+                    "Screenshots of Agern run ${run.id}")
+                files.map { (path, v) ->
+                    val url = access.github.blobUrl(org, repo, sha, path)
+                    screenshots.setGithubUrl(v.first.id, url)
+                    v.first.id to url
+                }.toMap()
+            }.getOrElse { e ->
+                log.warn("Uploading the screenshots of run {} to {} failed: {}", run.id, ScreenshotPairs.BRANCH, e.message)
+                emptyMap()
+            }
+            stored + uploaded
+        }
+        val body = ScreenshotPairs.commentText(cfg, run.repo, run.id, round, pairs, urls)
+        run.screenshotsCommentId?.let { id ->
+            try {
+                client.updateComment(org, repo, id, body)
+                return
+            } catch (e: GitHubException) {
+                if (e.status != 404) throw e
+            }
+        }
+        runs.setScreenshotsCommentId(run.id, client.createComment(org, repo, pr, body))
     }
 
     /**
@@ -3263,11 +3580,21 @@ class Orchestrator(
         runs.stages(runId).lastOrNull { it.role == role && it.round == round }
             ?: runs.createStage(runId, role, round, preferences.effective(runs.get(runId)!!.ownerId).model(role))
 
-    private fun finishStage(runId: UUID, role: String, round: Int, verdict: String?, summary: String?, findings: List<FindingDto>, failed: Boolean = false) {
+    private fun finishStage(
+        runId: UUID, role: String, round: Int, verdict: String?, summary: String?, findings: List<FindingDto>,
+        details: dk.egernet.factory.StageDetailsDto? = null, failed: Boolean = false,
+    ) {
         val st = stageRecord(runId, role, round)
-        runs.finishStage(st.id, if (failed) "failed" else "done", verdict, summary, findings)
+        runs.finishStage(st.id, if (failed) "failed" else "done", verdict, summary, findings, details)
         publish(runId)
     }
+
+    /**
+     * The findings of [role]'s latest verdict on run [runId] in a round before [round] (docs/ARCHITECTURE.md §6
+     * "Verdicts"); null when the role has no earlier verdict on the run.
+     */
+    private fun previousFindingsOf(runId: UUID, role: String, round: Int): List<FindingDto>? =
+        runs.stages(runId).filter { it.role == role && it.verdict != null && it.round < round }.maxByOrNull { it.round }?.findings
 
     private fun skipStage(runId: UUID, role: String) {
         runs.stages(runId).filter { it.role == role && it.status == "pending" }.forEach {
@@ -3276,13 +3603,18 @@ class Orchestrator(
         publish(runId)
     }
 
-    private fun needsHuman(run: RunRecord, owner: UserRecord, reason: String) {
+    /**
+     * The run waits for a human: label, issue comment, status. With a structured [escalation] the comment carries its
+     * Markdown block, and the pull request gets the same first line and block (docs/ARCHITECTURE.md §6 "Escalation blockers").
+     */
+    private fun needsHuman(run: RunRecord, owner: UserRecord, reason: String, escalation: dk.egernet.factory.RunEscalationDto? = null) {
         val client = gh(owner)
+        val block = escalation?.let { Verdicts.escalationMarkdown(it) }?.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty()
         bestEffort { client.addLabels(org, run.repo, run.issueNumber, listOf("needs-human")) }
         bestEffort {
             client.comment(
                 org, run.repo, run.issueNumber,
-                "**Agern: needs a human.** $reason\n\nPull request: ${run.prUrl ?: "(none)"}\n\n" + if (run.mergePolicy == MergePolicy.GITHUB) {
+                "**Agern: needs a human.** $reason$block\n\nPull request: ${run.prUrl ?: "(none)"}\n\n" + if (run.mergePolicy == MergePolicy.GITHUB) {
                     "This project merges on GitHub: the pull request can be reviewed and merged there; Agern does not merge it."
                 } else {
                     "The run owner (@${owner.githubLogin ?: owner.username}) can merge it with `/factory approve ${run.id}` in the Agern chat or the Approve button on the run page." +
@@ -3290,6 +3622,7 @@ class Orchestrator(
                 },
             )
         }
+        if (escalation != null) run.prNumber?.let { pr -> bestEffort { client.comment(org, prRepo(run), pr, "**Agern: needs a human.** $reason$block") } }
         runs.setStatus(run.id, RunStatus.NEEDS_HUMAN, reason)
         publish(run.id)
     }
@@ -3804,12 +4137,22 @@ class Orchestrator(
             client.comment(org, prRepo(run), pr,
                 "**Agern:** @${user.username} merged this pull request although its checks had not passed on `${headSha.take(7)}` ($detail).")
         }
-        afterMerge(run, client, pr, " (approved by @${user.username}, despite checks: $detail)")
+        afterMerge(run, client, pr, " (approved by @${user.username}, despite checks: $detail)", humanApprover = user.username)
     }
 
-    /** After the pull request [pr] is squash-merged: comments, the issue, the worktree, the pointer bump, `merged`. Blocking. */
-    private fun afterMerge(run: RunRecord, client: GitHubClient, pr: Int, approval: String) {
+    /**
+     * After the pull request [pr] is squash-merged: comments, the issue, the worktree, the pointer bump, `merged`. Blocking.
+     * [humanApprover]: who merged it anyway; otherwise the run's recorded approver (null: the approver agent).
+     */
+    private fun afterMerge(run: RunRecord, client: GitHubClient, pr: Int, approval: String, humanApprover: String? = null) {
         bestEffort { client.removeLabel(org, run.repo, run.issueNumber, "needs-human") }
+        // Merged by a person after the approver escalated: the blockers' states go on the pull request, once.
+        val now = runs.get(run.id) ?: run
+        val approver = humanApprover ?: now.mergeApprovedBy
+        val escalation = now.escalation?.takeIf { it.blockers.isNotEmpty() }
+        if (approver != null && escalation != null) {
+            bestEffort { client.comment(org, prRepo(run), pr, Verdicts.mergeComment(approver, escalation)) }
+        }
         if (run.releaseId != null && run.baseBranch != null && run.targetRepo != null) {
             bestEffort {
                 client.comment(org, run.repo, run.issueNumber,
@@ -4329,32 +4672,9 @@ class Orchestrator(
 
     // ------------------------------------------------------------ verdict parsing
 
-    fun parseVerdict(r: StageAgentResult, allowed: Set<String>): Verdict? {
-        val candidates = mutableListOf<JsonElement>()
-        r.structuredOutput?.let { candidates += it }
-        r.resultText?.let { t ->
-            runCatching { candidates += AppJson.parseToJsonElement(t.trim()) }
-            Regex("\\{[\\s\\S]*}").find(t)?.let { m -> runCatching { candidates += AppJson.parseToJsonElement(m.value) } }
-        }
-        for (c in candidates) {
-            val o = c as? JsonObject ?: continue
-            val verdict = o["verdict"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: continue
-            if (verdict !in allowed) continue
-            val summary = o["summary"]?.jsonPrimitive?.contentOrNull ?: ""
-            val findings = runCatching {
-                o["findings"]?.jsonArray?.mapNotNull { f ->
-                    val fo = f as? JsonObject ?: return@mapNotNull null
-                    FindingDto(
-                        severity = fo["severity"]?.jsonPrimitive?.contentOrNull ?: "minor",
-                        file = fo["file"]?.jsonPrimitive?.contentOrNull,
-                        detail = fo["detail"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
-                    )
-                } ?: emptyList()
-            }.getOrDefault(emptyList())
-            return Verdict(verdict, summary, findings)
-        }
-        return null
-    }
+    /** [previousCount]: how many previous findings the review prompt listed (docs/ARCHITECTURE.md §6 "Verdicts"). */
+    fun parseVerdict(r: StageAgentResult, allowed: Set<String>, previousCount: Int = 0): Verdict? =
+        Verdicts.parse(r.structuredOutput, r.resultText, allowed, previousCount)
 
     // ------------------------------------------------------------ prompts
 
@@ -4459,8 +4779,7 @@ class Orchestrator(
         append(migrationLine(c)).append('\n')
         append(sandboxLine(c)).append(sandboxVmLine(c)).append(projectFilesLine(c)).append('\n')
         for ((role, v) in changes) {
-            append("### Reviewer: $role — ${v.verdict}\n${v.summary}\n")
-            v.findings.forEach { f -> append("- [${f.severity}] ${f.file ?: "(general)"}: ${f.detail}\n") }
+            append(Verdicts.reviewBlock("### Reviewer: $role — ${v.verdict}", v.headline, v.summary, v.findings))
             append('\n')
         }
         append("End with a short summary of what you changed for each finding.")
@@ -4748,8 +5067,7 @@ class Orchestrator(
         append("finding is wrong, do not change the code for it; explain why in your final summary.\n")
         append(sandboxLine(c)).append(projectFilesLine(c)).append('\n')
         for ((role, v) in changes) {
-            append("### Reviewer: $role — ${v.verdict}\n${v.summary}\n")
-            v.findings.forEach { f -> append("- [${f.severity}] ${f.file ?: "(general)"}: ${f.detail}\n") }
+            append(Verdicts.reviewBlock("### Reviewer: $role — ${v.verdict}", v.headline, v.summary, v.findings))
             append('\n')
         }
         append("End with a short summary of what you changed for each finding.")
@@ -4772,8 +5090,8 @@ class Orchestrator(
         append("touched? Do not review the features themselves: they were reviewed when they were built.\n\n")
         append(releaseBlock)
         append("\n<builder_summary>\n").append(builderSummary.ifEmpty { "(none)" }).append("\n</builder_summary>\n\n")
-        append("Answer through the structured output: verdict `PASS` or `CHANGES`, a summary, and findings ")
-        append("(severity blocker|major|minor|nit, file or null, detail). Use `CHANGES` only for findings that must be fixed before release.")
+        previousFindingsOf(c.runId, role, round)?.let { append(Verdicts.previousFindings(it)).append('\n') }
+        append(REVIEW_ANSWER).append(" Use `CHANGES` only for findings that must be fixed before release.")
     }
 
     /** [followUp]: the follow-up round number when this reviews changes from the conversation ([builderSummary] is then the advisor's). */
@@ -4795,7 +5113,7 @@ class Orchestrator(
         |
         |${c.workspaceBlock}Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`, `${c.git} log ${c.baseRef}..HEAD` and by reading the code; run tests or
         |the app where that helps your review.
-        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c) + (if (reviewSandbox) reviewSandboxLine(c) else "") else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
+        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c) + (if (reviewSandbox) reviewSandboxLine(c) else "") + pairNote(c, role, spec, reviewSandbox) else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
         |${c.releaseNote}${c.issueText}
         |<spec>
         |$spec
@@ -4805,8 +5123,7 @@ class Orchestrator(
         |${builderSummary.ifEmpty { "(none)" }}
         |</$tag>
         |
-        |Answer through the structured output: verdict `PASS` or `CHANGES`, a summary, and findings
-        |(severity blocker|major|minor|nit, file or null, detail). Use `CHANGES` only for findings that must be fixed before merge.
+        |${previousFindingsOf(c.runId, role, round)?.let { Verdicts.previousFindings(it) + "\n" }.orEmpty()}$REVIEW_ANSWER Use `CHANGES` only for findings that must be fixed before merge.
     """.trimMargin()
     }
 
@@ -4816,6 +5133,50 @@ class Orchestrator(
             "`${c.memberDir?.let { "$it/" }.orEmpty()}.agern/preview.md` " +
             "first if the repository has one). Agern itself listens on port ${cfg.port} on this host: never start anything on " +
             "that port, never stop or call that server, and never use a production service.\n"
+
+    /**
+     * For the ux and ui-design reviewers: what to do about before/after pairs (docs/ARCHITECTURE.md §6 "Screenshots").
+     * A role with befores in this run re-captures their afters; otherwise the ux reviewer captures the spec's "Reproduce
+     * in the UI" state on the base commit and on this branch. Empty when neither applies.
+     */
+    private fun pairNote(c: RunContext, role: String, spec: String, reviewSandbox: Boolean): String {
+        val stages = runs.stages(c.runId)
+        val roleStages = stages.filter { it.role == role }.map { it.id }.toSet()
+        val befores = screenshots.forRun(c.runId).filter { it.stageId in roleStages && it.side == dk.egernet.factory.db.NewScreenshot.BEFORE }
+        if (befores.isNotEmpty()) {
+            val latest = befores.groupBy { it.pair!! }.map { (pair, l) -> pair to l.last() }
+            return "Before/after pairs of earlier rounds:\n" +
+                latest.joinToString("\n") { (pair, m) -> "- `$pair` — \"${m.caption}\" (${m.width}×${m.height})" } + "\n" +
+                "Re-capture the **after** of each on the current head with factory_attach_screenshot, the same `pair` id, " +
+                "`side: \"after\"`, the same viewport, theme and state. Do not rebuild the base version: the befores stay as they are.\n"
+        }
+        if (!ScreenshotPairs.hasReproSection(spec)) return ""
+        if (role != "ux") {
+            return "The ux reviewer attaches the before/after pair for the spec's \"Reproduce in the UI\" section; do not repeat " +
+                "it. A pair of your own is welcome when it supports a finding.\n"
+        }
+        val sha = reviewRefs[c.runId]?.baseSha
+        val target = c.targetBranch
+        val commit = if (sha != null) "the base commit `$sha` of `$target`"
+            else "the base commit of `$target` (find it with `${c.git} merge-base ${c.baseRef} HEAD`)"
+        val shaArg = sha ?: "<base commit>"
+        val export = if (reviewSandbox) {
+            "Get the base version into the review sandbox: make one `factory_sandbox_exec` call first, so the sandbox and its " +
+                "output directory exist; then on the host run `mkdir -p .agern-run/review/base && ${c.git} archive $shaArg | " +
+                "tar -x -C .agern-run/review/base`; in the container run `cp -a /run/agern-review/base /tmp/base`, then build " +
+                "and start it there on another port than the head version."
+        } else {
+            val dir = "/tmp/agern-base-${c.runId.toString().take(8)}"
+            "Get the base version with `mkdir -p $dir && ${c.git} archive $shaArg | tar -x -C $dir`, start it on a free port " +
+                "(never port ${cfg.port}) and delete the directory afterwards."
+        }
+        return "Before/after pair: the spec has a \"Reproduce in the UI\" section. Capture that state twice with the same " +
+            "script, viewport and theme: first on $commit, then on this branch. Attach them with factory_attach_screenshot and " +
+            "the same `pair` id (e.g. `repro`), `side: \"before\"` first, then `side: \"after\"`, with the same caption naming " +
+            "page, state, viewport and theme. $export If the state cannot be reproduced on the base (the app does not start, " +
+            "the bug does not show), attach the after as a plain screenshot and say in your summary what you tried and what " +
+            "failed; this never changes your verdict.\n"
+    }
 
     /** For the ux and ui-design reviewers of a run with a review sandbox (docs/ARCHITECTURE.md §5 "Review sandbox"). */
     private fun reviewSandboxLine(c: RunContext) =
@@ -4840,11 +5201,13 @@ class Orchestrator(
         append("Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`. You cannot edit files.\n\n")
         append(c.issueText).append("<spec>\n").append(spec).append("\n</spec>\n\n<reviews>\n")
         for ((role, v) in reviews) {
-            append("### $role — ${v.verdict}\n${v.summary}\n")
-            v.findings.forEach { f -> append("- [${f.severity}] ${f.file ?: "(general)"}: ${f.detail}\n") }
+            append(Verdicts.reviewBlock("### $role — ${v.verdict}", v.headline, v.summary, v.findings))
             append('\n')
         }
-        append("</reviews>\n\nAnswer through the structured output: verdict `APPROVE` or `ESCALATE` and a summary.")
+        append("</reviews>\n\nAnswer through the structured output: verdict `APPROVE` or `ESCALATE`, a `summary` of two to five ")
+        append("sentences and a one-sentence `headline`. On `ESCALATE` also give `blockers` (one per independent concern: `title`, `why`, ")
+        append("`resolve`, optional `commands`, `decision`), `evidence` and non-blocking `notes`; on `APPROVE` optional `evidence` and `notes`, ")
+        append("no blockers.")
     }
 
     /** The approver's paragraph for a partial delivery (docs/ARCHITECTURE.md §6 "Partial delivery"). */
@@ -4887,6 +5250,12 @@ class Orchestrator(
 
     companion object {
         val READ_ONLY_TOOLS = listOf("Edit", "Write", "NotebookEdit")
+
+        /** The closing sentence of every review prompt: the fields of a reviewer's structured verdict. */
+        const val REVIEW_ANSWER = "Answer through the structured output: verdict `PASS` or `CHANGES`, a one-sentence `headline`, " +
+            "a `summary` of two or three sentences, `checked` (short bullets of what you verified and found fine), and `findings`, " +
+            "each one problem with `severity` (blocker|major|minor|nit), `file` (or null), `line`/`endLine` when known, `problem` " +
+            "(one sentence), `impact`, `reproduce` (steps; commands in backticks) and `fix`."
 
         /** [readPullForGate]'s state for a pull request GitHub does not find. */
         private const val MISSING_PULL = "missing"
@@ -4985,7 +5354,8 @@ class Orchestrator(
         ): String? {
             val byStage = shots.groupBy { it.stageId }
             val lines = REVIEWER_ROLES.flatMap { role ->
-                stages.filter { it.role == role && it.round == round }.flatMap { st -> byStage[st.id].orEmpty().map { role to it.caption } }
+                stages.filter { it.role == role && it.round == round }
+                    .flatMap { st -> byStage[st.id].orEmpty().filter { it.pair == null }.map { role to it.caption } }
             }
             if (lines.isEmpty()) return null
             val n = lines.size

@@ -126,3 +126,76 @@ test('a UI change with screenshots, and a change without UI files, show no warni
   await expect(pill(page)).toHaveText('merged', { timeout: 45_000 });
   await expect(page.locator('.run-warning')).toHaveCount(0);
 });
+
+test('a UI bug’s before/after pair shows side by side at the top of the run page, per round', async ({ page }) => {
+  await login(page, 'alice');
+  await newIssue(page, 'Pair worth comparing', 'A bug visible in the UI. fake:pair fake:changes');
+  await startRunFor(page, 'Pair worth comparing');
+  // No reloads: the pair arrives with the run over the feed.
+  await expect(pill(page)).toHaveText('merged', { timeout: 45_000 });
+
+  const section = page.locator('section#screenshots');
+  await expect(section.getByRole('heading', { name: /Screenshots/ })).toHaveText('Screenshots 1 pair');
+  // Between the warnings and the pipeline.
+  const order = await page.evaluate(() => {
+    const s = document.getElementById('screenshots')!;
+    const p = document.querySelector('.pipeline')!;
+    return s.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING;
+  });
+  expect(order).toBeTruthy();
+  const card = section.locator('.pair');
+  await expect(card).toHaveCount(1);
+  await expect(card.locator('.pair-head')).toContainText('Fake run page, 1280×800, dark theme');
+  await expect(card.locator('.pair-head .tag')).toHaveText('ux');
+  await expect(card.locator('.pair-label').first()).toHaveText(/^Before \(main @ [0-9a-f]{7}\)$/);
+  await expect(card.locator('.pair-label').nth(1)).toHaveText(/^After \(factory\/issue-\d+-pair-worth-comparing-[0-9a-f]{8} @ [0-9a-f]{7}\)$/);
+
+  // Round tabs: the latest (fix round 1) selected, the build round selectable.
+  const tabs = card.getByRole('tablist');
+  await expect(tabs.getByRole('tab')).toHaveText(['build', 'fix round 1']);
+  await expect(tabs.getByRole('tab', { name: 'fix round 1' })).toHaveAttribute('aria-selected', 'true');
+  const afterFix = await card.locator('.pair-side--after img').getAttribute('src');
+  await tabs.getByRole('tab', { name: 'build' }).click();
+  await expect(tabs.getByRole('tab', { name: 'build' })).toHaveAttribute('aria-selected', 'true');
+  await expect(card.locator('.pair-side--after img')).not.toHaveAttribute('src', afterFix!);
+
+  // Full size in the lightbox.
+  await card.getByRole('button', { name: 'Open screenshot: Before — Fake run page, 1280×800, dark theme' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Screenshot' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('img')).toHaveAttribute('alt', /^Before \(main @ [0-9a-f]{7}\): Fake run page/);
+  await expect(dialog).toContainText('image/png');
+  await expect(dialog.getByRole('link', { name: 'Open full size ↗' })).toHaveAttribute('href', /^\/api\/runs\/[0-9a-f-]+\/screenshots\/[0-9a-f-]+$/);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+
+  // The ux stage detail of fix round 1 shows its after with the build round's before.
+  await node(page, 'ux').click();
+  const detail = page.locator('.stage-detail');
+  await expect(detail.locator('.sd-role')).toHaveText('ux');
+  await expect(detail.locator('.pair')).toHaveCount(1);
+  await expect(detail.locator('.pair .pair-label').first()).toHaveText(/^Before \(main/);
+  await expect(detail.getByRole('heading', { name: /Screenshots/ })).toContainText('1');
+  await expect(detail).toContainText('Attached pair fake-pair.');
+
+  // On a phone the columns stack (before above after) and nothing scrolls sideways.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const before = await card.locator('.pair-side--before').boundingBox();
+  const after = await card.locator('.pair-side--after').boundingBox();
+  expect(after!.y).toBeGreaterThanOrEqual(before!.y + before!.height - 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+test('a run with only plain screenshots shows them in the closed “Other screenshots”', async ({ page }) => {
+  await login(page, 'alice');
+  await newIssue(page, 'Plain screens only', 'fake:screenshots');
+  await startRunFor(page, 'Plain screens only');
+  await expect(pill(page)).toHaveText('merged', { timeout: 45_000 });
+  const section = page.locator('section#screenshots');
+  await expect(section.getByRole('heading', { name: /Screenshots/ })).toHaveText('Screenshots 2');
+  await expect(section.locator('.pair')).toHaveCount(0);
+  const other = section.locator('details.run-shots-other');
+  await expect(other).not.toHaveAttribute('open', '');
+  await other.locator('summary').click();
+  await expect(other.locator('.shots figcaption')).toHaveText(['Fake ux screenshot (build)', 'Fake ui-design screenshot (build)']);
+});
