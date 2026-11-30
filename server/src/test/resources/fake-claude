@@ -75,7 +75,8 @@ Behaviour
   at that moment), and one that arrives after the last tool round starts a further turn with its own
   `result`. The process exits when stdin is closed.
     - spec-writer: prints a small spec; with "fake:partial" in the issue it has a "## Delivery plan" ("**This run:** the
-        first step." and two remaining steps), so the run is a partial delivery
+        first step." and two remaining steps), so the run is a partial delivery; with "fake:pair" it has a
+        "## Reproduce in the UI" section
     - builder in an update round (prompt contains "This is update round"): when a merge is in progress (MERGE_HEAD),
       keeps both sides of every unmerged file (drops the conflict marker lines), adds them and concludes the merge with
       `git commit --no-edit` ("Merged and resolved (fake): <files>"); without one it makes no commit ("Verified the
@@ -116,6 +117,12 @@ Behaviour
         directory, attach it through the MCP tool factory_attach_screenshot with the caption
         "Fake <role> screenshot (<build | fix round N>)", delete the file and append "Attached 1 screenshot." (or the
         tool's error text) to their summary; other roles ignore it
+    - "fake:pair" makes the ux reviewer attach a before/after pair with pair id "fake-pair" and the caption
+        "Fake run page, 1280×800, dark theme": in its first round (no "Before/after pairs of earlier rounds" in its prompt)
+        a before (an amber PNG) and an after (a blue PNG), in later rounds only the after; it appends
+        "Attached pair fake-pair." (or the tool's error text) to its summary
+    - "fake:norepro" makes the ux reviewer attach nothing as a pair and append "Could not reproduce the state on the
+        base: the base version did not start (tried: npm ci && npm run dev on the archived base)." to its summary
     - "fake:review-sandbox" makes the ux and ui-design reviewers, before answering, call factory_sandbox_info and
         factory_sandbox_exec (command "echo reviewed in the sandbox && ls") in the run's read-only review sandbox and
         append "Review sandbox exec: <answer>" (or the tool's error text) to their summary; other roles ignore it
@@ -446,6 +453,33 @@ def attach_fake_screenshot(prompt):
         except OSError:
             pass
     return text if is_error else "Attached 1 screenshot."
+
+
+def attach_fake_pair(prompt):
+    """fake:pair: a before (first round only) and an after with pair id fake-pair; returns the line for the summary."""
+    later = "Before/after pairs of earlier rounds" in prompt
+    caption = "Fake run page, 1280\u00d7800, dark theme"
+    sides = [("after", (0x2B, 0x6C, 0xB0))] if later else [("before", (0xD9, 0x8E, 0x04)), ("after", (0x2B, 0x6C, 0xB0))]
+    errors = []
+    try:
+        mcp_call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "0"}}, 1)
+        for i, (side, rgb) in enumerate(sides):
+            name = "agern-fake-pair-%s.png" % side
+            with open(name, "wb") as f:
+                f.write(tiny_png(16, 10, rgb))
+            try:
+                text, is_error = mcp_tool_roundtrip("factory_attach_screenshot",
+                                                    {"path": name, "caption": caption, "pair": "fake-pair", "side": side}, 2 + i)
+            finally:
+                try:
+                    os.remove(name)
+                except OSError:
+                    pass
+            if is_error:
+                errors.append(text)
+    except Exception as e:  # noqa
+        errors.append("Screenshot failed: %s" % e)
+    return " ".join(errors) if errors else "Attached pair fake-pair."
 
 
 def review_sandbox_exec():
@@ -906,6 +940,11 @@ def run_stage(prompt, checkpoint=lambda: None, received=()):
         shot = ""
         if "fake:screenshots" in prompt and role in ("ux", "ui-design") and mcp_config:
             shot = " " + attach_fake_screenshot(prompt)
+        if "fake:pair" in prompt and role == "ux" and mcp_config:
+            shot += " " + attach_fake_pair(prompt)
+        if "fake:norepro" in prompt and role == "ux":
+            shot += (" Could not reproduce the state on the base: the base version did not start "
+                     "(tried: npm ci && npm run dev on the archived base).")
         if "fake:review-sandbox" in prompt and role in ("ux", "ui-design") and mcp_config:
             shot += " " + review_sandbox_exec()
         changes = "fake:always-changes" in prompt or ("fake:changes" in prompt and "after fix round" not in prompt)
@@ -1029,6 +1068,9 @@ def run_stage(prompt, checkpoint=lambda: None, received=()):
         if "fake:partial" in prompt:
             text += ("## Delivery plan\n**This run:** the first step.\n**Remaining:**\n"
                      "- the second step\n- the third step\n\n")
+        if "fake:pair" in prompt:
+            text += ("## Reproduce in the UI\nOpen the run page at 1280\u00d7800 in the dark theme; "
+                     "look at the fake banner.\n\n")
         text += "## Acceptance criteria\n- [ ] Something happens\n"
         prepared = prepared_report(prompt)
         if prepared:

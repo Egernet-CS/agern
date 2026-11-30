@@ -24,6 +24,7 @@ import type {
   BlockerCheck,
   Finding,
   RunUpdate,
+  Screenshot,
   PendingSandbox,
   PreparedImage,
   RunSandbox,
@@ -788,6 +789,11 @@ type Plan = {
   escalation?: PlanEscalation;
   /** Structured reviewer verdicts by role, indexed by round (they replace `changes` for that role and round). */
   structured?: Partial<Record<StageRole, (StructuredReview | undefined)[]>>;
+  /**
+   * A UI bug with a "Reproduce in the UI" section: the ux reviewer attaches a before/after pair with this id and caption
+   * (before and after in the build round, a new after in each fix round), besides its plain screenshots.
+   */
+  pair?: { id: string; caption: string };
 };
 
 /** What the approver of a structured escalation says besides its summary. */
@@ -859,9 +865,21 @@ const screenshotCaptions: Record<string, (round: number) => string[]> = {
     : ['Cart drawer at 375 px width after the fix, light theme'],
 };
 
-function attachScreenshot(r: Run, stage: Stage, caption: string, ts: string) {
-  stage.screenshots.push({ id: uid(), caption, mediaType: 'image/svg+xml', size: 2400, width: 320, height: 200, createdAt: ts });
+function attachScreenshot(r: Run, stage: Stage, caption: string, ts: string, paired?: Pick<Screenshot, 'pair' | 'side' | 'commit' | 'ref'>) {
+  stage.screenshots.push({ id: uid(), caption, mediaType: 'image/svg+xml', size: 2400, width: 320, height: 200, createdAt: ts, ...paired });
   touchRun(r, ts);
+}
+
+/** The merge base the mock labels every "before" of a run with (one per run, like the server's merge base). */
+const baseShas = new Map<string, string>();
+
+/** Like the backend: the before (round 0 only) and the after of the plan's pair, labelled with branch and commit. */
+function attachPair(r: Run, stage: Stage, pair: { id: string; caption: string }, ts: string) {
+  if (!baseShas.has(r.id)) baseShas.set(r.id, fakeSha());
+  if (stage.round === 0) {
+    attachScreenshot(r, stage, pair.caption, ts, { pair: pair.id, side: 'before', ref: r.baseBranch ?? 'main', commit: baseShas.get(r.id) });
+  }
+  attachScreenshot(r, stage, pair.caption, ts, { pair: pair.id, side: 'after', ref: r.branch, commit: fakeSha() });
 }
 
 function findRun(idOrPrefix: string) {
@@ -999,6 +1017,14 @@ function runStage(r: Run, role: StageRole, round: number, plan: Plan, startMs: n
     if (plan.noScreenshots && (role === 'ux' || role === 'ui-design'))
       summary += " Screenshots could not be taken: `npm run dev -- --port 41234` failed with \"Cannot find module 'vite'\".";
     if (captions.length) summary += ` Attached ${captions.length} screenshot${captions.length > 1 ? 's' : ''}.`;
+    const pair = role === 'ux' ? plan.pair : undefined;
+    if (pair) {
+      summary += round === 0 ? ` Attached the before/after pair \`${pair.id}\`.` : ` Re-captured the after of pair \`${pair.id}\`.`;
+      if (!live) attachPair(r, stage, pair, iso(p.endMs));
+      else setTimeout(() => {
+        if (stage.status === 'running' && stage.sessionId === s.id) attachPair(r, stage, pair, iso(Date.now()));
+      }, reviewerMs[role] * 1500 * 0.2);
+    }
     captions.forEach((caption, i) => {
       if (!live) attachScreenshot(r, stage, caption, iso(p.endMs));
       // While the stage runs, one after the other, so the run page shows them arriving.
@@ -1656,6 +1682,15 @@ function escalationFrom(e: PlanEscalation): RunEscalation {
 }
 
 /** Like the server's `openBlockers` of a release issue: open blockers while its run needs a human; null otherwise. */
+/** The side of a mock screenshot of a before/after pair; null for a plain one or an unknown id. */
+export function screenshotSide(runId: string, id: string): 'before' | 'after' | null {
+  const run = db.runs.get(runId);
+  return run?.stages.flatMap((st) => st.screenshots).find((x) => x.id === id)?.side ?? null;
+}
+
+/** How many screenshots a run's reviewers attached (the release row links to them). */
+export const shotsOf = (run: Run): number => run.stages.reduce((n, st) => n + st.screenshots.length, 0);
+
 export function openBlockersOf(run: Run): number | null {
   const b = run.escalation?.blockers;
   if (run.status !== 'needs_human' || !b?.length) return null;
@@ -1981,6 +2016,11 @@ export function releaseOfIssue(repo: string, n: number): { id: string; name: str
 export function getRelease(id: string): Release {
   const r = db.releases.get(id);
   if (!r) throw new MockError(404, 'not_found', 'Release not found');
+  // Like the server: each row counts its run's screenshots when it is read.
+  for (const it of r.issues) {
+    const run = it.runId ? db.runs.get(it.runId) : undefined;
+    it.screenshots = run ? shotsOf(run) : 0;
+  }
   return r;
 }
 
@@ -3133,13 +3173,17 @@ function seed() {
     issues.forEach(([n, plan], k) => {
       const run = startRun('web-shop', n, owner, null, { changes: {}, liveFrom: never, ...plan }, Date.now() - (startedMin - k * 20) * 60_000, r);
       const it = r.issues.find((i) => i.number === n)!;
-      Object.assign(it, { runId: run.id, prNumber: run.prNumber, prUrl: run.prUrl, state: run.status === 'merged' ? 'merged' : 'held', note: run.status === 'merged' ? null : run.error, openBlockers: openBlockersOf(run) });
+      Object.assign(it, { runId: run.id, prNumber: run.prNumber, prUrl: run.prUrl, state: run.status === 'merged' ? 'merged' : 'held', note: run.status === 'merged' ? null : run.error, openBlockers: openBlockersOf(run), screenshots: shotsOf(run) });
     });
     return r;
   };
   // Ready, complete and clean, its checks still running: alice may approve it (with a warning) or let them finish.
   releaseChecks.set('web-shop:release/1.2', { state: 'pending', detail: 'Pending: e2e' });
-  const ready = finished('1.2', 'Footer and receipt fixes.', alice, [[61, {}], [62, {}]], 300);
+  // #62 is a UI bug: its run has a before/after pair (build round and fix round 1) and the row links to it.
+  const ready = finished('1.2', 'Footer and receipt fixes.', alice, [[61, {}], [62, {
+    changes: { code: ['Round the VAT once per line, as the invoice does.'] },
+    pair: { id: 'receipt-vat', caption: 'Receipt page, order with three lines, 1280×800, dark theme' },
+  }]], 300);
   advanceRelease(ready);
   // Ready, but main moved on and the release branch conflicts; set to release automatically, so it waits.
   conflictingReleases.add('web-shop:release/cart-fixes');

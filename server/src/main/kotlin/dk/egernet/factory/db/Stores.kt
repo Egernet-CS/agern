@@ -443,6 +443,8 @@ data class RunRecord(
     val projectFilesJson: String? = null,
     /** JSON of [dk.egernet.factory.RunEscalationDto]: the approver's structured escalation; null without one. */
     val escalationJson: String? = null,
+    /** The id of the run's "Agern: before/after screenshots" pull request comment (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    val screenshotsCommentId: Long? = null,
 ) {
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
 
@@ -615,6 +617,7 @@ class RunStore(private val db: Db) {
         rs.getBoolean("partial"), rs.getString("partial_set_by"), rs.getString("delivery_text"),
         projectFilesJson = rs.getString("project_files"),
         escalationJson = rs.getString("escalation_text"),
+        screenshotsCommentId = rs.getLong("screenshots_comment_id").takeUnless { rs.wasNull() },
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -1059,6 +1062,9 @@ class RunStore(private val db: Db) {
     fun setBranch(id: UUID, branch: String) = db.update("UPDATE runs SET branch = ?, updated_at = now() WHERE id = ?", branch, id)
     fun setPr(id: UUID, number: Int, url: String) =
         db.update("UPDATE runs SET pr_number = ?, pr_url = ?, updated_at = now() WHERE id = ?", number, url, id)
+    /** The run's before/after screenshots comment on its pull request (docs/ARCHITECTURE.md §6 "Screenshots"). */
+    fun setScreenshotsCommentId(id: UUID, commentId: Long?) =
+        db.update("UPDATE runs SET screenshots_comment_id = ? WHERE id = ?", commentId, id)
 
     /**
      * Binds [sessionId] as the run's advisor unless it already has one (concurrent first messages); records

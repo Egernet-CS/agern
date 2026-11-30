@@ -172,9 +172,13 @@ class McpServer(
             "the run see what was built (on the run page; the pull request gets a note listing the captions). Only for the ux " +
             "and ui-design reviewers. The file must be a PNG, JPEG, GIF or WebP image inside your working directory; it is " +
             "copied and left as it is (delete it yourself afterwards, never commit it). The caption is one line saying what " +
-            "the screenshot shows, including state and theme.",
+            "the screenshot shows, including state and theme. A before/after pair shows the same screen in the same state " +
+            "(same viewport, theme and data) on the base commit (`before`) and on this branch (`after`): give both images the " +
+            "same `pair` id and caption, and attach the before first. Without pair and side it is a plain screenshot.",
             schema(Triple("path", "string", "Image file, relative to your working directory (or absolute, inside it)"),
                 Triple("caption", "string", "What the screenshot shows, e.g. 'Settings › Tokens, empty state, dark theme' (at most 200 characters)"),
+                Triple("pair", "string", "Optional, with side: the pair id, e.g. 'run-page-long-chat' (1–40 lowercase letters, digits and hyphens)"),
+                Triple("side", "string", "Optional, with pair: 'before' (the base commit, attach it first) or 'after' (this branch)"),
                 required = listOf("path", "caption"))),
         Tool("factory_generate_image", "Have an image AI make graphics — icons, illustrations, logos, empty-state art, hero " +
             "images — with the image provider the user chose in Settings, billed to them. Use it whenever the request or issue asks " +
@@ -544,7 +548,8 @@ class McpServer(
                     v.wait(grant.runId!!, handle, waitSeconds).let { if (it.isError) return toolError(it.text) else it.text }
                 }
                 "factory_attach_screenshot" ->
-                    screenshots.attach(grant.sessionId ?: return toolError("Only reviewers of a run can attach screenshots"), grant.runId, repo, owner, str("path"), str("caption"))
+                    screenshots.attach(grant.sessionId ?: return toolError("Only reviewers of a run can attach screenshots"), grant.runId, repo, owner, str("path"), str("caption"),
+                        str("pair"), str("side"))
                 "factory_generate_image" -> images.generate(grant, owner, args)
                 "factory_list_project_files" -> {
                     if (grant.personal != null) return toolError("Not available with a personal token")

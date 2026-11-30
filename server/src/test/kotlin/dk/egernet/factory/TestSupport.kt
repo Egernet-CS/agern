@@ -297,6 +297,9 @@ class FakeGitOps : GitOps {
     /** What [head] answers; tests move it to simulate a commit. */
     @Volatile var headSha = "0000000000000000000000000000000000000001"
     override fun head(worktree: Path, home: Path) = headSha
+    /** What [mergeBaseSha] answers. */
+    @Volatile var mergeBase: String? = "00000000000000000000000000000000000000b0"
+    override fun mergeBaseSha(worktree: Path, baseRef: String, home: Path) = mergeBase
     /** What [isDirty] answers. */
     @Volatile var dirty = false
     override fun isDirty(worktree: Path, home: Path) = dirty

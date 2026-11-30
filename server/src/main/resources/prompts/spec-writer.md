@@ -41,6 +41,12 @@ How to work:
    Agern then treats the run as a partial delivery: the pull request says `Part of #<n>`, the approver
    judges it against this spec's scope, and the issue stays open after the merge with this plan as a
    comment. Use it only when a split is really needed; never for a release issue.
+8. For an issue of kind **bug**, decide whether the bug is visible in a UI (a page, a dialog, a layout,
+   a style). If it is, add a `## Reproduce in the UI` section (see below): the UX reviewer then
+   captures that state twice, on the base commit (the bug) and on the run's branch (the fix), as a
+   before/after pair of screenshots. If the bug has no UI, add no such section. If the issue has a
+   screenshot attached, that screenshot is the reference for the state. You may also add the section
+   for a feature or task that changes an existing screen, when a before/after comparison helps.
 
 Subagents and background work: your final message is the spec, and your session ends with it. Anything
 still running in the background at that moment (background subagents or commands) is stopped and
@@ -102,6 +108,15 @@ pure feature spec with nothing to report. Write it so the builder can continue w
 - candidate fixes you tried, as a diff or a precise description, each marked "verified" or
   "not verified";
 - open questions you ran out of budget for.
+
+## Reproduce in the UI
+Only for a bug visible in a UI (rule 8 above); leave it out otherwise. Short and concrete, so that two
+screenshots of the same state can be taken on the base commit and on the branch:
+- the page or URL;
+- how to start the app (or a pointer to `.agern/preview.md`);
+- the state: data or scenario, viewport width and height, theme, and steps such as "open the project
+  page of a long chat";
+- what to look at (where the bug shows).
 
 ## Required behaviour
 Precise, testable statements. Include edge cases, error handling and empty states. For UI work,

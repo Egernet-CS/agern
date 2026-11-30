@@ -62,6 +62,11 @@ data class Config(
     val screenshotMaxBytes: Long = 5L shl 20,
     /** FACTORY_SCREENSHOT_MAX_COUNT: screenshots per stage (per reviewer per round). */
     val screenshotMaxCount: Int = 12,
+    /**
+     * FACTORY_SCREENSHOT_PR_IMAGES: upload the images of before/after pairs to the branch `agern-screenshots` of the pull
+     * request's repository, so the pull request comment shows them (docs/ARCHITECTURE.md §6 "Screenshots").
+     */
+    val screenshotPrImages: Boolean = true,
     /** FACTORY_IMAGE_MAX_*: limits on image generation (docs/ARCHITECTURE.md §6 "Generated images"). */
     val imageLimits: ImageLimits = ImageLimits(),
     /** FACTORY_PROJECT_FILES_MAX_FILE_MB: largest single project file (docs/ARCHITECTURE.md §5 "Project files"). */
@@ -134,7 +139,7 @@ data class Config(
             "maxAgentsPerUser=$maxAgentsPerUser, chatIdleMinutes=$chatIdleMinutes, stageTimeoutMs=$stageTimeoutMs, networkRetryMaxMs=$networkRetryMaxMs, maxUpdateRounds=$maxUpdateRounds, fakeGithub=$fakeGithub, " +
             "githubStatusUrl=${githubStatusUrl ?: "off"}, " +
             "attachments=${attachmentMaxCount}x${attachmentMaxBytes shr 20}MB/${attachmentMaxMessageBytes shr 20}MB, " +
-            "screenshots=${screenshotMaxCount}x${screenshotMaxBytes shr 20}MB, images=$imageLimits, " +
+            "screenshots=${screenshotMaxCount}x${screenshotMaxBytes shr 20}MB, screenshotPrImages=$screenshotPrImages, images=$imageLimits, " +
             "projectFiles=${projectFilesMaxFileBytes shr 20}MB/${projectFilesMaxProjectBytes shr 20}MB/${projectFilesMaxTotalBytes shr 20}MB, " +
             "sandbox=$sandbox, deploy=$deploy, sandboxVm=$sandboxVm)"
 
@@ -234,6 +239,11 @@ data class Config(
                 screenshotMaxCount = (get("FACTORY_SCREENSHOT_MAX_COUNT")?.toIntOrNull() ?: get("FACTORY_SCREENSHOT_MAX_COUNT")?.let {
                     throw IllegalArgumentException("FACTORY_SCREENSHOT_MAX_COUNT must be a whole number")
                 } ?: 12).also { require(it in 1..50) { "FACTORY_SCREENSHOT_MAX_COUNT must be between 1 and 50" } },
+                screenshotPrImages = when (get("FACTORY_SCREENSHOT_PR_IMAGES")?.lowercase()) {
+                    null, "1", "true", "yes", "on" -> true
+                    "0", "false", "no", "off" -> false
+                    else -> throw IllegalArgumentException("FACTORY_SCREENSHOT_PR_IMAGES must be true or false")
+                },
                 imageLimits = ImageLimits(
                     maxPerRequest = intIn(get("FACTORY_IMAGE_MAX_PER_REQUEST"), "FACTORY_IMAGE_MAX_PER_REQUEST", 4, 1..10),
                     maxPerTurn = intIn(get("FACTORY_IMAGE_MAX_PER_TURN"), "FACTORY_IMAGE_MAX_PER_TURN", 8, 1..100),

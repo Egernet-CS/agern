@@ -478,6 +478,11 @@ export function ReleasePage() {
                       run
                     </Link>
                   )}
+                  {i.runId && (i.screenshots ?? 0) > 0 && (
+                    <Link to={`/p/${repo}/runs/${i.runId}#screenshots`} className="ro-run small" aria-label={`screenshots of #${i.number}`}>
+                      screenshots
+                    </Link>
+                  )}
                   {started && issueWaitNote(i, now) && <span className="ro-note ro-wait small">{issueWaitNote(i, now)}</span>}
                   {i.prUrl && (
                     <a href={i.prUrl} target="_blank" rel="noreferrer" className="ro-run small" aria-label={i.targetRepo ? `pull request ${i.targetRepo} #${i.prNumber} of #${i.number}` : `pull request #${i.prNumber} of #${i.number}`}>

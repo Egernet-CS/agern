@@ -167,6 +167,12 @@ interface GitOps {
      * implementations that do not support it); throws [GitException] when git fails.
      */
     fun changedFiles(worktree: Path, baseRef: String, home: Path): List<String>? = null
+    /**
+     * The merge base of [baseRef] and HEAD of [worktree] (`git merge-base <baseRef> HEAD`): the commit a run's branch
+     * started from, as far as the base is concerned. Null when it cannot be told (the default for implementations that
+     * do not support it); throws [GitException] when git fails.
+     */
+    fun mergeBaseSha(worktree: Path, baseRef: String, home: Path): String? = null
     /** The ref a worktree on [baseBranch] is created from: `origin/<baseBranch>`, or the local branch without a remote. */
     fun baseRef(baseBranch: String): String
     fun push(id: AgentIdentity, worktree: Path, branch: String, home: Path)
@@ -587,6 +593,12 @@ class CliGitOps(
         require(!baseRef.startsWith("-")) { "Invalid ref" }
         return git(worktree, home, null, "diff", "--name-only", "-z", "$baseRef...HEAD", "--", timeoutSec = 120)
             .split('\u0000').filter { it.isNotEmpty() }
+    }
+
+    override fun mergeBaseSha(worktree: Path, baseRef: String, home: Path): String? {
+        require(!baseRef.startsWith("-")) { "Invalid ref" }
+        val out = git(worktree, home, null, "merge-base", baseRef, "HEAD", timeoutSec = 60).trim()
+        return out.takeIf { SHA_RE.matches(it) }
     }
 
     override fun baseRef(baseBranch: String): String = if (localOnly) baseBranch else "origin/$baseBranch"

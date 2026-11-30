@@ -190,6 +190,8 @@ export type ReleaseIssue = {
    * (docs/ARCHITECTURE.md §6 "Escalation blockers").
    */
   openBlockers?: number | null;
+  /** How many screenshots the linked run's reviewers attached; the row links to them when there are any. */
+  screenshots?: number;
 };
 
 /**
@@ -528,6 +530,15 @@ export type Screenshot = {
   width: number;
   height: number;
   createdAt: string;
+  /**
+   * One side of a before/after pair (docs/ARCHITECTURE.md §6 "Screenshots"): the pair id (scoped to run and role,
+   * untrusted text) and the side. Both absent or null for a plain screenshot.
+   */
+  pair?: string | null;
+  side?: 'before' | 'after' | null;
+  /** Where a paired screenshot was taken, set by the server: the full commit sha and the ref name (untrusted text). */
+  commit?: string | null;
+  ref?: string | null;
 };
 
 export type RunStatus =
