@@ -464,12 +464,23 @@ class ReleaseStore(private val db: Db) {
 
     // ------------------------------------------------------------ releasing (docs/ARCHITECTURE.md §6 "Releasing")
 
-    /** `building` → `ready` (nothing left to build). The "ready" comment is due again and mergeability unknown. */
-    fun markReady(id: UUID): Boolean = db.update(
-        """UPDATE releases SET status = 'ready', ready_at = now(), ready_announced = false, merge_state = 'unknown',
-             behind_by = NULL, migration_conflict = false
-           WHERE id = ? AND status = 'building'""", id,
-    ) == 1
+    /**
+     * `building` → `ready` (nothing left to build). The "ready" comment is due again and mergeability unknown. False when
+     * the release is not building or has an issue `waiting` or `running`. Serialised with [assign] and [unassign] by the
+     * repository's lock, so an issue added at this moment either keeps the release building or reopens it afterwards.
+     */
+    fun markReady(id: UUID): Boolean = db.tx { c ->
+        val repo = c.prepare("SELECT repo FROM releases WHERE id = ?", arrayOf<Any?>(id))
+            .use { ps -> ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null } } ?: return@tx false
+        lock(c, repo)
+        c.prepare(
+            """UPDATE releases SET status = 'ready', ready_at = now(), ready_announced = false, merge_state = 'unknown',
+                 behind_by = NULL, migration_conflict = false
+               WHERE id = ? AND status = 'building'
+                 AND NOT EXISTS (SELECT 1 FROM release_issues WHERE release_id = ? AND state IN ('waiting', 'running'))""",
+            arrayOf<Any?>(id, id),
+        ).use { it.executeUpdate() } == 1
+    }
 
     /**
      * `ready` → `building` again (an issue was added or retried). Needs the project's building slot: 409

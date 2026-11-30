@@ -1680,7 +1680,8 @@ alike. Decided by these rules alone, never by an agent.
      failed check (a Markdown link when GitHub gave an `https://` URL) and the short SHA; when a conclusion is
      `startup_failure`, `cancelled`, `timed_out` or `stale` it adds "Some checks did not run to completion (for example
      a startup failure or a cancellation on GitHub's side). Re-run them on GitHub, then approve again." It goes on the
-     issue (the needs-human comment) and on the pull request ("**Agern: not merged.** …").
+     issue (the needs-human comment) and on the pull request ("**Agern: not merged.** …"). The pull request comment is
+     posted before the run becomes `needs_human`, so a run seen as `needs_human` already has both comments.
    - **`unknown`**: a read GitHub refused (401/403/404) is `needs_human` at once (`failureKind` `checks`): "Could not
      read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses, checks and
      Actions." Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
@@ -3102,7 +3103,10 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
 
 - **Ready.** When `advance` finds a `building` release with no `waiting` and no `running` issue — every issue is
   `merged`, `held` or `skipped`, or it has none — the release becomes `ready` (`ready_at`; conditional on `building`,
-  so a `paused` or `cancelled` release never becomes ready: a paused one does when it is resumed). This includes a
+  so a `paused` or `cancelled` release never becomes ready: a paused one does when it is resumed). The transition is
+  also conditional on there being no `waiting` or `running` issue, checked in the same transaction and under the same
+  per-repository lock as issue assignment: an issue added at that moment keeps the release `building` (`advance` looks
+  again and builds it) or, when the release became `ready` first, reopens it. This includes a
   release whose last issue was moved out or skipped. A ready release is one of three kinds, derived from its issues:
   **complete** (at least one `merged`, no `held` — only this kind can be approved), **incomplete** (at least one
   `held`) and **empty** (nothing merged, nothing held).

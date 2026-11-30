@@ -172,6 +172,24 @@ class RunChecksTest {
     }
 
     @Test
+    fun `the not merged comment is on the pull request before the run needs a human`() {
+        onBuild = { gh.setCheckRun("demo-app", it, "build", "completed", "failure") }
+        val seen = CopyOnWriteArrayList<String>()
+        val runId = java.util.concurrent.atomic.AtomicReference<UUID>()
+        gh.onComment = { _, _, body ->
+            if (body.startsWith("**Agern: not merged.**")) {
+                seen += runCatching { s.runs.get(runId.get())!!.status }.getOrElse { "error: $it" }
+            }
+        }
+        // The checks are read after the build, so the run's id is known before the comment can come.
+        runId.set(start(issue("Red first")).id)
+        val run = ended(runId.get())
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        assertEquals(1, seen.size, "one not merged comment")
+        assertFalse(seen.single() == RunStatus.NEEDS_HUMAN || seen.single().startsWith("error"), "status when the comment was posted: ${seen.single()}")
+    }
+
+    @Test
     fun `startup failures and cancellations fail with a re-run hint, an unstarted workflow waits`() {
         onBuild = { gh.setWorkflowRun("demo-app", it, "CI", "completed", "startup_failure", url = "https://github.com/test-org/demo-app/actions/runs/7") }
         val startup = ended(start(issue("Startup")).id)

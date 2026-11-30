@@ -3980,7 +3980,10 @@ class Orchestrator(
         label + (item.conclusion?.let { " (${mdText(it)})" } ?: "")
     }
 
-    /** Failed checks: no merge; needs a human, with the checks named on the issue and on the pull request. Blocking. */
+    /**
+     * Failed checks: no merge; needs a human, with the checks named on the issue and on the pull request. The status is
+     * set last, so a run seen as `needs_human` already has its comments. Blocking.
+     */
     private fun checksFailed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int, summary: ChecksSummary, checks: RunChecksDto) {
         val incomplete = summary.failing.any { it.conclusion in ChecksSummary.INCOMPLETE_CONCLUSIONS }
         val reason = "Checks failed on `${checks.sha.take(7)}` of ${prRef(run, pr)}, so Agern did not merge it: ${failedList(summary)}. " +
@@ -3991,8 +3994,8 @@ class Orchestrator(
                 "Push a fix to the branch or re-run the checks, then approve again; the run owner can also merge anyway on the run page."
             }
         runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
-        needsHuman(run, owner, reason)
         bestEffort { client.comment(org, prRepo(run), pr, "**Agern: not merged.** $reason") }
+        needsHuman(run, owner, reason)
     }
 
     /** The wait limit passed while the checks were still pending (or awaited). Blocking. */
