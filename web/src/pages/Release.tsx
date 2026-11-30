@@ -3,8 +3,10 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleaseRepo } from '../api';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { releaseCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { dateTime, timeAgo, toDateTimeLocal } from '../lib/format';
 import { gateStatusLine, pendingNames, type StatusTone } from '../lib/releaseGate';
@@ -76,6 +78,7 @@ export function ReleasePage() {
   if (deleted && !deletedByMe.current)
     return (
       <div className="page page--narrow">
+        <Breadcrumbs items={releaseCrumbs(repo)} />
         <Empty title="This release was deleted." art={false}>
           Its issues stay open on GitHub. <Link to={`/p/${repo}`}>Back to {repo}</Link>
         </Empty>
@@ -84,6 +87,7 @@ export function ReleasePage() {
   if (releaseQ.error || (release && release.repo !== repo))
     return (
       <div className="page">
+        <Breadcrumbs items={releaseCrumbs(repo)} />
         {!releaseQ.error || (releaseQ.error instanceof ApiError && releaseQ.error.status === 404) ? (
           <Empty title="Release not found">
             It may have been deleted, or belong to a repository you can’t read. <Link to={`/p/${repo}`}>Back to {repo}</Link>
@@ -93,7 +97,13 @@ export function ReleasePage() {
         )}
       </div>
     );
-  if (!release) return <div className="page"><Loading label="Loading release" /></div>;
+  if (!release)
+    return (
+      <div className="page">
+        <Breadcrumbs items={releaseCrumbs(repo)} />
+        <Loading label="Loading release" />
+      </div>
+    );
 
   const numbers = release.issues.map((i) => i.number);
   const issueUrl = (n: number) => (project.data ? `${project.data.htmlUrl}/issues/${n}` : undefined);
@@ -254,10 +264,7 @@ export function ReleasePage() {
   return (
     <div className="page releasepage">
       <header className="run-head release-head">
-        <div className="rh-crumbs">
-          <Link to="/" className="crumb">projects /</Link>
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-        </div>
+        <Breadcrumbs items={releaseCrumbs(repo, release.name)} />
         <div className="rh-title">
           <h1>{release.name}</h1>
           <ReleaseStatusPill status={status} />

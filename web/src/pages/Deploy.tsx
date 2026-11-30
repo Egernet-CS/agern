@@ -3,8 +3,10 @@ import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, type DeployCheck, type DeployStatus, type DeployTarget } from '../api';
 import { checkSentence, DeployPill } from '../components/deploy/DeployBits';
 import { shortHash } from '../components/sandbox/SandboxBits';
+import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { CopyButton, Dialog, Empty, ErrorBox, Loading, Notice } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { projectPageCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { timeAgo } from '../lib/format';
 import { useFeedReconnects } from '../lib/realtime';
@@ -109,10 +111,7 @@ export function DeployPage() {
   return (
     <div className="page sbx-page dpl-page">
       <header className="run-head sbx-head">
-        <div className="rh-crumbs">
-          <Link to={`/p/${repo}`} className="crumb">{repo} /</Link>
-          <span className="crumb">deploy</span>
-        </div>
+        <Breadcrumbs items={projectPageCrumbs(repo, 'deploy')} />
         <div className="rh-title">
           <h1>Deploy</h1>
           <DeployPill status={st} />
