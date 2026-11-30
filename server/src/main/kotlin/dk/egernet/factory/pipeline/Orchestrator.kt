@@ -49,6 +49,7 @@ import dk.egernet.factory.github.GhPullInfo
 import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.GitHubClient
 import dk.egernet.factory.github.GitHubException
+import dk.egernet.factory.sandbox.DefinitionSource
 import dk.egernet.factory.ReleaseChecksState
 import dk.egernet.factory.RunCheckItemDto
 import dk.egernet.factory.RunChecksDto
@@ -1236,9 +1237,10 @@ class Orchestrator(
             publish(runId)
 
             // 2. The sandbox decision, made again as at the run's start; only the builder uses it.
-            val definitionRef = sandboxDefinitionRef(start, owner, id, memberReleaseBase(start), base.baseRef, base.targetBranch, base.defaultBranch, home)
+            // Pinned again here: the definition's commit of this decision, from the owner's clone (docs/ARCHITECTURE.md §5).
+            val definition = sandboxDefinitionSource(start, owner, id, memberReleaseBase(start), base.baseRef, base.targetBranch, base.defaultBranch, home)
             val sandbox = sandboxes.prepare(
-                runId, start.repo, base.worktree, definitionRef, home, definitionRepo = prRepo(start), runDir = base.root, projectFiles = base.projectFilesDir,
+                runId, start.repo, base.worktree, definition, home, definitionRepo = prRepo(start), runDir = base.root, projectFiles = base.projectFilesDir,
             )
             val runFiles = base.projectFiles?.let { withContext(Dispatchers.IO) { markRequired(runId, it, sandbox) } }
             val ctx = base.copy(sandbox = sandbox, projectFiles = runFiles)
@@ -2090,7 +2092,9 @@ class Orchestrator(
         val worktree = setUp.worktree
         val baseRef = setUp.baseRef
         if (!resuming) runs.setBranch(run.id, branch)
-        // The sandbox decision is made once, from the base commit (a run cannot approve its own change to the file). A
+        // The sandbox decision is made once, from the commit the definition ref names now, resolved in the owner's clone
+        // and pinned on the run (a run cannot approve its own change to the file, nor later move the ref or its worktree's
+        // `.git` to change what root setup bakes into a prepared image). A
         // release run reads it from the default branch, as fetched with the clone, not from the release branch it starts
         // from: earlier runs of the release merge into that branch without a human, and approvals are of the default
         // branch's file (docs/ARCHITECTURE.md §5 "The run's decision"). baseRef is `origin/<target>` (or `<target>` for
@@ -2098,14 +2102,14 @@ class Orchestrator(
         // target member's: its file at the member's base ref, approved for the member repository; for a member release
         // run that is the member's base branch (fetched), never its release branch.
         val memberBase = memberReleaseBase(run)
-        val definitionRef = sandboxDefinitionRef(run, owner, id, memberBase, baseRef, target, repoInfo.defaultBranch, home)
+        val definition = sandboxDefinitionSource(run, owner, id, memberBase, baseRef, target, repoInfo.defaultBranch, home)
         // The project files the run gets: a snapshot made now (a step retry keeps its own when it still exists).
         val files = withContext(Dispatchers.IO) { runs.get(run.id)!!.let { if (resuming) ensureProjectFiles(it) else snapshotProjectFiles(it) } }
-        val sandbox = sandboxes.prepare(run.id, run.repo, worktree, definitionRef, home, definitionRepo = prRepo(run), runDir = root, projectFiles = files?.second)
+        val sandbox = sandboxes.prepare(run.id, run.repo, worktree, definition, home, definitionRepo = prRepo(run), runDir = root, projectFiles = files?.second)
         val runFiles = files?.let { withContext(Dispatchers.IO) { markRequired(run.id, it.first, sandbox) } }
         requireProjectFiles(sandbox, runFiles)
-        // The sandbox VM's decision: from the same commit and for the same repository as the sandbox's (docs/SANDBOX-VMS.md).
-        val sandboxVm = vms?.prepare(run.id, worktree, definitionRef, home, prRepo(run))
+        // The sandbox VM's decision: from the same pinned commit and for the same repository as the sandbox's (docs/SANDBOX-VMS.md).
+        val sandboxVm = vms?.prepare(run.id, definition, home, prRepo(run))
         // Images selected for the issue in a chat go into the agents' working directory (docs/ARCHITECTURE.md §6 "Generated images").
         val prepared = withContext(Dispatchers.IO) { images.handOver(runs.get(run.id)!!, root) }
         publish(run.id)
@@ -2640,9 +2644,9 @@ class Orchestrator(
             val home = workspaces.home(owner.username)
             val base = runContext(run, owner)
             val id = identity(owner)
-            val ref = sandboxDefinitionRef(run, owner, id, memberReleaseBase(run), base.baseRef, base.targetBranch, base.defaultBranch, home)
+            val definition = sandboxDefinitionSource(run, owner, id, memberReleaseBase(run), base.baseRef, base.targetBranch, base.defaultBranch, home)
             val decision = sandboxes.prepare(
-                runId, run.repo, base.worktree, ref, home, definitionRepo = prRepo(run), runDir = base.root, projectFiles = base.projectFilesDir,
+                runId, run.repo, base.worktree, definition, home, definitionRepo = prRepo(run), runDir = base.root, projectFiles = base.projectFilesDir,
             )
             val session = runs.stages(runId).lastOrNull { it.role == "approver" && it.sessionId != null }?.sessionId
             when {
@@ -2812,6 +2816,28 @@ class Orchestrator(
     }
 
     /**
+     * Where the run's sandbox definitions come from for this decision (docs/ARCHITECTURE.md §5 "The run's decision"):
+     * [sandboxDefinitionRef] resolved to a commit once, now, in the owner's clone (the target member's for a workspace
+     * run), never through the run's worktree. Both definition files are read from that commit, and a prepared image is
+     * made from it. A failed resolution is returned with its error (the decisions are then `invalid`), not thrown.
+     */
+    private suspend fun sandboxDefinitionSource(
+        run: RunRecord, owner: UserRecord, id: AgentIdentity, memberBase: String?, baseRef: String, target: String, defaultBranch: String, home: Path,
+    ): DefinitionSource {
+        val ref = sandboxDefinitionRef(run, owner, id, memberBase, baseRef, target, defaultBranch, home)
+        val mainDir = workspaces.mainDir(owner.username, run.repo)
+        return pinDefinition(run.id, if (run.targetRepo != null) workspaces.memberPath(mainDir, run.targetDir!!) else mainDir, ref, home)
+    }
+
+    /** [ref] resolved to a commit in the clone [cloneDir] (never a run's worktree); a failure is returned with its error. */
+    private suspend fun pinDefinition(runId: UUID, cloneDir: Path, ref: String, home: Path): DefinitionSource = try {
+        DefinitionSource(cloneDir, ref, withContext(Dispatchers.IO) { workspaces.git.resolveCommit(cloneDir, ref, home) })
+    } catch (e: Exception) {
+        log.warn("Run {}: resolving the sandbox definition ref {} failed: {}", runId, ref, e.message)
+        DefinitionSource(cloneDir, ref, null, e.message ?: e.javaClass.simpleName)
+    }
+
+    /**
      * The ref the run's sandbox definition is read from (docs/ARCHITECTURE.md §5 "The run's decision"): [baseRef] for a
      * single run, the default branch for a release run, the member's base branch (fetched) for a member release run
      * ([memberBase]). The same rule at the run's start and in an update round.
@@ -2901,8 +2927,10 @@ class Orchestrator(
         val defaultRef = setUp.defaultRef
         val start = setUp.start
         val files = withContext(Dispatchers.IO) { snapshotProjectFiles(runs.get(run.id)!!) }
-        // The sandbox decision is the default branch's, as for release runs (docs/ARCHITECTURE.md §5 "The run's decision").
-        val sandbox = sandboxes.prepare(run.id, run.repo, root, defaultRef, home, projectFiles = files?.second)
+        // The sandbox decision is the default branch's, as for release runs, pinned to its commit in the owner's clone
+        // (docs/ARCHITECTURE.md §5 "The run's decision").
+        val definition = pinDefinition(run.id, workspaces.mainDir(owner.username, run.repo), defaultRef, home)
+        val sandbox = sandboxes.prepare(run.id, run.repo, root, definition, home, projectFiles = files?.second)
         val runFiles = files?.let { withContext(Dispatchers.IO) { markRequired(run.id, it.first, sandbox) } }
         publish(run.id)
         requireProjectFiles(sandbox, runFiles)
