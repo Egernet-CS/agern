@@ -81,4 +81,17 @@ class ScreenshotPairsTest {
         assertFalse(text.contains("localhost"), text)
         assertTrue(text.contains("the page of run `$runId` in Agern"), text)
     }
+
+    @Test
+    fun `the role prompts describe the pair rules`() {
+        fun prompt(name: String) = javaClass.getResource("/prompts/$name.md")!!.readText()
+        val spec = prompt("spec-writer")
+        assertTrue(spec.contains("## Reproduce in the UI"))
+        assertTrue(spec.contains("For an issue of kind **bug**, decide whether the bug is visible in a UI"))
+        for (role in listOf("ux", "ui-design")) {
+            val text = prompt(role)
+            assertTrue(text.contains("### Before/after pairs"), role)
+            assertTrue(text.contains("`factory_attach_screenshot { path, caption, pair, side }`"), role)
+        }
+    }
 }
