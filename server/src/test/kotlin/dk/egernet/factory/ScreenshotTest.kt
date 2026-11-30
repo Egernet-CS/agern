@@ -475,7 +475,7 @@ class ScreenshotTest {
             // The run DTO lists it, without the bytes.
             val dto = AppJson.parseToJsonElement(bob.get("/api/runs/$runId").bodyAsText()).jsonObject
             val shot = dto["stages"]!!.jsonArray.single().jsonObject["screenshots"]!!.jsonArray.single().jsonObject
-            assertEquals(setOf("id", "caption", "mediaType", "size", "width", "height", "createdAt"), shot.keys)
+            assertEquals(setOf("id", "caption", "mediaType", "size", "width", "height", "createdAt", "pair", "side", "commit", "ref"), shot.keys)
 
             // Private repository: alice sees it, bob gets 404 as for the run itself.
             assertEquals(200, alice.get("/api/runs/$privRun/screenshots/$privSid").status.value)
