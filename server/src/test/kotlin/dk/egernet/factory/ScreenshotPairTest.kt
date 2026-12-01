@@ -207,8 +207,9 @@ class ScreenshotPairTest {
                     attach(w, p, "b.png", png(40, 20), "Run page", "shared", "before")
                     attach(w, p, "a.png", png(40, 20), "Run page", "shared", "after")
                 }
-                role == "ux" && round == 1 -> answers["ux after"] = attach(w, p, "a.png", png(30, 20), "Run page", "shared", "after")
-                role == "ui-design" && round == 1 -> answers["ui after"] = attach(w, p, "a.png", png(40, 20), "Run page", "shared", "after")
+                // Distinct file names: both reviewers run in parallel in the same work directory.
+                role == "ux" && round == 1 -> answers["ux after"] = attach(w, p, "ux-a.png", png(30, 20), "Run page", "shared", "after")
+                role == "ui-design" && round == 1 -> answers["ui after"] = attach(w, p, "ui-a.png", png(40, 20), "Run page", "shared", "after")
             }
         })
         val run = runToEnd(w)
