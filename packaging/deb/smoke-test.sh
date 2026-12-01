@@ -172,7 +172,10 @@ else
 fi
 
 sed -i 's/^AGERN_UPGRADE_CHANNEL=stable$/AGERN_UPGRADE_CHANNEL=main/' /etc/agern/agern.env
-agern auto-upgrade status | grep -q '^channel: *main$' && pass "auto-upgrade status (root) reads the channel" || fail "auto-upgrade status as root"
+# Captured, not piped into 'grep -q': grep exits at the first match and, with pipefail, the SIGPIPE
+# agern then gets on its next line (the server and journal lines come after the channel) fails the check.
+root_out=$(agern auto-upgrade status 2>&1 || true)
+printf '%s' "$root_out" | grep -q '^channel: *main$' && pass "auto-upgrade status (root) reads the channel" || fail "auto-upgrade status as root: $root_out"
 nobody_out=$(runuser -u nobody -- agern auto-upgrade status 2>&1 || true)
 printf '%s' "$nobody_out" | grep -q '^channel: *unknown (cannot read' && pass "auto-upgrade status without root says it cannot read the channel" || fail "auto-upgrade status without root: $nobody_out"
 sed -i 's/^AGERN_UPGRADE_CHANNEL=main$/AGERN_UPGRADE_CHANNEL=stable/' /etc/agern/agern.env
