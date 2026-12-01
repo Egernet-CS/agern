@@ -28,6 +28,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
@@ -125,12 +126,19 @@ class ReleaseAutomaticTest {
             } ?: error("not reached: $what (${services.releaseStore.get(id)})")
         }
 
-    /** Ready, with the pull request open and its checks read (the automatic decision follows under the same mutex). */
-    private fun awaitChecked(id: UUID, state: String) = awaitRelease(id, "ready with checks $state") {
-        // checksSha is stored before the checks are read, and `unknown` is also the state before the first read:
-        // the detail is written with the result, so it marks a finished read.
-        it.status == ReleaseStatus.READY && it.prNumber != null && it.checksSha != null && it.checksDetail != null &&
-            it.checksState == state
+    /**
+     * Ready, with the pull request open and its checks read, as the evaluation that read them left it: that
+     * evaluation stores the checks first and the merge method, merge state and the automatic decision after them, all
+     * under the release's mutex, so the record is read again once it holds that mutex.
+     */
+    private fun awaitChecked(id: UUID, state: String, services: Services = s): ReleaseRecord {
+        awaitRelease(id, "ready with checks $state", services) {
+            // checksSha is stored before the checks are read, and `unknown` is also the state before the first read:
+            // the detail is written with the result, so it marks a finished read.
+            it.status == ReleaseStatus.READY && it.prNumber != null && it.checksSha != null && it.checksDetail != null &&
+                it.checksState == state
+        }
+        return runBlocking { services.releaseLocks.of(id).withLock { services.releaseStore.get(id)!! } }
     }
 
     private fun awaitReleased(id: UUID, services: Services = s) =
