@@ -56,8 +56,17 @@ export function ReleasePage() {
   const [confirmSync, setConfirmSync] = useState(false);
   const [checking, setChecking] = useState(false);
   const [retryIssue, setRetryIssue] = useState<number | null>(null);
+  // Set by this user's own successful "Withdraw approval": the pull request section moves focus once it has rendered
+  // the withdrawn state (an approval withdrawn by the server or by someone else never moves focus).
+  const [refocusApprove, setRefocusApprove] = useState(false);
   // Set before this user's own delete request, so they are not told "This release was deleted".
   const deletedByMe = useRef(false);
+
+  // The section is gone (released, cancelled, ... meanwhile): drop the focus request so no later render acts on it.
+  const releaseStatus = release?.status;
+  useEffect(() => {
+    if (refocusApprove && releaseStatus !== 'ready') setRefocusApprove(false);
+  }, [refocusApprove, releaseStatus]);
 
   useEffect(() => {
     if (release) document.title = `${release.name} · ${repo} · Agern`;
@@ -208,11 +217,12 @@ export function ReleasePage() {
     await change(() => api.approveRelease(release.id, despiteChecks));
     setConfirmRelease(false);
   };
-  /** Withdraws a pending approval; focus stays in the section (on "Approve and release"), the status line announces it. */
+  /**
+   * Withdraws a pending approval; the status line announces it. Focus stays in the section: the section moves it to
+   * "Approve and release" (or "Check again" when that is disabled) after React has rendered the withdrawn state.
+   */
   const doWithdraw = async () => {
-    if (await change(() => api.withdrawReleaseApproval(release.id))) {
-      requestAnimationFrame(() => document.getElementById('release-approve')?.focus());
-    }
+    if (await change(() => api.withdrawReleaseApproval(release.id))) setRefocusApprove(true);
   };
   const doSync = async () => {
     await change(() => api.syncRelease(release.id));
@@ -429,6 +439,8 @@ export function ReleasePage() {
           onCheck={() => void doCheck()}
           onApprove={() => setConfirmRelease(true)}
           onWithdraw={() => void doWithdraw()}
+          refocusApprove={refocusApprove}
+          onRefocused={() => setRefocusApprove(false)}
           onSync={() => setConfirmSync(true)}
         />
       )}
@@ -897,6 +909,8 @@ function ReleasePullSection({
   onApprove,
   onWithdraw,
   onSync,
+  refocusApprove,
+  onRefocused,
 }: {
   release: Release;
   isOwner: boolean;
@@ -909,7 +923,13 @@ function ReleasePullSection({
   onApprove: () => void;
   onWithdraw: () => void;
   onSync: () => void;
+  /** The user's own withdrawal succeeded: move focus once the withdrawn state has rendered and the buttons are settled. */
+  refocusApprove: boolean;
+  /** Called once focus has been moved (or there was nothing in the section to move it to). */
+  onRefocused: () => void;
 }) {
+  const approveRef = useRef<HTMLButtonElement>(null);
+  const checkRef = useRef<HTMLButtonElement>(null);
   const target = release.targetBranch ?? 'the default branch';
   const readiness = releaseReadiness(release);
   const multi = release.repositories.length > 0;
@@ -934,6 +954,15 @@ function ReleasePullSection({
   // GitHub's rules on the target enforce the blocker: no approval can go over it.
   const rulesBlock = gate?.state === 'blocked' && gate.byRules;
   const approved = !!release.approval;
+  const approveDisabled = busy || !approvable || rulesBlock;
+  // Runs after React's commit, so the buttons exist with their final `disabled` state whatever order the answer, the
+  // live feed and frame callbacks arrive in (issue #164). Without the owner's buttons the request is just dropped.
+  useEffect(() => {
+    if (!refocusApprove || busy || approved) return;
+    const approve = approveRef.current;
+    (approve && !approve.disabled ? approve : checkRef.current)?.focus();
+    onRefocused();
+  }, [refocusApprove, busy, approved, approveDisabled, onRefocused]);
   return (
     <section className="release-pr" aria-labelledby="release-pr-h">
       <div className="section-head">
@@ -966,7 +995,7 @@ function ReleasePullSection({
       {auto && <p className="muted small release-auto">{auto}</p>}
       {isOwner ? (
         <div className="release-pr-actions">
-          <button type="button" className="btn" onClick={onCheck} disabled={busy}>
+          <button ref={checkRef} type="button" className="btn" onClick={onCheck} disabled={busy}>
             {checking ? 'Checking…' : 'Check again'}
           </button>
           {/* Merge policy `github` (ARCHITECTURE §6 "Merge policy"): Agern never merges; the server refuses too. */}
@@ -985,11 +1014,12 @@ function ReleasePullSection({
             </>
           ) : (
             <button
+              ref={approveRef}
               id="release-approve"
               type="button"
               className="btn btn--primary"
               onClick={onApprove}
-              disabled={busy || !approvable || rulesBlock}
+              disabled={approveDisabled}
               aria-describedby="release-ready-status"
             >
               Approve and release
