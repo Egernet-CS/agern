@@ -13,6 +13,7 @@ import type {
   PreferenceOverrides,
   Project,
   ProjectSettings,
+  GitHubReleaseMode,
   MergePolicy,
   Release,
   ReleaseChecks,
@@ -46,6 +47,7 @@ import type {
   Verdict,
   Workspace,
 } from '../api/types';
+import { plannedTag, validTagPattern } from '../lib/releaseTag';
 import { runLeftNeedsHuman, runSandboxVmFor, sandboxVmBuilderSteps } from './sandboxVm';
 import { EXEC, approverScript, builderScript, chatReplies, hostBuilderScript, reviewSandboxSteps, reviewerScript, sandboxBuilderScript, seededChat, specScript, updateBuilderScript, type PreparedUse, type Step } from './scripts';
 
@@ -1387,7 +1389,15 @@ export function setProjectSettings(repo: string, body: Partial<ProjectSettings>)
   if (baseBranch && !MOCK_BRANCHES.includes(baseBranch)) {
     throw new MockError(422, 'base_branch_not_found', `Branch \`${baseBranch}\` does not exist in ${ORG}/${repo}.`);
   }
-  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch };
+  const releaseTag = body.releaseTag ?? true;
+  const githubRelease = (body.githubRelease ?? 'off').trim() as GitHubReleaseMode;
+  if (!['off', 'agern', 'workflow'].includes(githubRelease)) {
+    throw new MockError(400, 'bad_request', 'githubRelease must be one of off, agern, workflow');
+  }
+  if (githubRelease !== 'off' && !releaseTag) throw new MockError(400, 'bad_request', 'githubRelease needs releaseTag');
+  const pattern = validTagPattern(body.releaseTagPattern);
+  if ('error' in pattern) throw new MockError(400, 'bad_request', pattern.error);
+  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch, releaseTag, releaseTagPattern: pattern.pattern, githubRelease };
   for (const r of db.releases.values()) if (r.repo === repo) touchRelease(r);
 }
 
@@ -1991,9 +2001,22 @@ const RELEASE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$/;
 const RELEASE_NAME_RULE =
   "A release name is 1 to 50 letters, digits, '.', '_' or '-', starts with a letter or digit, and must not contain '..' or end with '.' or '.lock'.";
 
+/** The project's settings now (defaults for a project the mock does not know). */
+function settingsOf(repo: string): ProjectSettings {
+  return (
+    db.projects.find((x) => x.name === repo)?.settings ?? {
+      mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off',
+    }
+  );
+}
+
+/** The web page of tag [tag] of [repo], each segment encoded. */
+const tagUrl = (repo: string, tag: string) => `https://github.com/${ORG}/${repo}/releases/tag/${tag.split('/').map(encodeURIComponent).join('/')}`;
+
 /** Strictly increasing `updatedAt`, like the server's touch. */
 function touchRelease(r: Release) {
   r.mergePolicy = policyOf(r.repo);
+  r.plannedTag = r.status === 'released' || r.status === 'cancelled' ? null : plannedTag(settingsOf(r.repo), r.name);
   // As the server: an approval ends when the release leaves `ready` (built again, cancelled or released).
   if (r.approval && r.status !== 'ready') {
     const text = r.status === 'released' ? null : `The approval ended: the release is ${r.status === 'building' ? 'building again' : r.status}.`;
@@ -2629,6 +2652,36 @@ function finishRelease(r: Release, by: User, automatic: boolean) {
     gate: null,
   });
   addReleaseEvent(r, 'released', by.username, automatic ? `Released automatically for ${by.username}.` : `Released by ${by.username}.`);
+  tagRelease(r);
+  touchRelease(r);
+  return r;
+}
+
+/**
+ * As the server after the merge (ARCHITECTURE §6 "Tag and GitHub release"): the tag is created at the merge commit and,
+ * in mode `agern`, the GitHub release. The mock's GitHub never has the tag already.
+ */
+function tagRelease(r: Release) {
+  const settings = settingsOf(r.repo);
+  const name = r.prNumber !== null ? plannedTag(settings, r.name) : null;
+  if (!name || !r.mergeCommit) return;
+  r.tag = { name, state: 'created', sha: r.mergeCommit, url: tagUrl(r.repo, name), detail: null };
+  addReleaseEvent(r, 'tagged', null, `Tag \`${name}\` created at \`${r.mergeCommit.slice(0, 12)}\`.`);
+  if (settings.githubRelease === 'agern') {
+    r.githubRelease = { mode: 'agern', state: 'created', url: tagUrl(r.repo, name), detail: null };
+    addReleaseEvent(r, 'github_release', null, `GitHub release created: ${r.githubRelease.url}`);
+  } else if (settings.githubRelease === 'workflow') {
+    r.githubRelease = { mode: 'workflow', state: null, url: null, detail: null };
+  }
+}
+
+/** "Try again" on the tag (owner only): the mock's GitHub does not change by itself, so a conflict stays one. */
+export function retryReleaseTag(r: Release, by: User) {
+  if (!r.owner || r.owner.username !== by.username) throw new MockError(403, 'forbidden', `Only ${r.owner?.username ?? 'the owner'} can do this.`);
+  if (r.status !== 'released') throw new MockError(409, 'release_not_released', `Release "${r.name}" is not released.`);
+  const t = r.tag;
+  const open = (t && ['conflict', 'failed', 'pending'].includes(t.state)) || ['failed', 'pending'].includes(r.githubRelease?.state ?? '');
+  if (!open) throw new MockError(409, 'release_tag_nothing_to_do', `Release "${r.name}" has no tag or GitHub release left to try again.`);
   touchRelease(r);
   return r;
 }
@@ -2869,7 +2922,7 @@ function seed() {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off' },
   });
   db.projects = [
     proj('web-shop', 'Storefront and checkout for egernet.dk', 'Kotlin', 9, 4),
@@ -3009,6 +3062,7 @@ function seed() {
     issue('web-shop', 73, 'bug', 'Newsletter sign-up accepts invalid e-mails', 'carl', 5),
     // Its run waits for a check the rules on main require.
     issue('web-shop', 74, 'task', 'Cache product images for a day', 'alice', 1),
+    issue('web-shop', 75, 'bug', 'Order confirmation shows the wrong delivery date', 'carl', 12),
   ];
   db.issues['billing-service'] = [
     issue('billing-service', 17, 'feature', 'Switch card payments to the new provider', 'alice', 5),
@@ -3393,6 +3447,26 @@ function seed() {
   approveRelease(old, alice);
   for (const n of [67, 68]) db.issues['web-shop'].find((i) => i.number === n)!.state = 'closed';
   Object.assign(old, { releasedAt: ago(2 * 1440), endedAt: ago(2 * 1440), updatedAt: ago(2 * 1440) });
+  // Its GitHub release was created by Agern (ARCHITECTURE §6 "Tag and GitHub release").
+  if (old.tag) {
+    old.githubRelease = { mode: 'agern', state: 'created', url: old.tag.url, detail: null };
+    addReleaseEvent(old, 'github_release', null, `GitHub release created: ${old.tag.url}`);
+  }
+  // Released a week ago, but `v1.0` already existed on another commit: Agern did not move it.
+  const first = finished('1.0', 'The first release.', alice, [[75, {}]], 8 * 1440);
+  advanceRelease(first);
+  approveRelease(first, alice);
+  db.issues['web-shop'].find((i) => i.number === 75)!.state = 'closed';
+  if (first.tag) {
+    const other = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4';
+    first.tag = { ...first.tag, state: 'conflict', sha: other };
+    first.history = (first.history ?? []).filter((e) => e.kind !== 'tagged');
+    addReleaseEvent(
+      first, 'tag_problem', null,
+      `Tag \`${first.tag.name}\` already exists at \`${other.slice(0, 12)}\`, not at the merge commit \`${(first.mergeCommit ?? '').slice(0, 12)}\`. Agern did not move it.`,
+    );
+  }
+  Object.assign(first, { releasedAt: ago(7 * 1440), endedAt: ago(7 * 1440), updatedAt: ago(7 * 1440) });
   const promo = finished('promo', 'Spring promo clean-up.', bob, [[69, { approver: 'ESCALATE' }]], 4 * 1440);
   for (const it of promo.issues) {
     const run = it.runId ? db.runs.get(it.runId) : undefined;

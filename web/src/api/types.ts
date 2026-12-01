@@ -70,6 +70,31 @@ export type ProjectSettings = {
    * null = the repository's default branch.
    */
   baseBranch: string | null;
+  /** Tag the merge commit when a release is released (ARCHITECTURE §6 "Tag and GitHub release"). */
+  releaseTag: boolean;
+  /** The tag's name; `{name}` is replaced by the release's name (default `v{name}`). */
+  releaseTagPattern: string;
+  /** Who creates the GitHub release for the tag: nobody, Agern, or the repository's own workflow. */
+  githubRelease: GitHubReleaseMode;
+};
+
+export type GitHubReleaseMode = 'off' | 'agern' | 'workflow';
+
+/** `existed`: already there; `conflict`: the tag is at another commit, Agern did not move it (tags only). */
+export type ReleaseTagState = 'pending' | 'created' | 'existed' | 'conflict' | 'failed';
+
+/**
+ * The tag of a released release's merge commit. `sha`: the commit the tag is at (the other one for `conflict`);
+ * `detail`: why it failed (GitHub's text, untrusted).
+ */
+export type ReleaseTag = { name: string; state: ReleaseTagState; sha?: string | null; url?: string | null; detail?: string | null };
+
+/** The GitHub release of the tag; `state` is null for mode `workflow` (left to the repository's workflow). */
+export type ReleaseGitHubRelease = {
+  mode: 'agern' | 'workflow';
+  state?: Exclude<ReleaseTagState, 'conflict'> | null;
+  url?: string | null;
+  detail?: string | null;
 };
 
 /** A member repository of a workspace, as the caller sees it. */
@@ -180,7 +205,15 @@ export type ReleaseGate = {
 /** An approval that waits for the checks ("Approved, waiting for checks"). */
 export type ReleaseApproval = { by: Owner; at: string };
 
-export type ReleaseEventKind = 'approved' | 'approval_withdrawn' | 'checks_failed' | 'merge_refused' | 'released';
+export type ReleaseEventKind =
+  | 'approved'
+  | 'approval_withdrawn'
+  | 'checks_failed'
+  | 'merge_refused'
+  | 'released'
+  | 'tagged'
+  | 'tag_problem'
+  | 'github_release';
 
 /** One entry of a release's approval history; `actor` is a username (null: Agern). */
 export type ReleaseEvent = { at: string; kind: ReleaseEventKind; actor: string | null; text: string };
@@ -347,6 +380,12 @@ export type Release = {
   approval?: ReleaseApproval | null;
   /** The approval history, newest first (at most 50); empty in lists. */
   history?: ReleaseEvent[];
+  /** The tag of the merge commit; null when none was decided. */
+  tag?: ReleaseTag | null;
+  /** The GitHub release for the tag; null when off or no tag was decided. */
+  githubRelease?: ReleaseGitHubRelease | null;
+  /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
+  plannedTag?: string | null;
 };
 
 /**
