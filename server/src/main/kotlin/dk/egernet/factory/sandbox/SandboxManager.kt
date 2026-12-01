@@ -406,8 +406,10 @@ class SandboxManager(
                         }
                         put("note", "This is the run's review sandbox, shared with the other UI reviewer (ux, ui-design) of this round " +
                             "and removed when the round ends. $WORKDIR is the run's worktree, read-only: writes there fail (copy the tree " +
-                            "to /tmp inside the container if the app must write into it). Files for the host, such as screenshots, go to " +
-                            "$REVIEW_OUTPUT, which is $REVIEW_OUTPUT_HOST in your working directory. Start a long-running app detached " +
+                            "to /tmp inside the container if the app must write into it). Files for the host go to $REVIEW_OUTPUT, which " +
+                            "is $REVIEW_OUTPUT_HOST in your working directory; screenshots go to $REVIEW_OUTPUT/<your role>/ " +
+                            "(create it with `mkdir -p`), which is $REVIEW_OUTPUT_HOST/<your role>/, the only review output " +
+                            "factory_attach_screenshot accepts from you. Start a long-running app detached " +
                             "inside a foreground command with every stream redirected, e.g. `nohup <start> > /tmp/app.log 2>&1 < /dev/null &` " +
                             "followed by a readiness probe; never with `background: true`, which blocks every other command of this " +
                             "sandbox. The other UI reviewer may already have started the app: check (e.g. probe its URL) before you start it.")
