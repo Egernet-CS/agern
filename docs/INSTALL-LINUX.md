@@ -359,7 +359,9 @@ reach:
   is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
   validated (strict version pattern, bounded message) and can at most pause or delay work on this
   host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
-  `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs.
+  `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs,
+  at most 10 times a minute. Writing the file faster stops the path unit (the timer keeps
+  upgrading); `sudo agern auto-upgrade on` starts it again.
 
 ## 12. Developing Agern with Agern
 

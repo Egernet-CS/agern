@@ -5292,6 +5292,10 @@ state and the rules; one lock serialises the events and the decisions that depen
 - *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
   timer) starts `agern-upgrade.service` within seconds. The file is only a signal; nothing in it is read. With
   another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
+  Rate limit: the path unit allows 10 triggers a minute (`TriggerLimitIntervalSec=60s`, `TriggerLimitBurst=10`) and
+  otherwise enters the failed state; the service allows 15 starts a minute (`StartLimitBurst=15`), above that, so
+  a flood of writes switches off only the fast trigger, never the service or the timer.
+  `sudo agern auto-upgrade on` (or the next package upgrade) starts the path unit again.
 - *Accepted install.* Upgrade-paused releases lose their `resume_at` and get the installing note; new runs
   (`Orchestrator.create`: new, release and retried runs) are refused with 409 `upgrade_in_progress` ("Agern is
   installing version X and restarts in a moment. Try again in a few minutes."). Other ways back into progress (a
@@ -5334,7 +5338,8 @@ pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A fak
 this host, never choose what is installed: root still installs only a checksum-verified release package of the
 configured channel, and the JSON the service sends is built only from checked values. Root never reads the trigger
 file or anything else the server writes; `agern-upgrade.path` lets the `agern` user cause an extra run of the same
-check the timer runs, and nothing else.
+check the timer runs, and nothing else, at most 10 times a minute (beyond that the path unit stops; the timer keeps
+working).
 Sandboxes do not move this boundary: their containers are rootless and owned by `agern`, never
 privileged and never given more than Podman's default rootless capabilities, so they grant nothing
 the `agern` user does not already have — and, since agents run on the host as that user, they also
