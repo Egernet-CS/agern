@@ -647,6 +647,19 @@ class ReleaseStore(private val db: Db) {
         "UPDATE releases SET status = 'building', pause_reason = NULL, pause_note = NULL, resume_at = NULL WHERE id = ? AND status = 'paused'", id,
     ) == 1
 
+    /** Releases paused with reason `upgrade` (docs/ARCHITECTURE.md §9 "Automatic upgrades"), oldest first. */
+    fun pausedForUpgrade(): List<ReleaseRecord> = withIssues(
+        db.query("$select WHERE r.status = 'paused' AND r.pause_reason = 'upgrade' ORDER BY r.created_at", map = ::mapRow),
+    )
+
+    /**
+     * Every release paused with reason `upgrade` gets [note] and no automatic resume (an install is under way, or it
+     * failed); returns their ids.
+     */
+    fun setUpgradePause(note: String): List<UUID> = db.query(
+        "UPDATE releases SET pause_note = ?, resume_at = NULL WHERE status = 'paused' AND pause_reason = 'upgrade' RETURNING id", note,
+    ) { it.uuid("id") }
+
     /** `building`, `paused` or `ready` → `cancelled`. False otherwise. */
     fun cancel(id: UUID): Boolean = endingApproval(id, "The approval ended: the release was cancelled.") {
         db.update(

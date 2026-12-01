@@ -282,6 +282,24 @@ fun Application.installApi(s: Services) {
                 val agents = s.sessions.countBusy()
                 call.respond(ActivityDto(runs == 0 && agents == 0, runs, agents, BuildInfo.version))
             }
+            // Host-local, unauthenticated: the upgrade service reports what it found and announces its install; the
+            // server answers with what it waits for (docs/ARCHITECTURE.md §9 "Automatic upgrades"). Advisory only:
+            // nothing sent here decides what is installed. Anyone else gets the generic 404.
+            post("/internal/upgrade") {
+                if (!call.isDirectLocalCaller()) throw notFound("No such API endpoint")
+                val req = try {
+                    AppJson.decodeFromString(dk.egernet.factory.UpgradeReportReq.serializer(), call.receiveText())
+                } catch (e: kotlinx.serialization.SerializationException) {
+                    throw badRequest("The body must be a JSON object with event, version, channel and message")
+                } catch (e: IllegalArgumentException) {
+                    throw badRequest("The body must be a JSON object with event, version, channel and message")
+                }
+                call.respond(withContext(Dispatchers.IO) { s.upgradeGate.report(req) })
+            }
+            get("/internal/upgrade") {
+                if (!call.isDirectLocalCaller()) throw notFound("No such API endpoint")
+                call.respond(withContext(Dispatchers.IO) { s.upgradeGate.status() })
+            }
             get("/auth/providers") { call.respond(ProvidersDto(s.auth.names, cfg.githubOrg, cfg.twoFactorRequired)) }
             get("/config") {
                 call.requireUser(s)
@@ -1281,6 +1299,8 @@ private fun contentDisposition(kind: String, name: String): String {
 
 private fun Route.adminRoutes(s: Services) {
     get("/admin/settings") { call.requireAdmin(s); call.respond(s.settings.get()) }
+    // The upgrade waiting to be installed, and what it waits for (docs/ARCHITECTURE.md §9 "Automatic upgrades").
+    get("/admin/upgrade") { call.requireAdmin(s); call.respond(withContext(Dispatchers.IO) { s.upgradeGate.status() }) }
     put("/admin/settings") {
         call.requireAdmin(s)
         val req = call.receive<SettingsDto>()

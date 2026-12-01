@@ -95,6 +95,8 @@ class Services(
     val githubHealth: dk.egernet.factory.github.GitHubHealth = dk.egernet.factory.github.GitHubHealth(cfg.githubOrg, clock),
     /** The usable bytes of the project file store's file system; null = the real one. Tests inject their own. */
     projectFilesFreeSpace: ((java.nio.file.Path) -> Long)? = null,
+    /** The version this server reports as running to the upgrade gate; tests pass their own. */
+    runningVersion: String = BuildInfo.version,
 ) {
     /**
      * Background work of the server. A failure that escapes one of its coroutines is logged (instead of going to the
@@ -209,8 +211,12 @@ class Services(
         mergePolicyOf = { repo -> projectSettings.get(repo).mergePolicy },
         releaseTagOf = { repo -> projectSettings.get(repo) },
     )
+    /** Automatic upgrades between pieces of work (docs/ARCHITECTURE.md §9 "Automatic upgrades"). */
+    val upgradeGate = UpgradeGate(
+        dk.egernet.factory.db.UpgradeStateStore(db), runs, sessions, releaseStore, clock, cfg.dataDir, runningVersion,
+    )
     val releaseBuilder = dk.egernet.factory.pipeline.ReleaseBuilder(
-        cfg, releaseStore, runs, users, access, orchestrator, bus, scope, releaseLocks, releaseMerger, workspaceDefs,
+        cfg, releaseStore, runs, users, access, orchestrator, bus, scope, releaseLocks, releaseMerger, workspaceDefs, upgradeGate,
     )
     // A scheduled start goes through the same start as "start now" (ReleaseService.startScheduled), as the owner.
     val releaseScheduler: ReleaseScheduler = ReleaseScheduler(
@@ -249,6 +255,8 @@ class Services(
         orchestrator.onReleaseRunSettled = releaseBuilder::onRunSettled
         orchestrator.onReleaseRunWaitChanged = { id -> scope.launch { releaseBuilder.publish(id) } }
         orchestrator.onReleaseBranchPushed = { id -> releaseMerger.evaluateLater(id) }
+        orchestrator.startGuard = upgradeGate::checkStart
+        upgradeGate.publishRelease = { id -> scope.launch { releaseBuilder.publish(id) } }
         images.publishRun = { orchestrator.publish(it) }
         agents.onChatInput = { sessionId -> images.newTurn(sessionId) }
         agents.onChatClosed = { sessionId -> images.removeSession(sessionId) }
@@ -287,6 +295,10 @@ class Services(
         // background, so the start never waits for a VM).
         runCatching { sandboxVms.recover() }
             .onFailure { LoggerFactory.getLogger("dk.egernet.factory").warn("Recovering sandbox VM leases failed: {}", it.message) }
+        // Before the releases continue: a finished upgrade resumes the releases that paused for it, a failed one keeps
+        // them paused (docs/ARCHITECTURE.md §9 "Automatic upgrades").
+        runCatching { upgradeGate.recoverAfterRestart() }
+            .onFailure { LoggerFactory.getLogger("dk.egernet.factory").warn("Recovering the upgrade state failed: {}", it.message) }
         releaseBuilder.recoverAfterRestart()
         // Runs that were waiting for the checks on their pull request go on waiting, with their original deadline.
         orchestrator.resumeChecksWaits()

@@ -299,6 +299,39 @@ object ReleaseSyncState {
  * Why a release is paused; [resumeAt] is set for an automatic resume (after a usage limit, or the next try for reason
  * `network`). [since] and [attempt]: the start of the current network streak and its failed starts (reason `network`).
  */
+/**
+ * `POST /api/internal/upgrade`: what the upgrade service reports (docs/ARCHITECTURE.md §9 "Automatic upgrades"). [event]:
+ * `available`, `none`, `installing` or `failed`; [version] required but for `none`; [message] only for `failed`.
+ */
+@Serializable data class UpgradeReportReq(
+    val event: String? = null, val version: String? = null, val channel: String? = null, val message: String? = null,
+)
+
+/** A release paused for an upgrade. */
+@Serializable data class UpgradeReleaseRefDto(val id: String, val repo: String, val name: String)
+
+/** The last failed upgrade; [at] ISO. */
+@Serializable data class UpgradeFailureDto(val version: String, val message: String, val at: String)
+
+/**
+ * `GET /api/internal/upgrade` and `GET /api/admin/upgrade`. [state]: `installing`, `available`, `none` or `unknown`;
+ * [waitingFor] only in `available`. Instants ISO.
+ */
+@Serializable data class UpgradeStatusDto(
+    val runningVersion: String,
+    val state: String,
+    val availableVersion: String? = null,
+    val channel: String? = null,
+    val checkedAt: String? = null,
+    val waitingFor: String? = null,
+    val activeRuns: Int,
+    val busyAgents: Int,
+    val pausedReleases: List<UpgradeReleaseRefDto> = emptyList(),
+    val installingVersion: String? = null,
+    val installingSince: String? = null,
+    val failure: UpgradeFailureDto? = null,
+)
+
 @Serializable data class ReleasePauseDto(
     val reason: String, val note: String?, val resumeAt: String?, val since: String? = null, val attempt: Int? = null,
 )
@@ -1508,6 +1541,11 @@ object PauseReason {
     const val MANUAL = "manual"; const val USAGE_LIMIT = "usage_limit"; const val CREDENTIALS = "credentials"
     /** The next issue could not start because GitHub or the Claude API could not be reached; it resumes by itself. */
     const val NETWORK = "network"
+    /**
+     * Between two issues, while Agern upgrades itself (docs/ARCHITECTURE.md §9 "Automatic upgrades"): it resumes by
+     * itself after the restart, or at its `resume_at` when the upgrade has not started; a failed upgrade leaves it paused.
+     */
+    const val UPGRADE = "upgrade"
 }
 
 object SessionStatus {

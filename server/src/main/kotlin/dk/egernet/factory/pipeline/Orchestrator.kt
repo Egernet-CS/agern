@@ -199,6 +199,12 @@ class Orchestrator(
     @Volatile var onReleaseRunSettled: ((RunOutcome) -> Unit)? = null
 
     /**
+     * Called before any new run is created; throws to refuse it (409 `upgrade_in_progress` while Agern installs an
+     * upgrade, docs/ARCHITECTURE.md §9 "Automatic upgrades"). Blocking.
+     */
+    @Volatile var startGuard: (() -> Unit)? = null
+
+    /**
      * Called with the release id after a sync run pushed to its release branch, so the release is re-evaluated
      * (docs/ARCHITECTURE.md §6 "Bringing a release up to date"). The receiver must not block or call back inline.
      */
@@ -460,6 +466,7 @@ class Orchestrator(
         owner: UserRecord, repo: String, issueNumber: Int, startedBySession: UUID?, releaseId: UUID?, baseBranch: String?,
         continuesFrom: RunRecord? = null, expectedTarget: ExpectedTarget? = null,
     ): RunRecord {
+        startGuard?.let { guard -> withContext(Dispatchers.IO) { guard() } }
         if (owner.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
         val repoInfo = access.requireVisible(owner, repo)
         val client = access.requireClient(owner)
