@@ -129,6 +129,29 @@ approval, withdrawal and refused merge under \ui{Approval history}.
 
 With \ui{Automatic} mode, Agern does this step itself once the checks pass.
 
+\paragraph{Tag and GitHub release.} Right after the merge, Agern tags the merge commit on GitHub,
+by default \texttt{v} followed by the release's name (for example \texttt{v1.2}); the approve dialog
+names the tag. Depending on the project's setting, Agern then also creates a \textbf{GitHub release}
+for the tag, whose notes list the release's issues in build order, or leaves the GitHub release to
+the repository's own workflow that runs on the tag (for example one that builds and uploads
+assets). An admin chooses this on the project page with \ui{Change} next to \ui{Release tag}: tag
+or not, the tag pattern (\texttt{\{name\}} is replaced by the release's name), and the GitHub release
+\ui{Off}, created by Agern, or left to the repository's workflow. The settings in force when a
+release is released apply to it.
+
+The tag is created with the release owner's own GitHub token, so it starts the repository's
+workflows that run on tags (\texttt{on: push: tags}), exactly as if the owner had pushed it. (A tag
+created by a workflow with its \texttt{GITHUB\_TOKEN} would not start other workflows.)
+
+The released release shows \ui{Tagged v1.2} with a link to the tag and, if there is one, a link to
+the \ui{GitHub release}; its history lists both. If a tag of that name already exists on the merge
+commit, Agern leaves it as it is. If it exists on \emph{another} commit, Agern never moves it: the
+release is still released and its issues are closed, but the page shows that the tag is on another
+commit, and no GitHub release is created. Delete or move the tag on GitHub and choose
+\ui{Try again} (only the release's owner can), or leave it as it is. \ui{Try again} also retries a
+tag or GitHub release that could not be created, for example while GitHub was unavailable. In a
+release of several repositories only the project's own repository is tagged.
+
 \screenshot{39-release-ready-desktop}{A release that is ready: its pull request, merge state, checks and the approve button.}{release-ready}
 
 \subsection{Releases in workspaces}\label{sec:workspace-releases}

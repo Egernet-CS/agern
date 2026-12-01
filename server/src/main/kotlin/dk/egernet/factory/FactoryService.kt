@@ -855,11 +855,45 @@ class FactoryService(
                 if (out.size > MAX_REVIEWERS) throw badRequest("$field: at most $MAX_REVIEWERS entries")
                 return out
             }
+            val tag = req.releaseTag ?: true
+            val mode = req.githubRelease?.trim() ?: GitHubReleaseMode.OFF
+            if (mode !in GitHubReleaseMode.ALL) throw badRequest("githubRelease must be one of ${GitHubReleaseMode.ALL.joinToString(", ")}")
+            if (mode != GitHubReleaseMode.OFF && !tag) throw badRequest("githubRelease needs releaseTag")
             return ProjectSettingsDto(
                 policy!!, list(req.reviewers, LOGIN_RE, "GitHub login", "reviewers"), list(req.teamReviewers, TEAM_RE, "team slug", "teamReviewers"),
-                validBaseBranch(req.baseBranch),
+                validBaseBranch(req.baseBranch), tag, validTagPattern(req.releaseTagPattern), mode,
             )
         }
+
+        private val TAG_PATTERN_RE = Regex("^[A-Za-z0-9._/-]*$")
+        const val MAX_TAG_PATTERN = 100
+
+        /**
+         * The release tag pattern of a settings request (docs/ARCHITECTURE.md §6 "Tag and GitHub release"), trimmed; blank
+         * or omitted is `v{name}`. At most [MAX_TAG_PATTERN] characters, `{name}` exactly once and otherwise only letters,
+         * digits, `.`, `_`, `-` and `/`; with `{name}` replaced by a release name it must be a valid git ref name. Release
+         * names are validated the same way (ReleaseService.validName), so every tag built from it is one too.
+         */
+        fun validTagPattern(raw: String?): String {
+            val p = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return ProjectSettingsDto.DEFAULT_TAG_PATTERN
+            fun bad(why: String): Nothing = throw badRequest("releaseTagPattern: '${p.take(100)}' $why")
+            if (p.length > MAX_TAG_PATTERN) bad("is longer than $MAX_TAG_PATTERN characters")
+            if (p.split("{name}").size != 2) bad("must contain `{name}` exactly once")
+            if (!TAG_PATTERN_RE.matches(p.replace("{name}", ""))) bad("may only contain letters, digits, `.`, `_`, `-` and `/` besides `{name}`")
+            val t = tagName(p, "1.0")
+            if (t.startsWith("-") || t.startsWith("/") || t.startsWith(".")) bad("must not start with `-`, `/` or `.`")
+            if (t.endsWith("/") || t.endsWith(".") || t.endsWith(".lock")) bad("must not end in `/`, `.` or `.lock`")
+            if (".." in t || "//" in t) bad("must not contain `..` or `//`")
+            if (t.split('/').any { it.startsWith(".") || it.endsWith(".lock") }) bad("must not have a path component starting with `.` or ending in `.lock`")
+            return p
+        }
+
+        /** The tag for release [releaseName] from a validated [pattern]: `{name}` replaced by the name. */
+        fun tagName(pattern: String, releaseName: String): String = pattern.replace("{name}", releaseName)
+
+        /** The tag a release named [releaseName] gets under [settings]; null when tagging is off. */
+        fun plannedTag(settings: ProjectSettingsDto, releaseName: String): String? =
+            if (settings.releaseTag) tagName(settings.releaseTagPattern, releaseName) else null
 
         private val BRANCH_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 

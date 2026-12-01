@@ -153,6 +153,59 @@ class MergePolicyTest {
         assertEquals(emptyList(), owner.list("teamReviewers"))
     }
 
+    @Test
+    fun `release tag settings have defaults, are validated, stored and kept by full replacements`() = testApplication {
+        application { agernModule(s) }
+        val admin = login("root", "pw-r")
+        val user = login("alice", "pw-a")
+        val d = json(user.get("/api/projects/demo-app").bodyAsText()).settings()
+        assertEquals("true", d.str("releaseTag"))
+        assertEquals("v{name}", d.str("releaseTagPattern"))
+        assertEquals("off", d.str("githubRelease"))
+
+        for ((bad, field) in listOf(
+            """"releaseTagPattern":"v"""" to "releaseTagPattern",
+            """"releaseTagPattern":"{name}-{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"v {name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"-{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"/{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":".{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"{name}/"""" to "releaseTagPattern",
+            """"releaseTagPattern":"{name}.lock"""" to "releaseTagPattern",
+            """"releaseTagPattern":"a..{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"a//{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"a/.b/{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"a.lock/{name}"""" to "releaseTagPattern",
+            """"releaseTagPattern":"v{name}~1"""" to "releaseTagPattern",
+            """"releaseTagPattern":"${"a".repeat(95)}{name}"""" to "releaseTagPattern",
+            """"githubRelease":"sometimes"""" to "githubRelease",
+            """"releaseTag":false,"githubRelease":"agern"""" to "githubRelease needs releaseTag",
+            """"releaseTag":false,"githubRelease":"workflow"""" to "githubRelease needs releaseTag",
+        )) {
+            val r = admin.putSettings("""{"mergePolicy":"automatic",$bad}""")
+            assertEquals(400, r.status.value, bad + " " + r.bodyAsText())
+            assertTrue(r.bodyAsText().contains(field), r.bodyAsText())
+        }
+        assertEquals(ProjectSettingsDto(), s.projectSettings.get("demo-app"), "a refused request changes nothing")
+
+        val ok = json(admin.putSettings(
+            """{"mergePolicy":"github","reviewers":["carol"],"baseBranch":null,"releaseTag":true,"releaseTagPattern":" release/{name} ","githubRelease":"agern"}""",
+        ).bodyAsText()).settings()
+        assertEquals("release/{name}", ok.str("releaseTagPattern"))
+        assertEquals("agern", ok.str("githubRelease"))
+        assertEquals(ProjectSettingsDto(MergePolicy.GITHUB, listOf("carol"), emptyList(), null, true, "release/{name}", "agern"), s.projectSettings.get("demo-app"))
+        assertEquals(ok, json(user.get("/api/projects/demo-app").bodyAsText()).settings())
+
+        // Off keeps the pattern as sent; a blank pattern is the default.
+        val off = json(admin.putSettings("""{"mergePolicy":"automatic","releaseTag":false,"releaseTagPattern":"r-{name}","githubRelease":"off"}""").bodyAsText()).settings()
+        assertEquals("false", off.str("releaseTag"))
+        assertEquals("r-{name}", off.str("releaseTagPattern"))
+        assertEquals("v{name}", json(admin.putSettings("""{"mergePolicy":"automatic","releaseTagPattern":"  "}""").bodyAsText()).settings().str("releaseTagPattern"))
+        // A full replacement without the new fields gets their defaults.
+        val omitted = json(admin.putSettings("""{"mergePolicy":"owner_approves"}""").bodyAsText()).settings()
+        assertEquals(listOf("true", "v{name}", "off"), listOf(omitted.str("releaseTag"), omitted.str("releaseTagPattern"), omitted.str("githubRelease")))
+    }
+
     // ------------------------------------------------------------ owner approves
 
     @Test

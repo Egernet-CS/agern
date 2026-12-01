@@ -1,6 +1,10 @@
 package dk.egernet.factory.pipeline
 
 import dk.egernet.factory.ApiException
+import dk.egernet.factory.FactoryService
+import dk.egernet.factory.GitHubReleaseMode
+import dk.egernet.factory.ProjectSettingsDto
+import dk.egernet.factory.ReleaseTagState
 import dk.egernet.factory.Config
 import dk.egernet.factory.ReleaseChecksInfo
 import dk.egernet.factory.ReleaseChecksState
@@ -86,6 +90,8 @@ class ReleaseMerger(
     private val clock: java.time.Clock = java.time.Clock.systemUTC(),
     /** The project's current merge policy (docs/ARCHITECTURE.md §6 "Merge policy"); blocking. */
     private val mergePolicyOf: (String) -> String = { dk.egernet.factory.MergePolicy.AUTOMATIC },
+    /** The project's current settings, for the tag and GitHub release (docs/ARCHITECTURE.md §6 "Tag and GitHub release"); blocking. */
+    private val releaseTagOf: (String) -> ProjectSettingsDto = { ProjectSettingsDto() },
 ) {
     private val log = LoggerFactory.getLogger(ReleaseMerger::class.java)
     private val org get() = cfg.githubOrg
@@ -350,8 +356,13 @@ class ReleaseMerger(
     fun recoverAfterRestart() {
         val ready = store.readyIds()
         val pending = store.cleanupPending()
-        if (ready.isEmpty() && pending.isEmpty()) return
+        val tagging = store.tagPending()
+        if (ready.isEmpty() && pending.isEmpty() && tagging.isEmpty()) return
         scope.launch {
+            for (id in tagging) {
+                locks.of(id).withLock { tagLocked(id) }
+                publish(id)
+            }
             for (id in pending) {
                 try {
                     locks.of(id).withLock { cleanupLocked(id) }
@@ -2021,9 +2032,21 @@ class ReleaseMerger(
 
     // ------------------------------------------------------------ after the merge
 
-    /** `ready` → `released` (once), then [cleanupLocked]. */
+    /**
+     * `ready` → `released` (once), then [tagLocked] with the project's settings at this moment, then [cleanupLocked].
+     * The tag applies only when tagging is on and the project repository's release pull request is part of the release.
+     */
     private suspend fun finishLocked(id: UUID, method: String?, sha: String?, by: UserRecord?, automatic: Boolean = false) {
-        if (!io { store.markReleased(id, method, sha, by?.id, automatic) }) return
+        val before = current(id)
+        val settings = try {
+            io { releaseTagOf(before.repo) }
+        } catch (e: Exception) {
+            log.warn("Release {}: could not read the project's tag settings, no tag: {}", id, e.message)
+            null
+        }
+        val tag = settings?.takeIf { before.prNumber != null && before.projectTouched }
+            ?.let { FactoryService.plannedTag(it, before.name) }
+        if (!io { store.markReleased(id, method, sha, by?.id, automatic, tag, settings?.githubRelease) }) return
         io {
             store.addEvent(
                 id, ReleaseEventKind.RELEASED, by?.username,
@@ -2042,7 +2065,115 @@ class ReleaseMerger(
                 else -> " by ${by.username}"
             },
         )
+        tagLocked(id)
         cleanupLocked(id)
+    }
+
+    // ------------------------------------------------------------ tag and GitHub release
+
+    /**
+     * "Try again" on a released release's tag (docs/ARCHITECTURE.md §6 "Tag and GitHub release"): [tagLocked] under the
+     * release's mutex with the stored tag name and mode, then publishes. Permission and state checks are the caller's.
+     */
+    suspend fun retryTag(id: UUID): ReleaseRecord {
+        locks.of(id).withLock { tagLocked(id) }
+        publish(id)
+        return current(id)
+    }
+
+    private data class Outcome(val state: String, val sha: String? = null, val detail: String? = null)
+
+    /**
+     * Tags the merge commit of a released release and creates its GitHub release (mode `agern`), with the owner's token
+     * in the project repository only. A tag at the merge commit is left as it is; a tag at another commit is never moved
+     * or deleted (`conflict`). No GitHub release while the tag is not at the merge commit. History events only on a
+     * change of state. Never throws: a failure is the state `failed`, and the release stays released.
+     */
+    private suspend fun tagLocked(id: UUID) {
+        try {
+            val r = current(id)
+            if (r.status != ReleaseStatus.RELEASED) return
+            val tag = r.tagName ?: return
+            val client = io { ownerClient(r) }
+            if (r.tagState != ReleaseTagState.CREATED && r.tagState != ReleaseTagState.EXISTED) {
+                val out = if (client == null) Outcome(ReleaseTagState.FAILED, detail = NO_TOKEN) else attempt { tagOutcome(r, client, tag) }
+                recordTag(current(id), tag, out)
+                if (out.state != ReleaseTagState.CREATED && out.state != ReleaseTagState.EXISTED) return
+            }
+            if (r.githubReleaseMode != GitHubReleaseMode.AGERN) return
+            if (r.githubReleaseState == ReleaseTagState.CREATED || r.githubReleaseState == ReleaseTagState.EXISTED) return
+            val out = if (client == null) Outcome(ReleaseTagState.FAILED, detail = NO_TOKEN) else attempt { githubReleaseOutcome(r, client, tag) }
+            if (out.state != r.githubReleaseState) {
+                val text = when (out.state) {
+                    ReleaseTagState.CREATED -> "GitHub release created: ${out.sha}"
+                    ReleaseTagState.EXISTED -> "GitHub release already existed: ${out.sha}"
+                    else -> "GitHub release could not be created: ${out.detail}"
+                }
+                io { store.addEvent(id, ReleaseEventKind.GITHUB_RELEASE, null, text) }
+            }
+            io { store.setGitHubRelease(id, out.state, out.sha, out.detail) }
+        } catch (e: Exception) {
+            log.warn("Release {}: tagging failed: {}", id, e.message)
+        }
+    }
+
+    /** [block], or the state `failed` with the error's message (logged). */
+    private suspend fun attempt(block: suspend () -> Outcome): Outcome = try {
+        block()
+    } catch (e: Exception) {
+        log.warn("Release: tag or GitHub release failed: {}", e.message)
+        Outcome(ReleaseTagState.FAILED, detail = (e.message ?: e.javaClass.simpleName).take(500))
+    }
+
+    /** Where the tag is: created at the merge commit, already there, or at another commit (`conflict`, [Outcome.sha] that commit). */
+    private suspend fun tagOutcome(r: ReleaseRecord, client: GitHubClient, tag: String): Outcome {
+        val commit = r.mergeSha ?: r.prNumber?.let { pr -> io { client.getPull(org, r.repo, pr) }?.mergeCommitSha?.takeIf { it.isNotBlank() } }
+            ?.also { sha -> io { store.setMergeShaIfMissing(r.id, sha) } }
+            ?: return Outcome(ReleaseTagState.FAILED, detail = "GitHub did not report the merge commit.")
+        fun compare(at: String) =
+            if (at.equals(commit, ignoreCase = true)) Outcome(ReleaseTagState.EXISTED, commit) else Outcome(ReleaseTagState.CONFLICT, at)
+        io { client.tagCommit(org, r.repo, tag) }?.let { return compare(it) }
+        return try {
+            io { client.createTag(org, r.repo, tag, commit) }
+            Outcome(ReleaseTagState.CREATED, commit)
+        } catch (e: GitHubException) {
+            // Created in the meantime ("Reference already exists"): read once more and compare.
+            if (e.status != 422) throw e
+            compare(io { client.tagCommit(org, r.repo, tag) } ?: throw e)
+        }
+    }
+
+    /** The GitHub release of [tag]: an existing one is left as it is. [Outcome.sha] carries its page. */
+    private suspend fun githubReleaseOutcome(r: ReleaseRecord, client: GitHubClient, tag: String): Outcome {
+        io { client.releaseByTag(org, r.repo, tag) }?.let { return Outcome(ReleaseTagState.EXISTED, it.htmlUrl) }
+        val body = r.merged.joinToString("\n") { "- ${it.title} (#${it.number})" }.ifEmpty { "No issues." }
+        return try {
+            Outcome(ReleaseTagState.CREATED, io { client.createRelease(org, r.repo, tag, tag, body) }.htmlUrl)
+        } catch (e: GitHubException) {
+            // `already_exists`: created in the meantime.
+            if (e.status != 422) throw e
+            Outcome(ReleaseTagState.EXISTED, (io { client.releaseByTag(org, r.repo, tag) } ?: throw e).htmlUrl)
+        }
+    }
+
+    /** Stores the tag's outcome, with a history event when its state (or, for a conflict, the other commit) changed. */
+    private suspend fun recordTag(r: ReleaseRecord, tag: String, out: Outcome) {
+        val changed = out.state != r.tagState || (out.state == ReleaseTagState.CONFLICT && out.sha != r.tagSha)
+        if (changed) {
+            val merge = (r.mergeSha ?: out.sha.takeIf { out.state != ReleaseTagState.CONFLICT })?.take(12)
+            val (kind, text) = when (out.state) {
+                ReleaseTagState.CREATED -> ReleaseEventKind.TAGGED to "Tag `$tag` created at `${out.sha?.take(12)}`."
+                ReleaseTagState.EXISTED -> ReleaseEventKind.TAGGED to "Tag `$tag` already existed at the merge commit `${out.sha?.take(12)}`."
+                ReleaseTagState.CONFLICT -> ReleaseEventKind.TAG_PROBLEM to
+                    "Tag `$tag` already exists at `${out.sha?.take(12)}`, not at the merge commit `$merge`. Agern did not move it."
+                else -> ReleaseEventKind.TAG_PROBLEM to "Tag `$tag` could not be created: ${out.detail}"
+            }
+            io { store.addEvent(r.id, kind, null, text) }
+        }
+        if (out.state == ReleaseTagState.FAILED || out.state == ReleaseTagState.CONFLICT) {
+            log.warn("Release {}: tag {} is {}: {}", r.id, tag, out.state, out.detail ?: out.sha)
+        }
+        io { store.setTag(r.id, out.state, out.sha, out.detail) }
     }
 
     /**
@@ -2122,6 +2253,8 @@ class ReleaseMerger(
     }
 
     companion object {
+        private const val NO_TOKEN = "The owner has no GitHub token."
+
         /** How the notice of a release that stopped partway starts. */
         private const val PARTIAL_NOTICE_START = "Releasing `"
 

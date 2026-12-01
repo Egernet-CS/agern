@@ -12,7 +12,10 @@ import dk.egernet.factory.ReleaseChecksInfo
 import dk.egernet.factory.ReleaseEventDto
 import dk.egernet.factory.ReleaseGateDto
 import dk.egernet.factory.ReleaseGateState
+import dk.egernet.factory.ReleaseGitHubReleaseDto
+import dk.egernet.factory.ReleaseTagDto
 import dk.egernet.factory.AppJson
+import dk.egernet.factory.GitHubReleaseMode
 import dk.egernet.factory.ReleaseChecksState
 import dk.egernet.factory.ReleaseMergeState
 import dk.egernet.factory.ReleaseMode
@@ -132,6 +135,14 @@ data class ReleaseRecord(
     val mergeBlockedKey: String? = null, val mergeBlockedAt: Instant? = null,
     /** The approval history, newest first (only [ReleaseStore.get] loads it). */
     val events: List<ReleaseEventRecord> = emptyList(),
+    /**
+     * The tag of the merge commit (docs/ARCHITECTURE.md §6 "Tag and GitHub release"), decided when the release became
+     * `released`: its name, [dk.egernet.factory.ReleaseTagState], the commit it is at and why it failed.
+     */
+    val tagName: String? = null, val tagState: String? = null, val tagSha: String? = null, val tagDetail: String? = null,
+    /** The GitHub release for the tag: mode `agern` or `workflow`; state, page and failure for `agern`. */
+    val githubReleaseMode: String? = null, val githubReleaseState: String? = null,
+    val githubReleaseUrl: String? = null, val githubReleaseDetail: String? = null,
 ) {
     val automatic: Boolean get() = mode == ReleaseMode.AUTOMATIC
 
@@ -324,7 +335,18 @@ data class ReleaseRecord(
             ReleaseApprovalDto(OwnerDto(approvedByUsername, approvedByDisplayName ?: approvedByUsername), approvedAt!!.iso())
         } else null,
         history = events.take(ReleaseEventDto.MAX).map { ReleaseEventDto(it.at.iso(), it.kind, it.actor, it.text) },
+        tag = tagDto(),
+        githubRelease = if (tagName != null && tagState != null && githubReleaseMode != null) {
+            ReleaseGitHubReleaseDto(githubReleaseMode, githubReleaseState, githubReleaseUrl, githubReleaseDetail)
+        } else null,
     )
+
+    /** [ReleaseDto.tag]; its URL needs the organization and GitHub's address, which the API adds (`Api.kt` `withPolicy`). */
+    private fun tagDto(): ReleaseTagDto? {
+        val name = tagName ?: return null
+        val state = tagState ?: return null
+        return ReleaseTagDto(name, state, tagSha, null, tagDetail)
+    }
 
     /** [dk.egernet.factory.ReleaseDto.repositories]: empty unless multi-repository. */
     private fun repositoriesDto(): List<ReleaseRepoDto> {
@@ -429,6 +451,10 @@ class ReleaseStore(private val db: Db) {
         approvedByDisplayName = rs.getString("approved_by_display_name"), approvedAt = rs.instantOrNull("approved_at"),
         approvedKey = rs.getString("approved_key"), mergeBlockedKey = rs.getString("merge_blocked_key"),
         mergeBlockedAt = rs.instantOrNull("merge_blocked_at"),
+        tagName = rs.getString("tag_name"), tagState = rs.getString("tag_state"), tagSha = rs.getString("tag_sha"),
+        tagDetail = rs.getString("tag_detail"), githubReleaseMode = rs.getString("github_release_mode"),
+        githubReleaseState = rs.getString("github_release_state"), githubReleaseUrl = rs.getString("github_release_url"),
+        githubReleaseDetail = rs.getString("github_release_detail"),
     )
 
     private fun mapRepo(rs: ResultSet) = ReleaseRepoRecord(
@@ -838,17 +864,48 @@ class ReleaseStore(private val db: Db) {
         db.update("UPDATE releases SET ready_announced = true WHERE id = ? AND status = 'ready' AND NOT ready_announced", id) == 1
 
     /**
-     * `ready` → `released` after the merge: true for exactly one caller, who then closes the issues and deletes the
-     * branch ([cleanupPending] until [finishCleanup]). [by] is null when the pull request was merged on GitHub.
+     * `ready` → `released` after the merge: true for exactly one caller, who then tags the merge commit and closes the
+     * issues and deletes the branch ([cleanupPending] until [finishCleanup]). [by] is null when the pull request was
+     * merged on GitHub. [tagName]: the tag to create (state `pending`), null for none; [githubReleaseMode]: `agern`
+     * (state `pending`) or `workflow`, null or `off` for none (docs/ARCHITECTURE.md §6 "Tag and GitHub release").
      */
-    fun markReleased(id: UUID, method: String?, sha: String?, by: UUID?, automatic: Boolean = false): Boolean = db.update(
-        """UPDATE releases SET status = 'released', released_at = now(), ended_at = now(), released_by = CAST(? AS uuid),
-           released_automatically = ?,
-           merge_method = COALESCE(CAST(? AS text), merge_method), merge_sha = ?, merge_state = 'clean', notice = NULL, cleanup_pending = true,
-           behind_by = NULL, migration_conflict = false, approved_by = NULL, approved_at = NULL, approved_key = NULL
-           WHERE id = ? AND status = 'ready'""",
-        by, automatic, method, sha, id,
-    ) == 1
+    fun markReleased(
+        id: UUID, method: String?, sha: String?, by: UUID?, automatic: Boolean = false,
+        tagName: String? = null, githubReleaseMode: String? = null,
+    ): Boolean {
+        val mode = githubReleaseMode?.takeIf { tagName != null && it in setOf(GitHubReleaseMode.AGERN, GitHubReleaseMode.WORKFLOW) }
+        return db.update(
+            """UPDATE releases SET status = 'released', released_at = now(), ended_at = now(), released_by = CAST(? AS uuid),
+               released_automatically = ?,
+               merge_method = COALESCE(CAST(? AS text), merge_method), merge_sha = ?, merge_state = 'clean', notice = NULL, cleanup_pending = true,
+               behind_by = NULL, migration_conflict = false, approved_by = NULL, approved_at = NULL, approved_key = NULL,
+               tag_name = ?, tag_state = CASE WHEN CAST(? AS text) IS NULL THEN NULL ELSE 'pending' END, tag_sha = NULL, tag_detail = NULL,
+               github_release_mode = ?, github_release_state = CASE WHEN CAST(? AS text) = 'agern' THEN 'pending' END,
+               github_release_url = NULL, github_release_detail = NULL
+               WHERE id = ? AND status = 'ready'""",
+            by, automatic, method, sha, tagName, tagName, mode, mode, id,
+        ) == 1
+    }
+
+    /** The merge commit read afterwards from GitHub, when the merge did not report it. */
+    fun setMergeShaIfMissing(id: UUID, sha: String) = db.update("UPDATE releases SET merge_sha = ? WHERE id = ? AND merge_sha IS NULL", sha, id)
+
+    /** Records the tag's [state] (docs/ARCHITECTURE.md §6 "Tag and GitHub release"); [detail] is capped at 500 characters. */
+    fun setTag(id: UUID, state: String, sha: String?, detail: String?) = db.update(
+        "UPDATE releases SET tag_state = ?, tag_sha = ?, tag_detail = ? WHERE id = ? AND tag_name IS NOT NULL",
+        state, sha, detail?.take(500), id,
+    )
+
+    /** Records the GitHub release's [state] and page ([url], only `https://`); [detail] is capped at 500 characters. */
+    fun setGitHubRelease(id: UUID, state: String, url: String?, detail: String?) = db.update(
+        "UPDATE releases SET github_release_state = ?, github_release_url = ?, github_release_detail = ? WHERE id = ? AND github_release_mode = 'agern'",
+        state, url?.takeIf { it.startsWith("https://") }, detail?.take(500), id,
+    )
+
+    /** Ids of released releases whose tag or GitHub release is still `pending` (a restart in between). */
+    fun tagPending(): List<UUID> = db.query(
+        "SELECT id FROM releases WHERE status = 'released' AND (tag_state = 'pending' OR github_release_state = 'pending')",
+    ) { it.uuid("id") }
 
     fun finishCleanup(id: UUID, notice: String?) =
         db.update("UPDATE releases SET cleanup_pending = false, notice = ? WHERE id = ?", notice, id)

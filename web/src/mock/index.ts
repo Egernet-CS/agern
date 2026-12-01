@@ -68,6 +68,7 @@ import {
   approveRelease,
   withdrawReleaseApproval,
   checkRelease,
+  retryReleaseTag,
   syncRelease,
   setReleaseMode,
   approveRun,
@@ -278,7 +279,7 @@ function createProject(body: CreateProjectBody): Project {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off' },
   };
   db.projects.unshift(p);
   db.issues[name] = [];
@@ -649,6 +650,7 @@ export const mockApi: Api = {
   approveRelease: (id, despiteChecks) => ok(() => withRelease(id, (r) => approveRelease(r, me(), despiteChecks))),
   withdrawReleaseApproval: (id) => ok(() => withRelease(id, (r) => withdrawReleaseApproval(r, me()))),
   checkRelease: (id) => ok(() => withRelease(id, (r) => checkRelease(r, me()))),
+  retryReleaseTag: (id) => ok(() => withRelease(id, (r) => retryReleaseTag(r, me()))),
   syncRelease: (id) => ok(() => withRelease(id, (r) => syncRelease(r, me()))),
   setReleaseMode: (id, mode) => ok(() => withRelease(id, (r) => setReleaseMode(r, mode, me()))),
 

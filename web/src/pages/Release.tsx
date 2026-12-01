@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleaseRepo } from '../api';
 import { RetryDialog } from '../components/ui/RetryDialog';
@@ -413,6 +413,8 @@ export function ReleasePage() {
           {release.notice}
         </p>
       )}
+
+      {released && <ReleaseTagProblem release={release} isOwner={isOwner} onUpdated={(r) => noteReleases([r])} />}
 
       {multi && started && !ready && <ReleaseReposSection release={release} />}
 
@@ -1222,6 +1224,9 @@ const HISTORY_KIND: Record<NonNullable<Release['history']>[number]['kind'], stri
   checks_failed: 'Checks failed',
   merge_refused: 'Merge refused',
   released: 'Released',
+  tagged: 'Tagged',
+  tag_problem: 'Tag problem',
+  github_release: 'GitHub release',
 };
 
 /** The approval history of a release (approvals, withdrawals, failed checks, refused merges), newest first. */
@@ -1295,7 +1300,101 @@ function ReleasedFacts({ release, repo }: { release: Release; repo: string }) {
         . Its issues were closed and the branch {release.branch ?? `release/${release.name}`} was deleted
         {release.repositories.length > 0 ? ' in every repository of the release' : ''}. <Link to={`/p/${repo}`}>Back to {repo}</Link>
       </p>
+      <ReleaseTagLine release={release} />
     </div>
+  );
+}
+
+/** `released`: the tag of the merge commit and the GitHub release (ARCHITECTURE §6 "Tag and GitHub release"); problems show apart. */
+function ReleaseTagLine({ release }: { release: Release }) {
+  const tag = release.tag;
+  if (!tag) return null;
+  if (tag.state === 'pending') return <p className="muted small">Tagging <code>{tag.name}</code>…</p>;
+  if (tag.state !== 'created' && tag.state !== 'existed') return null;
+  const gr = release.githubRelease;
+  return (
+    <p className="small release-tag-line">
+      Tagged{' '}
+      {tag.url ? (
+        <a href={tag.url} target="_blank" rel="noreferrer" className="mono">
+          {tag.name}
+        </a>
+      ) : (
+        <span className="mono">{tag.name}</span>
+      )}
+      {gr?.mode === 'agern' && (gr.state === 'created' || gr.state === 'existed') && gr.url && (
+        <>
+          {' '}·{' '}
+          <a href={gr.url} target="_blank" rel="noreferrer">
+            GitHub release
+          </a>
+        </>
+      )}
+      {gr?.mode === 'workflow' && <> · the GitHub release is left to the repository’s workflow</>}
+    </p>
+  );
+}
+
+/**
+ * A released release's tag that is at another commit or could not be created, or a GitHub release that failed: an
+ * alert, with "Try again" for the owner (`POST /api/releases/{id}/tag`). Agern never moves or deletes a tag.
+ */
+function ReleaseTagProblem({ release, isOwner, onUpdated }: { release: Release; isOwner: boolean; onUpdated: (r: Release) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const tag = release.tag;
+  if (!tag) return null;
+  const gr = release.githubRelease;
+  let text: ReactNode = null;
+  if (tag.state === 'conflict') {
+    text = (
+      <>
+        The tag <code>{tag.name}</code> already exists on another commit (<code>{tag.sha ? tag.sha.slice(0, 12) : 'unknown'}</code>), not on the merge
+        commit (<code>{release.mergeCommit ? release.mergeCommit.slice(0, 12) : 'unknown'}</code>). Agern did not move it. Delete or move the tag on
+        GitHub, then try again; or leave it as it is.
+      </>
+    );
+  } else if (tag.state === 'failed') {
+    text = (
+      <>
+        The tag <code>{tag.name}</code> could not be created: {tag.detail ?? 'unknown error'}
+      </>
+    );
+  } else if ((tag.state === 'created' || tag.state === 'existed') && gr?.mode === 'agern' && gr.state === 'failed') {
+    text = (
+      <>
+        The GitHub release for <code>{tag.name}</code> could not be created: {gr.detail ?? 'unknown error'}
+      </>
+    );
+  }
+  if (!text) return null;
+  const retry = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      onUpdated(await api.retryReleaseTag(release.id));
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div className="form-error release-notice release-tag-problem" role="alert">
+        <p>{text}</p>
+        {isOwner && (
+          <button type="button" className="btn btn--ghost btn--sm" onClick={() => void retry()} disabled={busy}>
+            {busy ? 'Trying…' : 'Try again'}
+          </button>
+        )}
+      </div>
+      {err && (
+        <p className="form-error" role="alert">
+          {err}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -1370,6 +1469,11 @@ function ApproveReleaseDialog({
           <p>
             This merges pull request #{release.prNumber} into {target} {how}. The issues are closed and the branch release/{release.name} is deleted. This
             cannot be undone.
+          </p>
+        )}
+        {release.plannedTag && (
+          <p>
+            The merge commit is tagged <code>{release.plannedTag}</code>.
           </p>
         )}
         {waiting && (

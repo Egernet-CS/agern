@@ -114,6 +114,9 @@ data class GhComment(val user: GhLogin? = null, val body: String? = null, @Seria
 
 @Serializable data class GhRef(val ref: String = "", val sha: String = "")
 
+/** A GitHub release ([GitHubClient.releaseByTag], [GitHubClient.createRelease]): its page. */
+@Serializable data class GhRelease(@SerialName("html_url") val htmlUrl: String = "")
+
 /**
  * One pull request as `GET /repos/{o}/{r}/pulls/{n}` returns it. [mergeable] is null while GitHub is still computing
  * it; [rebaseable] is false when GitHub cannot rebase the head onto the base (e.g. the head holds merge commits) and
@@ -477,6 +480,17 @@ interface GitHubClient {
     fun branchSha(org: String, repo: String, branch: String): String?
     /** Creates [branch] at [sha]. An existing branch surfaces as [GitHubException] 422. */
     fun createBranch(org: String, repo: String, branch: String, sha: String)
+    /**
+     * The commit tag [tag] points at, an annotated tag peeled to its commit; null when the tag does not exist
+     * (docs/ARCHITECTURE.md §6 "Tag and GitHub release").
+     */
+    fun tagCommit(org: String, repo: String, tag: String): String?
+    /** Creates the lightweight tag `refs/tags/<tag>` at [sha]. An existing tag surfaces as [GitHubException] 422. */
+    fun createTag(org: String, repo: String, tag: String, sha: String)
+    /** The GitHub release of [tag]; null when there is none. */
+    fun releaseByTag(org: String, repo: String, tag: String): GhRelease?
+    /** Creates a published GitHub release (no draft, no pre-release) for the existing [tag]. An existing one surfaces as 422. */
+    fun createRelease(org: String, repo: String, tag: String, name: String, body: String): GhRelease
     /** One pull request with its mergeability; null when it does not exist. */
     fun getPull(org: String, repo: String, number: Int): GhPullInfo?
     /**
@@ -569,7 +583,15 @@ interface GitHub {
     fun cloneUrl(org: String, repo: String): String
     /** The web address that serves the raw bytes of [path] at commit [sha] (for images in comments). */
     fun blobUrl(org: String, repo: String, sha: String, path: String): String
+    /** The web page of tag [tag] (`…/releases/tag/<tag>`, each `/`-separated segment URL-encoded). */
+    fun tagUrl(org: String, repo: String, tag: String): String
     val isFake: Boolean get() = false
+
+    companion object {
+        /** [tag] in a URL path: each segment encoded, the `/` between them kept. */
+        fun encodePath(tag: String): String =
+            tag.split('/').joinToString("/") { java.net.URLEncoder.encode(it, Charsets.UTF_8).replace("+", "%20") }
+    }
 }
 
 /**
@@ -586,6 +608,7 @@ class HttpGitHub(
     override fun client(token: String): GitHubClient = Client(token)
     override fun cloneUrl(org: String, repo: String) = "$webUrl/$org/$repo.git"
     override fun blobUrl(org: String, repo: String, sha: String, path: String) = "$webUrl/$org/$repo/blob/$sha/$path?raw=true"
+    override fun tagUrl(org: String, repo: String, tag: String) = "$webUrl/$org/$repo/releases/tag/${GitHub.encodePath(tag)}"
 
     private inner class Client(private val token: String) : GitHubClient {
         /** The token's fingerprint for the rate-limit observations; the token itself never reaches [health]. */
@@ -831,6 +854,39 @@ class HttpGitHub(
                 buildJsonObject { put("ref", "refs/heads/$branch"); put("sha", sha) }), "create branch")
         }
 
+        override fun tagCommit(org: String, repo: String, tag: String): String? {
+            val base = "/repos/${enc(org)}/${enc(repo)}/git"
+            val r = send("GET", "$base/ref/tags/${encBranch(tag)}")
+            if (r.statusCode() == 404) return null
+            var body = ok(r, "get tag")
+            // An annotated tag points at a tag object: follow it to the commit (a tag of a tag, at most a few times).
+            repeat(MAX_TAG_HOPS) {
+                val type = shaOf(body, "object", "type")
+                val sha = shaOf(body, "object", "sha") ?: return null
+                if (type != "tag") return sha
+                body = ok(send("GET", "$base/tags/${enc(sha)}"), "get annotated tag")
+            }
+            throw GitHubException(422, "Tag `$tag` is nested more than $MAX_TAG_HOPS annotated tags deep")
+        }
+
+        override fun createTag(org: String, repo: String, tag: String, sha: String) {
+            ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/git/refs",
+                buildJsonObject { put("ref", "refs/tags/$tag"); put("sha", sha) }), "create tag")
+        }
+
+        override fun releaseByTag(org: String, repo: String, tag: String): GhRelease? {
+            val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/releases/tags/${encBranch(tag)}")
+            if (r.statusCode() == 404) return null
+            return AppJson.decodeFromString(GhRelease.serializer(), ok(r, "get release"))
+        }
+
+        override fun createRelease(org: String, repo: String, tag: String, name: String, body: String): GhRelease {
+            val payload = buildJsonObject {
+                put("tag_name", tag); put("name", name); put("body", body); put("draft", false); put("prerelease", false)
+            }
+            return AppJson.decodeFromString(GhRelease.serializer(), ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/releases", payload), "create release"))
+        }
+
         override fun getPull(org: String, repo: String, number: Int): GhPullInfo? {
             val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/pulls/$number")
             if (r.statusCode() == 404) return null
@@ -1030,3 +1086,6 @@ class HttpGitHub(
         }
     }
 }
+
+/** How many annotated tags [GitHubClient.tagCommit] follows to reach a commit. */
+private const val MAX_TAG_HOPS = 5

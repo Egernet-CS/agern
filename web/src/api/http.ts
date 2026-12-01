@@ -165,6 +165,7 @@ export const httpApi: Api = {
   approveRelease: (id, despiteChecks) => post(`/api/releases/${enc(id)}/approve`, despiteChecks ? { despiteChecks: true } : {}),
   withdrawReleaseApproval: (id) => del(`/api/releases/${enc(id)}/approval`),
   checkRelease: (id) => post(`/api/releases/${enc(id)}/check`),
+  retryReleaseTag: (id) => post(`/api/releases/${enc(id)}/tag`),
   syncRelease: (id) => post(`/api/releases/${enc(id)}/sync`),
   setReleaseMode: (id, mode) => put(`/api/releases/${enc(id)}/mode`, { mode }),
   scheduleRelease: (id, startAt) => put(`/api/releases/${enc(id)}/schedule`, { startAt }),

@@ -127,14 +127,64 @@ data class ProjectSettingsDto(
     val teamReviewers: List<String> = emptyList(),
     /** The base branch of new single runs; null = the repository's default branch. */
     val baseBranch: String? = null,
-)
+    /** Tag the merge commit when a release is released (docs/ARCHITECTURE.md §6 "Tag and GitHub release"). */
+    val releaseTag: Boolean = true,
+    /** The tag's name; `{name}` is replaced by the release's name. */
+    val releaseTagPattern: String = DEFAULT_TAG_PATTERN,
+    /** [GitHubReleaseMode]: who creates the GitHub release for the tag. */
+    val githubRelease: String = GitHubReleaseMode.OFF,
+) {
+    companion object {
+        const val DEFAULT_TAG_PATTERN = "v{name}"
+    }
+}
 
-/** `PUT /api/projects/{repo}/settings`, a full replacement. Omitted lists are empty lists; an omitted [baseBranch] clears it. */
+/**
+ * `PUT /api/projects/{repo}/settings`, a full replacement. Omitted lists are empty lists; an omitted [baseBranch] clears it;
+ * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release).
+ */
 @Serializable
 data class ProjectSettingsReq(
     val mergePolicy: String? = null, val reviewers: List<String>? = null, val teamReviewers: List<String>? = null,
     val baseBranch: String? = null,
+    val releaseTag: Boolean? = null, val releaseTagPattern: String? = null, val githubRelease: String? = null,
 )
+
+/** [ProjectSettingsDto.githubRelease] (docs/ARCHITECTURE.md §6 "Tag and GitHub release"). */
+object GitHubReleaseMode {
+    /** No GitHub release. */
+    const val OFF = "off"
+    /** Agern creates it, with notes listing the release's issues. */
+    const val AGERN = "agern"
+    /** Left to the repository's own workflow that runs on the tag. */
+    const val WORKFLOW = "workflow"
+    val ALL = setOf(OFF, AGERN, WORKFLOW)
+}
+
+/** [ReleaseTagDto.state] and [ReleaseGitHubReleaseDto.state]. */
+object ReleaseTagState {
+    /** Decided, not done yet (or waiting for the tag). */
+    const val PENDING = "pending"
+    const val CREATED = "created"
+    /** Already there: the tag at the merge commit, or a GitHub release for the tag. */
+    const val EXISTED = "existed"
+    /** The tag exists at another commit; Agern did not move it (tags only). */
+    const val CONFLICT = "conflict"
+    const val FAILED = "failed"
+}
+
+/**
+ * The tag of a released release (docs/ARCHITECTURE.md §6 "Tag and GitHub release"): [state] [ReleaseTagState]; [sha] the
+ * commit the tag is at (the merge commit for `created` / `existed`, the other commit for `conflict`); [url] its page on
+ * GitHub; [detail] why it failed (GitHub's text, untrusted).
+ */
+@Serializable data class ReleaseTagDto(val name: String, val state: String, val sha: String? = null, val url: String? = null, val detail: String? = null)
+
+/**
+ * The GitHub release of a released release's tag: [mode] `agern` or `workflow`; [state] [ReleaseTagState] (`pending`,
+ * `created`, `existed` or `failed`), null for `workflow`; [url] the release's page (only `https://`); [detail] why it failed.
+ */
+@Serializable data class ReleaseGitHubReleaseDto(val mode: String, val state: String? = null, val url: String? = null, val detail: String? = null)
 
 /** How a project's runs reach the default branch (docs/ARCHITECTURE.md §6 "Merge policy"). */
 object MergePolicy {
@@ -330,6 +380,12 @@ data class ReleaseDto(
     val approval: ReleaseApprovalDto? = null,
     /** The approval history, newest first (at most [ReleaseEventDto.MAX]); empty in lists. */
     val history: List<ReleaseEventDto> = emptyList(),
+    /** The tag of the merge commit (docs/ARCHITECTURE.md §6 "Tag and GitHub release"); null when none was decided. */
+    val tag: ReleaseTagDto? = null,
+    /** The GitHub release for [tag]; null when the mode is `off` or no tag was decided. */
+    val githubRelease: ReleaseGitHubReleaseDto? = null,
+    /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
+    val plannedTag: String? = null,
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -414,6 +470,7 @@ object ReleaseGateState {
 object ReleaseEventKind {
     const val APPROVED = "approved"; const val APPROVAL_WITHDRAWN = "approval_withdrawn"; const val CHECKS_FAILED = "checks_failed"
     const val MERGE_REFUSED = "merge_refused"; const val RELEASED = "released"
+    const val TAGGED = "tagged"; const val TAG_PROBLEM = "tag_problem"; const val GITHUB_RELEASE = "github_release"
 }
 
 @Serializable data class ReleaseStartFailureDto(val at: String, val owner: OwnerDto, val reason: String)
