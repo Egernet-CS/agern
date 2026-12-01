@@ -108,6 +108,9 @@ its next issue; finished issues are not built again.
     \ui{Resume} on the release page. The release does not wait for that version again.
   \item While the upgrade installs, new runs are refused for a few minutes (``Agern is installing
     version X and restarts in a moment.'').
+  \item The release can ask for the upgrade at most three times in ten minutes (a limit, because every
+    agent could ask). Past that, \texttt{agern-upgrade.path} shows as failed until the next check of the
+    timer, about 15 minutes later, starts it again; the timer's own checks are not limited.
 \end{itemize}
 
 You see the waiting upgrade, and what it waits for, in the \ui{Upgrades} card at the top of the admin

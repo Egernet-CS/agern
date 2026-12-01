@@ -5,20 +5,20 @@
 # The file is only a signal: nothing in it is read. It lets the agern user cause an extra run of the
 # same check the timer runs every 15 minutes, and nothing else; the timer keeps working on its own.
 #
-# Rate limit: a release asks at most once per gap between two issues, so 10 triggers a minute is
-# far more than real use. Anything writing the file faster (an agent runs as the agern user too)
-# puts this path unit in the failed state ("trigger-limit-hit"): only the fast trigger stops, the
-# timer keeps installing, and `sudo agern auto-upgrade on` or the next package upgrade starts the
-# path unit again. The service's start limit (agern-upgrade.service) is set above this one so that
-# path triggers alone never push the service, and with it the timer, into its failed state.
+# Rate limit: at most 3 runs started through this unit per 10 minutes (the server asks once per
+# pause of a release). Past that, systemd puts this unit into the failed state (result
+# trigger-limit-hit) and it stops watching; the next run of the timer re-arms it
+# ('agern auto-upgrade run'), so an agent touching the file in a loop gets at most 3 extra checks
+# per timer interval and cannot hold back or block the timer's own runs. Needs systemd 250 or newer
+# (Debian 12: 252, Ubuntu 24.04: 255, Debian 13: 257); older versions ignore the two settings.
 [Unit]
 Description=Start the Agern upgrade check when the server asks for it
 
 [Path]
 PathChanged=/var/lib/agern/upgrade-request
 Unit=agern-upgrade.service
-TriggerLimitIntervalSec=60s
-TriggerLimitBurst=10
+TriggerLimitIntervalSec=10min
+TriggerLimitBurst=3
 
 [Install]
 WantedBy=paths.target

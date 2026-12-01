@@ -264,7 +264,9 @@ A building release is never idle at a timer tick, so the timer also reports what
 server (`POST /api/internal/upgrade` on loopback). When a newer version is waiting and no other run
 is in progress, a building release pauses **between two issues** (nothing running is interrupted),
 and the server touches `/var/lib/agern/upgrade-request`; `agern-upgrade.path` then starts the check
-at once. Right before installing, the check asks the server to accept the install; it refuses while
+at once (at most 3 times per 10 minutes: past that the path unit stops, shows as failed with
+`trigger-limit-hit`, and the next timer run starts it again; the timer itself is never limited).
+Right before installing, the check asks the server to accept the install; it refuses while
 work is in progress, and once it accepts it starts no new run until the restart. After the restart
 into the new version the release continues by itself. If the upgrade has not started within 20
 minutes, the release continues without it and tries again at its next gap. If the install fails
@@ -360,8 +362,7 @@ reach:
   validated (strict version pattern, bounded message) and can at most pause or delay work on this
   host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
   `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs,
-  at most 10 times a minute. Writing the file faster stops the path unit (the timer keeps
-  upgrading); `sudo agern auto-upgrade on` starts it again.
+  at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted).
 
 ## 12. Developing Agern with Agern
 

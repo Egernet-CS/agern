@@ -121,8 +121,15 @@ case "$1" in
             fi
             # Automatic upgrades on: the server may ask for an upgrade between the issues of a release
             # through agern-upgrade.path (new in 0.1.2), so hosts that turned them on earlier get it too.
-            if systemd_running && systemctl is-enabled --quiet agern-upgrade.timer 2>/dev/null; then
-                systemctl enable --now agern-upgrade.path >/dev/null 2>&1 || true
+            # Enabled also without a running systemd (image builds); started like the sandbox units.
+            # A path unit that stopped at its trigger limit is started again (reset-failed first).
+            if systemctl is-enabled --quiet agern-upgrade.timer 2>/dev/null; then
+                systemctl enable agern-upgrade.path >/dev/null 2>&1 ||
+                    say "warning: could not enable agern-upgrade.path ('agern auto-upgrade on')"
+                if systemd_running; then
+                    systemctl reset-failed agern-upgrade.path >/dev/null 2>&1 || true
+                    invoke start agern-upgrade.path >/dev/null 2>&1 || true
+                fi
             fi
         fi
 

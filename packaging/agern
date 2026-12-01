@@ -631,6 +631,15 @@ resolve_release() {
 # Downloads the resolved release and verifies it; prints the path of the verified package.
 fetch_release() {
     local part out actual ver
+    out="$CACHE_DIR/$REL_FILE"
+    # Kept from an earlier run that postponed the install (root-only directory): no second download
+    # when it still matches the release's checksum and version.
+    if root_owned_file "$out" && [ "$(sha256_of "$out")" = "$REL_SHA" ] &&
+        [ "$(deb_check_file "$out" 2>/dev/null || true)" = "$REL_DEB" ]; then
+        info "using the already downloaded $out (checksum OK)" >&2
+        printf '%s\n' "$out"
+        return 0
+    fi
     part=$(deb_partial)
     rm -f "$part/$REL_FILE"
     info "downloading $REL_DIR_URL/$REL_FILE" >&2
@@ -643,7 +652,6 @@ fetch_release() {
     ver=$(deb_check_file "$part/$REL_FILE")
     [ "$ver" = "$REL_DEB" ] || die "$REL_FILE contains version $ver, expected $REL_DEB"
     info "checksum OK ($actual)" >&2
-    out="$CACHE_DIR/$REL_FILE"
     chmod 0644 "$part/$REL_FILE"
     mv -f "$part/$REL_FILE" "$out"
     printf '%s\n' "$out"
@@ -941,9 +949,25 @@ state_write() {
     mv -f "$f.tmp" "$f"
 }
 
+# agern-upgrade.path stops watching (failed, result trigger-limit-hit) once its trigger limit is hit
+# (TriggerLimitBurst= in the unit: agents touching /var/lib/agern/upgrade-request in a loop). Every
+# run re-arms it while automatic upgrades are on, so it is off for at most one timer interval.
+rearm_upgrade_path() {
+    [ "$AGERN_SERVICE" = systemd ] || return 0
+    systemctl is-enabled --quiet "$UPGRADE_PATH" 2>/dev/null || return 0
+    systemctl is-failed --quiet "$UPGRADE_PATH" 2>/dev/null || return 0
+    if systemctl reset-failed "$UPGRADE_PATH" 2>/dev/null && systemctl start --no-block "$UPGRADE_PATH" 2>/dev/null; then
+        info "re-armed $UPGRADE_PATH (it had stopped after too many upgrade requests)"
+    else
+        warn "could not re-arm $UPGRADE_PATH ('systemctl status $UPGRADE_PATH')"
+    fi
+    return 0
+}
+
 auto_upgrade_run() {
     need_root auto-upgrade run
     need_deb auto-upgrade
+    rearm_upgrade_path
     command -v curl >/dev/null 2>&1 || die "curl is required"
     deb_lock quiet
     ensure_env
@@ -1120,6 +1144,7 @@ cmd_auto_upgrade() {
                 valid_channel "$channel"
                 set_env_key AGERN_UPGRADE_CHANNEL "$channel"
             fi
+            systemctl reset-failed "$UPGRADE_PATH" >/dev/null 2>&1 || true
             systemctl enable --now "$UPGRADE_TIMER" "$UPGRADE_PATH"
             ensure_env
             info "automatic upgrades on (channel ${AGERN_UPGRADE_CHANNEL:-stable}; checked every 15 minutes, installed when no agent is working or between the issues of a release)"
@@ -1144,6 +1169,13 @@ cmd_auto_upgrade() {
             if [ "$enabled" = yes ]; then
                 say "timer:"
                 systemctl list-timers --all "$UPGRADE_TIMER" --no-pager 2>/dev/null | sed -n '1,2s/^/  /p' || true
+                local pstate
+                pstate=$(systemctl show -p ActiveState --value "$UPGRADE_PATH" 2>/dev/null || true)
+                case $pstate in
+                    active) say "server requests:    $UPGRADE_PATH waiting (at most 3 runs per 10 minutes)" ;;
+                    failed) say "server requests:    $UPGRADE_PATH stopped after too many requests; the next timer run re-arms it" ;;
+                    *) say "server requests:    $UPGRADE_PATH ${pstate:-unknown} (sudo agern auto-upgrade on starts it)" ;;
+                esac
             fi
             if is_root; then
                 state_read

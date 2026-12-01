@@ -9,13 +9,17 @@
 # asks it to accept the install right before the restart (refused while runs or agents are active;
 # an older server is asked GET /api/internal/activity instead), reports a failed install, and gives
 # up after AGERN_UPGRADE_MAX_WAIT_HOURS. Nothing the server answers or writes decides what is installed.
+#
+# The agern user's starts are limited where they come in, by TriggerLimitBurst= in
+# agern-upgrade.path (3 per 10 minutes); each run re-arms that unit.
 [Unit]
 Description=Agern automatic upgrade (installs a new release when no agent is working)
 Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 After=network-online.target
 Wants=network-online.target
-# Above agern-upgrade.path's trigger limit (10 a minute): when something keeps writing the trigger
-# file, the path unit fails first and the timer can still start this service.
+# Far above what agern-upgrade.path (3 per 10 minutes) and the timer can start together, and above
+# systemd's default (5 in 10 s): a start limit counts the timer's starts too, so the agern user must
+# never be able to reach it; when something keeps writing the trigger file, only the path unit fails.
 StartLimitIntervalSec=60s
 StartLimitBurst=15
 
