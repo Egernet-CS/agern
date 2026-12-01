@@ -59,23 +59,38 @@ export function totpAt(secret: string, step: number): string {
 const currentStep = () => Math.floor(Date.now() / 1000 / 30);
 
 /**
- * A code the server will accept now: within ±1 step and newer than the last step used for this user
- * (the server rejects replays). Waits for the clock when necessary.
+ * The time step to issue a code for, given the last step issued for the user ([last], -1 if none) and the
+ * current step ([cur]); `null` means "wait for the clock". It is the current or the next step, never the
+ * previous one: the server accepts `now-1..now+1`, so a previous-step code dies at the next step boundary
+ * and is rejected when the boundary falls between computing the code and the server checking it. A code
+ * for `cur` or `cur + 1` stays valid for at least 30 s. It is always newer than [last] (no replays).
  */
-export async function freshCode(user: string): Promise<string> {
-  const st = readState();
-  const secret = st.secrets[user];
-  if (!secret) throw new Error(`no TOTP secret recorded for ${user}`);
-  const last = st.lastStep[user] ?? -1;
+export function nextStep(last: number, cur: number): number | null {
+  const step = Math.max(last + 1, cur);
+  return step <= cur + 1 ? step : null;
+}
+
+/** A code for [secret] at the step `nextStep` picks for [user]; records the step. Waits for the clock when necessary. */
+async function codeFor(user: string, secret: string): Promise<string> {
   for (;;) {
-    const cur = currentStep();
-    const step = Math.max(last + 1, cur - 1);
-    if (step <= cur + 1) {
+    const step = nextStep(readState().lastStep[user] ?? -1, currentStep());
+    if (step !== null) {
       writeState({ lastStep: { ...readState().lastStep, [user]: step } });
       return totpAt(secret, step);
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
+}
+
+/**
+ * A code the server will accept now and for at least the next 30 s: for the current or the next time step
+ * (never the previous one, which expires at the next step boundary) and newer than the last step used for
+ * this user (the server rejects replays). Waits for the clock when necessary.
+ */
+export async function freshCode(user: string): Promise<string> {
+  const secret = readState().secrets[user];
+  if (!secret) throw new Error(`no TOTP secret recorded for ${user}`);
+  return codeFor(user, secret);
 }
 
 // ------------------------------------------------------------------ UI helpers
@@ -92,15 +107,17 @@ export async function submitPassword(page: Page, user: string, password = PASSWO
   await page.getByRole('button', { name: 'Continue' }).click();
 }
 
-/** First sign-in: enrol TOTP from the secret shown, pass the recovery codes screen. Returns the codes. */
-export async function enrol(page: Page, user: string): Promise<string[]> {
-  await submitPassword(page, user);
-  await expect(page.getByRole('heading', { name: 'Set up your authenticator' })).toBeVisible();
+/**
+ * Completes the enrolment screen the page is on: enrols TOTP from the secret shown and passes the recovery
+ * codes screen. Records the secret only once the server has accepted the code, so the state never holds a
+ * secret the server does not know. Returns the recovery codes.
+ */
+async function completeEnrolment(page: Page, user: string): Promise<string[]> {
   const secret = (await page.locator('code.secret').innerText()).replace(/\s/g, '');
   expect(secret).toMatch(/^[A-Z2-7]{16,}$/);
-  writeState({ secrets: { ...readState().secrets, [user]: secret } });
-  await typeCode(page, await freshCode(user));
+  await typeCode(page, await codeFor(user, secret));
   await expect(page.getByRole('heading', { name: 'Save your recovery codes' })).toBeVisible();
+  writeState({ secrets: { ...readState().secrets, [user]: secret } });
   const codes = await page.locator('.recovery-codes code').allInnerTexts();
   expect(codes).toHaveLength(10);
   await page.getByLabel('I have saved my recovery codes').check();
@@ -109,9 +126,18 @@ export async function enrol(page: Page, user: string): Promise<string[]> {
   return codes;
 }
 
+/** First sign-in: enrol TOTP from the secret shown, pass the recovery codes screen. Returns the codes. */
+export async function enrol(page: Page, user: string): Promise<string[]> {
+  await submitPassword(page, user);
+  await expect(page.getByRole('heading', { name: 'Set up your authenticator' })).toBeVisible();
+  return completeEnrolment(page, user);
+}
+
 /**
- * Signs in (enrolling on the first sign-in) and lands on the projects page. Reuses the user's last
+ * Signs in (enrolling when the server asks for it) and lands on the projects page. Reuses the user's last
  * session cookie when it is still valid: every fresh TOTP sign-in needs a new 30-second time step.
+ * Follows the screen the server shows after the password, not the state file, so a secret left over from
+ * an earlier failed enrolment cannot send it down the wrong path.
  */
 export async function login(page: Page, user: string) {
   const saved = (readState().cookies as Record<string, Cookie[]> | undefined)?.[user];
@@ -124,11 +150,13 @@ export async function login(page: Page, user: string) {
     }
     await page.context().clearCookies();
   }
-  if (!readState().secrets[user]) {
-    await enrol(page, user);
+  await submitPassword(page, user);
+  const setup = page.getByRole('heading', { name: 'Set up your authenticator' });
+  const twoFactor = page.getByRole('heading', { name: 'Two-factor code' });
+  await expect(setup.or(twoFactor)).toBeVisible();
+  if (await setup.isVisible()) {
+    await completeEnrolment(page, user);
   } else {
-    await submitPassword(page, user);
-    await expect(page.getByRole('heading', { name: 'Two-factor code' })).toBeVisible();
     await typeCode(page, await freshCode(user));
     await expect(page.locator('.topbar')).toBeVisible();
   }

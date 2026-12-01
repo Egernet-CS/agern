@@ -1,5 +1,5 @@
 import { expect, test } from 'playwright/test';
-import { BASE, enrol, freshCode, readState, submitPassword, typeCode, writeState } from './support';
+import { BASE, enrol, freshCode, login, readState, submitPassword, typeCode, writeState } from './support';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -73,4 +73,16 @@ test('repeated wrong passwords are rate limited', async ({ page }) => {
   await submitPassword(page, 'dave');
   await expect(page.getByRole('alert')).toHaveText(/Too many failed sign-in attempts\. Try again after \d{1,2}[:.]\d{2}/);
   await expect(page.getByRole('heading', { name: 'Set up your authenticator' })).toHaveCount(0);
+});
+
+test('login recovers when a failed enrolment left a stale secret', async ({ page }) => {
+  // Bob has not signed in yet; a secret the server never accepted must not send login down the code path.
+  const stale = 'A'.repeat(32);
+  writeState({ secrets: { ...readState().secrets, bob: stale } });
+  await login(page, 'bob');
+  await expect(page.locator('.topbar')).toBeVisible();
+  expect((await page.request.get(`${BASE()}/api/me`)).status()).toBe(200);
+  const secret = readState().secrets.bob;
+  expect(secret).not.toBe(stale);
+  expect(secret).toMatch(/^[A-Z2-7]{16,}$/);
 });
