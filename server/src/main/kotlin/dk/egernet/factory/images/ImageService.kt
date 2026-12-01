@@ -114,12 +114,19 @@ class ImageService(
         /**
          * Creates `<worktree>/.agern-run/` with a `.gitignore` of `*`, so git ignores the directory, that file included.
          * Never follows a symlink: `.agern-run` must be absent or a real directory inside the worktree, else
-         * [UnsafeDirectoryException] and nothing is written.
+         * [UnsafeDirectoryException] and nothing is written. Safe to call in parallel for the same worktree.
          */
         fun ensureRunDir(worktree: Path): Path {
             val dir = SafeFiles.plainDirectories(worktree, RUN_DIR)
             val ignore = dir.resolve(".gitignore")
-            if (!Files.isRegularFile(ignore, LinkOption.NOFOLLOW_LINKS)) SafeFiles.write(ignore, "*\n".toByteArray())
+            if (!Files.isRegularFile(ignore, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    SafeFiles.write(ignore, "*\n".toByteArray())
+                } catch (e: java.nio.file.FileAlreadyExistsException) {
+                    // A parallel caller (the two UI reviewers' stages start together) wrote it meanwhile: fine if it is a file.
+                    if (!Files.isRegularFile(ignore, LinkOption.NOFOLLOW_LINKS)) throw e
+                }
+            }
             return dir
         }
 
