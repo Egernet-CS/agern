@@ -1486,10 +1486,22 @@ reaches the default branch only through the owner's approval of the release (§6
     last builder session gets the same sentence as a `warn` event. Nothing is saved during a merge (`MERGE_HEAD` or
     unmerged paths), for cancelled, restarted or `needs_human` runs, or when git fails (logged; the run fails as it
     would have).
-  - *GitHub:* the remote branch and the open pull request of a failed or cancelled run are left untouched — they
-    may hold useful commits, and only a human decides to close them. The issue gets a comment "run … failed: <reason>"
-    or "… was cancelled by …", which names that pull request. A later run of the issue opens its own pull request,
-    whose body lists the earlier runs' unmerged pull requests ("close them if this one supersedes them").
+  - *GitHub:* the remote branch and the open pull request of a failed or cancelled run are left as they are when the
+    run ends — they may hold useful commits. The issue gets a comment "run … failed: <reason>" or "… was cancelled by
+    …", which names that pull request. A later run of the issue opens its own pull request, whose body lists the
+    earlier runs' unmerged pull requests ("close them if this one supersedes them"). Agern closes an earlier run's pull
+    request itself in two cases only (#163); its branch and run record always stay:
+    - *A continuing run.* Right after a run with `continues_run_id` records its own pull request, Agern walks the chain
+      of continued runs (at most 20 hops) and closes each pull request of a `failed` or `cancelled` run of the chain in
+      the same pull request repository that GitHub still reports open and unmerged: first the comment "**Agern:**
+      closed. Run `<new>` continues run `<earlier>` from this branch; its pull request <url> contains these commits and
+      replaces this one. The branch `<earlier branch>` is kept.", then the close. The new body's "Continues Agern run …"
+      sentence ends with "This pull request replaces #<n>." and those numbers leave the "Earlier runs … open" list; the
+      issue comment "pull request … is open; reviews are running." adds "It replaces <ref>, which Agern closed." for
+      the ones actually closed. Best effort: a GitHub failure is logged and never fails or delays the run. A run that
+      started over, a step retry and a `ready` run's pull request close nothing.
+    - *A released release.* Before `release/<name>` is deleted, the release's leftover run pull requests are closed
+      ("Releasing" → *After the merge*), so GitHub does not retarget them to the default branch.
   - *No commits.* When the builder makes no commits, the stage summary and the run error carry the first paragraph of
     the builder's final message (e.g. why the issue cannot be built yet), and so does the issue comment.
     *Finish resume:* a builder of the build/review loop that ends successfully without commits or with uncommitted
@@ -3481,9 +3493,18 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   must be `release/<the release's name>`; an already missing branch is fine) — its commits are all on the default
   branch now, so nothing is lost. The owner's clone forgets the branch (its remote-tracking ref, and a local branch
   of that name unless a worktree uses it or it holds commits found nowhere else). Then `cleanup_pending` is cleared
-  and anything that failed becomes the notice ("Released, but could not close #7: …"). The release's runs, their
-  `factory/release-<name>/…` branches and pull requests are not touched (their worktrees and local branches went when
-  each run merged). Between the transition and this clean-up Agern tags the merge commit and, if the project asks for
+  and anything that failed becomes the notice ("Released, but could not close #7: …"). Before the branch is deleted,
+  every pull request of the release's issue runs that did not end `merged` (`RunStore.unmergedReleasePulls`) that
+  GitHub still reports open and unmerged is commented and closed (#163): when deleting the head branch of the merged
+  release pull request, GitHub would otherwise retarget pull requests based on `release/<name>` to the default branch
+  (it does so too when the repository deletes head branches automatically). The comment is "**Agern:** closed. Issue
+  <ref> was released in release `<name>` (pull request <release pr>) through pull request <issue pr>, which replaced
+  this one." when the run's issue was merged in the release, otherwise "**Agern:** closed. Release `<name>` was
+  released (pull request <release pr>) without this pull request, and its base branch `release/<name>` is deleted.
+  The branch `<head>` is kept." A failure becomes "could not close pull request <ref>: <message>" in the notice and
+  the branch is still deleted; a pull request already closed or merged is skipped, so a repeated clean-up comments
+  nothing twice. Cancelling a release closes none of them. The release's runs and their `factory/release-<name>/…`
+  branches are not touched (their worktrees and local branches went when each run merged). Between the transition and this clean-up Agern tags the merge commit and, if the project asks for
   it, creates the GitHub release ("Tag and GitHub release" below); nothing else: no version bump. The repository's own
   GitHub Actions for pushes to the default branch run as usual.
 - **Tag and GitHub release** (#159). Per project (`PUT /api/projects/{repo}/settings`, `project_settings`, V40):
@@ -3586,8 +3607,11 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     bumped by hand."; approval then merges the members and finishes, keeps the submodule members' `release/<name>` and
     the notice lists "`<dir>`: bump to `<sha12>`, then delete `release/<name>` in <org>/<member>".
   - *After the merge* each merged issue's closing comment names the release pull request of its repository and that
-    repository's base branch and merge commit; `release/<name>` is deleted in the project repository and in every
-    member repository where Agern created it (touched or not), and forgotten in the owner's workspace and member clones.
+    repository's base branch and merge commit; the leftover run pull requests of the project repository and of every
+    member repository (kept submodule members included) are closed as in a single repository, a member's with the
+    issue reference `<org>/<workspace>#<n>` and that member's release pull request; then `release/<name>` is deleted
+    in the project repository and in every member repository where Agern created it (touched or not), and forgotten
+    in the owner's workspace and member clones.
   - *Merge order* in a `.agern/workspace.yml` workspace is the same; there are no pointers to move unless a touched
     member is a submodule.
   - *API.* `Release.repositories` lists the member repositories in merge order (untouched last), then the project

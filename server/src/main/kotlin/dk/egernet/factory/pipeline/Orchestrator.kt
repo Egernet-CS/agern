@@ -45,6 +45,7 @@ import dk.egernet.factory.db.UserStore
 import dk.egernet.factory.forbidden
 import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
+import dk.egernet.factory.github.GhPull
 import dk.egernet.factory.github.GhPullInfo
 import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.MergeRefusal
@@ -1610,6 +1611,54 @@ class Orchestrator(
     /** How issue comments name pull request [pr]: `#<pr>`, or `<org>/<member>#<pr>` for a workspace run. */
     private fun prRef(run: RunRecord, pr: Int): String = if (run.targetRepo != null) "$org/${run.targetRepo}#$pr" else "#$pr"
 
+    /**
+     * The runs of [run]'s continuation chain (the run it continues, the one that one continues, … at most
+     * [MAX_CONTINUATION_HOPS]) whose pull request it replaces: `failed` or `cancelled`, with a pull request in the same
+     * repository (docs/ARCHITECTURE.md §6 "Retrying a run"). Empty for a run that continues nothing.
+     */
+    private fun replaceablePulls(run: RunRecord): List<RunRecord> {
+        val found = mutableListOf<RunRecord>()
+        val seen = mutableSetOf(run.id)
+        var next = run.continuesRunId
+        var hops = 0
+        while (next != null && hops < MAX_CONTINUATION_HOPS && seen.add(next)) {
+            val prev = runs.get(next) ?: break
+            if (prev.prNumber != null && prev.prNumber != run.prNumber && prev.status in REPLACEABLE_STATUSES && prRepo(prev) == prRepo(run)) {
+                found += prev
+            }
+            next = prev.continuesRunId
+            hops++
+        }
+        return found.distinctBy { it.prNumber }
+    }
+
+    /**
+     * Closes the pull requests of [replaced] runs that GitHub still reports open, each after a comment that links [pr],
+     * the pull request of [run] that replaces them. Their branches and run records stay as they are. Best effort: a
+     * failure is logged and the pull request skipped. Returns the numbers actually closed.
+     */
+    private fun closeReplacedPulls(run: RunRecord, replaced: List<RunRecord>, pr: GhPull, client: GitHubClient): List<Int> {
+        val closed = mutableListOf<Int>()
+        for (prev in replaced) {
+            val number = prev.prNumber ?: continue
+            if (number == pr.number) continue
+            try {
+                val info = client.getPull(org, prRepo(run), number) ?: continue
+                if (info.state != "open" || info.merged) continue
+                client.comment(
+                    org, prRepo(run), number,
+                    "**Agern:** closed. Run `${run.id}` continues run `${prev.id}` from this branch; its pull request ${pr.htmlUrl} " +
+                        "contains these commits and replaces this one. The branch `${prev.branch}` is kept.",
+                )
+                client.closePull(org, prRepo(run), number)
+                closed += number
+            } catch (e: Exception) {
+                log.warn("Closing pull request {} of run {}, replaced by run {}, failed: {}", prRef(run, number), prev.id, run.id, e.message)
+            }
+        }
+        return closed
+    }
+
     /** The pull request (and squash commit) title: `<title> (#<n>)`, or `<title> (<org>/<workspace>#<n>)`. */
     private fun prTitle(run: RunRecord, title: String): String =
         if (run.targetRepo != null) "$title ($org/${run.repo}#${run.issueNumber})" else "$title (#${run.issueNumber})"
@@ -2323,7 +2372,11 @@ class Orchestrator(
                         // A partial delivery must not close the issue either (docs/ARCHITECTURE.md §6 "Partial delivery").
                         else -> lead(run, run.partial)
                     }
+                    // The pull requests of continued runs that this one replaces: closed once it is open (docs/ARCHITECTURE.md §6 "Retrying a run").
+                    val replaced = replaceablePulls(run)
+                    val replacedNumbers = replaced.mapNotNull { it.prNumber }.distinct()
                     val earlier = runs.earlierUnmergedPulls(run.repo, run.issueNumber, run.id, run.targetRepo)
+                        .filter { it !in replacedNumbers }
                         .takeIf { it.isNotEmpty() }
                         ?.let { prs -> "Earlier runs of this issue left " + prs.joinToString(", ") { "#$it" } + " open; close them if this one supersedes them.\n\n" }
                         .orEmpty()
@@ -2331,7 +2384,9 @@ class Orchestrator(
                         val prev = runs.get(prevId)
                         "Continues Agern run `$prevId`" + (prev?.branch?.let { " (branch `$it`)" } ?: "") +
                             (prev?.error?.let { ", which stopped: ${it.lineSequence().first().take(300)}" } ?: "") +
-                            ". Its commits are part of this pull request.\n\n"
+                            ". Its commits are part of this pull request." +
+                            (if (replacedNumbers.isEmpty()) "" else " This pull request replaces " + replacedNumbers.joinToString(", ") { "#$it" } + ".") +
+                            "\n\n"
                     }.orEmpty()
                     val pr = withNetworkRetry(run.id) {
                         try {
@@ -2348,7 +2403,9 @@ class Orchestrator(
                         }
                     }
                     runs.setPr(run.id, pr.number, pr.htmlUrl)
-                    bestEffort { client.comment(org, run.repo, run.issueNumber, "**Agern:** pull request ${pr.htmlUrl} is open; reviews are running.") }
+                    val closed = closeReplacedPulls(run, replaced, pr, client)
+                    val replacesNote = if (closed.isEmpty()) "" else " It replaces " + closed.joinToString(", ") { prRef(run, it) } + ", which Agern closed."
+                    bestEffort { client.comment(org, run.repo, run.issueNumber, "**Agern:** pull request ${pr.htmlUrl} is open; reviews are running.$replacesNote") }
                 }
             }
             publish(run.id)
@@ -5259,6 +5316,12 @@ class Orchestrator(
             "a `summary` of two or three sentences, `checked` (short bullets of what you verified and found fine), and `findings`, " +
             "each one problem with `severity` (blocker|major|minor|nit), `file` (or null), `line`/`endLine` when known, `problem` " +
             "(one sentence), `impact`, `reproduce` (steps; commands in backticks) and `fix`."
+
+        /** How far [replaceablePulls] follows a chain of continued runs. */
+        private const val MAX_CONTINUATION_HOPS = 20
+
+        /** The statuses of a continued run whose pull request a continuing run closes ([closeReplacedPulls]). */
+        private val REPLACEABLE_STATUSES = setOf(RunStatus.FAILED, RunStatus.CANCELLED)
 
         /** [readPullForGate]'s state for a pull request GitHub does not find. */
         private const val MISSING_PULL = "missing"

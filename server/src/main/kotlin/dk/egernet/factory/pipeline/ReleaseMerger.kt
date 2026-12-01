@@ -17,6 +17,7 @@ import dk.egernet.factory.ReleaseMergeMethod
 import dk.egernet.factory.ReleaseMergeState
 import dk.egernet.factory.ReleaseMode
 import dk.egernet.factory.ReleaseStatus
+import dk.egernet.factory.ReleaseIssueState
 import dk.egernet.factory.ReleaseSyncState
 import dk.egernet.factory.agent.EventBus
 import dk.egernet.factory.agent.FeedItem
@@ -25,6 +26,7 @@ import dk.egernet.factory.conflict
 import dk.egernet.factory.db.ReleaseRecord
 import dk.egernet.factory.db.ReleaseRepoRecord
 import dk.egernet.factory.db.ReleaseStore
+import dk.egernet.factory.db.RunStore
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.db.UserStore
 import dk.egernet.factory.github.Access
@@ -92,6 +94,8 @@ class ReleaseMerger(
     private val mergePolicyOf: (String) -> String = { dk.egernet.factory.MergePolicy.AUTOMATIC },
     /** The project's current settings, for the tag and GitHub release (docs/ARCHITECTURE.md §6 "Tag and GitHub release"); blocking. */
     private val releaseTagOf: (String) -> ProjectSettingsDto = { ProjectSettingsDto() },
+    /** The pull requests of a release's issue runs that did not merge ([RunStore.unmergedReleasePulls]); blocking. */
+    private val leftoverPullsOf: (UUID) -> List<RunStore.ReleasePull> = { emptyList() },
 ) {
     private val log = LoggerFactory.getLogger(ReleaseMerger::class.java)
     private val org get() = cfg.githubOrg
@@ -1936,6 +1940,8 @@ class ReleaseMerger(
                 failed += "could not close #${i.number}: ${e.message}"
             }
         }
+        failed += closeLeftoverPulls(r, r.repo, r.prUrl ?: "#${r.prNumber}", client)
+        for (row in r.repos) failed += closeLeftoverPulls(r, row.repo, row.prUrl ?: "$org/${row.repo}#${row.prNumber}", client)
         val keep = if (r.prMergedAt != null) r.touchedRepos.filter { it.submodule }.map { it.repo }.toSet() else emptySet()
         failed += deleteReleaseBranches(r, client, owner, keep).map { "could not delete the branch ${r.branch} in $it" }
         val branch = r.branch ?: "release/${r.name}"
@@ -2215,6 +2221,7 @@ class ReleaseMerger(
                 failed += "could not close #${i.number}: ${e.message}"
             }
         }
+        failed += closeLeftoverPulls(r, r.repo, r.prUrl ?: "#${r.prNumber}", client)
         val branch = r.branch
         if (branch != null && branch.startsWith("release/") && branch == "release/${r.name}") {
             try {
@@ -2225,6 +2232,50 @@ class ReleaseMerger(
             io { runCatching { workspaces.forgetBranch(owner.username, r.repo, branch) } }
         }
         io { store.finishCleanup(id, failed.takeIf { it.isNotEmpty() }?.joinToString("; ", "Released, but ")?.take(2000)) }
+    }
+
+    /**
+     * Before `release/<name>` is deleted in [repo] (where [releasePr] names the release pull request): closes every pull
+     * request in [repo] of a run of [r] that did not merge and that GitHub still reports open, each after a comment
+     * naming what replaced it, so GitHub does not retarget it to the default branch (docs/ARCHITECTURE.md §6
+     * "Releasing"). Head branches stay. Idempotent: closed or merged pull requests are skipped. Answers one
+     * "could not close pull request …" per failure.
+     */
+    private suspend fun closeLeftoverPulls(r: ReleaseRecord, repo: String, releasePr: String, client: GitHubClient): List<String> {
+        val failed = mutableListOf<String>()
+        val pulls = try {
+            io { leftoverPullsOf(r.id) }
+        } catch (e: Exception) {
+            return listOf("could not read the leftover pull requests: ${e.message}")
+        }
+        for (p in pulls.filter { (it.targetRepo ?: r.repo) == repo }.distinctBy { it.prNumber }) {
+            val member = repo != r.repo
+            val ref = if (member) "$org/$repo#${p.prNumber}" else "#${p.prNumber}"
+            val issue = r.issues.firstOrNull { it.number == p.issueNumber }
+            // Never the pull request that brought the issue into the release.
+            if (issue?.prNumber == p.prNumber && (issue.targetRepo ?: r.repo) == repo) continue
+            val text = if (issue != null && issue.state == ReleaseIssueState.MERGED && issue.prNumber != null) {
+                val issueRef = if (member) "$org/${r.repo}#${issue.number}" else "#${issue.number}"
+                val issuePr = issue.prUrl ?: issue.targetRepo?.let { "$org/$it#${issue.prNumber}" } ?: "#${issue.prNumber}"
+                "**Agern:** closed. Issue $issueRef was released in release `${r.name}` (pull request $releasePr) through pull " +
+                    "request $issuePr, which replaced this one."
+            } else {
+                "**Agern:** closed. Release `${r.name}` was released (pull request $releasePr) without this pull request, and its " +
+                    "base branch `release/${r.name}` is deleted. The branch `${p.branch}` is kept."
+            }
+            try {
+                io {
+                    val gh = client.getPull(org, repo, p.prNumber)
+                    if (gh != null && gh.state == "open" && !gh.merged) {
+                        client.comment(org, repo, p.prNumber, text)
+                        client.closePull(org, repo, p.prNumber)
+                    }
+                }
+            } catch (e: Exception) {
+                failed += "could not close pull request $ref: ${e.message}"
+            }
+        }
+        return failed
     }
 
     /** " Approved by @x.", " Released automatically …" or " It was merged on GitHub." for the closing comments. */

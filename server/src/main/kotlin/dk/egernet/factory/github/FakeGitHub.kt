@@ -65,7 +65,7 @@ class FakeGitHub(private val org: String) : GitHub {
 
     /** What the fake knows about each pull request, by number. */
     data class PullMeta(
-        val repo: String, val head: String, val base: String, var title: String,
+        val repo: String, val head: String, var base: String, var title: String,
         var state: String = "open", var merged: Boolean = false, var mergeCommit: String? = null,
         /** Who merged it on GitHub ([mergeOnGitHub]); null for merges by Agern. */
         var mergedBy: String? = null,
@@ -365,6 +365,9 @@ class FakeGitHub(private val org: String) : GitHub {
 
     /** Lets tests make updating a pull request's title and body fail with this HTTP status (e.g. 502). */
     @Volatile var updatePullFailure: Int? = null
+
+    /** Lets tests make closing a pull request through the client fail with this HTTP status (e.g. 502). */
+    @Volatile var closePullFailure: Int? = null
 
     /** Lets tests make requesting reviewers fail with this HTTP status (e.g. 422 for an unknown reviewer). */
     @Volatile var requestReviewersFailure: Int? = null
@@ -901,6 +904,19 @@ class FakeGitHub(private val org: String) : GitHub {
             Unit
         }
 
+        override fun closePull(org: String, repo: String, number: Int) = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            closePullFailure?.let { throw failure(it, "close pull request", "GitHub close pull request failed: $it") }
+            val m = pullMeta[number]?.takeIf { it.repo == repo } ?: throw GitHubException(404, "Not Found")
+            if (!m.merged) {
+                m.state = "closed"
+                closePullList(number)
+            }
+            actions += "close-pr $repo #$number"
+            Unit
+        }
+
         override fun mergePull(org: String, repo: String, number: Int, method: String, commitTitle: String?, expectedHeadSha: String?): String? =
             synchronized(this@FakeGitHub) {
                 outage()
@@ -932,6 +948,16 @@ class FakeGitHub(private val org: String) : GitHub {
             commits.remove("$repo:$branch")
             // As on GitHub: open pull requests from a deleted branch are closed.
             pullMeta.forEach { (n, m) -> if (m.repo == repo && m.head == branch && m.state == "open") { m.state = "closed"; closePullList(n) } }
+            // As on GitHub: when the head branch of a merged pull request is deleted, open pull requests based on it are
+            // retargeted to that pull request's base.
+            pullMeta.values.firstOrNull { it.repo == repo && it.head == branch && it.merged }?.let { merged ->
+                pullMeta.forEach { (n, m) ->
+                    if (m.repo == repo && m.base == branch && m.state == "open" && !m.merged) {
+                        m.base = merged.base
+                        actions += "retarget-pr $repo #$n -> ${merged.base}"
+                    }
+                }
+            }
             actions += "delete-branch $repo $branch"
             Unit
         }

@@ -265,6 +265,39 @@ class WorkspaceReleaseTest {
     }
 
     @Test
+    fun `releasing closes a member repository's leftover run pull request before deleting the member's branch`() {
+        val r = readyRelease("lm", listOf(1))
+        val issue = r.issues.single()
+        val run = s.runs.createIfNoActive(
+            ws, 1, "Leftover", "feature", 3, alice.id, null, releaseId = r.id, baseBranch = "release/lm",
+            targetRepo = "demo-shop-api", targetDir = "services/api",
+        )!!
+        val old = gh.client("fake-alice").createPull(org, "demo-shop-api", "factory/release-lm/issue-1-old", "release/lm", "Old", "body")
+        s.runs.setBranch(run.id, "factory/release-lm/issue-1-old")
+        s.runs.setPr(run.id, old.number, old.htmlUrl)
+        s.runs.setStatus(run.id, RunStatus.FAILED, "ux failed")
+
+        val released = runBlocking { s.releases.approve(alice, r.id) }
+        assertEquals(ReleaseStatus.RELEASED, released.status, released.notice)
+        val done = awaitRelease(r.id, "cleaned up") { !it.cleanupPending }
+        assertNull(done.notice)
+        assertEquals("closed", gh.pullMeta[old.number]!!.state)
+        assertEquals(
+            listOf(
+                "**Agern:** closed. Issue $org/$ws#1 was released in release `lm` (pull request ${row(done, "demo-shop-api").prUrl}) " +
+                    "through pull request ${issue.prUrl}, which replaced this one.",
+            ),
+            comments("demo-shop-api", old.number),
+        )
+        val actions = gh.actions.toList()
+        assertTrue(
+            actions.indexOf("close-pr demo-shop-api #${old.number}") in 0 until actions.indexOf("delete-branch demo-shop-api release/lm"),
+            actions.toString(),
+        )
+        assertTrue(actions.none { it.startsWith("retarget-pr") }, actions.toString())
+    }
+
+    @Test
     fun `a member release run reads its sandbox definition from the member's base branch`() {
         val sw = TestWorld(twoFactor = false, sandbox = true)
         try {

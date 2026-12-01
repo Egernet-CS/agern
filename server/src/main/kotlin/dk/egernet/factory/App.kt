@@ -208,6 +208,7 @@ class Services(
         cfg, releaseStore, users, access, workspaces, bus, releaseLocks, scope, modePolicy, clock,
         mergePolicyOf = { repo -> projectSettings.get(repo).mergePolicy },
         releaseTagOf = { repo -> projectSettings.get(repo) },
+        leftoverPullsOf = { id -> runs.unmergedReleasePulls(id) },
     )
     val releaseBuilder = dk.egernet.factory.pipeline.ReleaseBuilder(
         cfg, releaseStore, runs, users, access, orchestrator, bus, scope, releaseLocks, releaseMerger, workspaceDefs,
