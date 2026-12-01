@@ -297,7 +297,8 @@ upg_request_starts() {
 check "agern-upgrade.path not enabled by the install" bash -c '! systemctl is-enabled --quiet agern-upgrade.path'
 if agern auto-upgrade on >"$WORK/auto-on.log" 2>&1; then pass "agern auto-upgrade on"; else fail "agern auto-upgrade on"; cat "$WORK/auto-on.log"; fi
 # The timer may start a run of its own right away (OnBootSec has passed): stop it, so that every
-# start counted below comes from the path unit; it is started again at the end of this section.
+# start counted below comes from the path unit. It stays stopped (but enabled) for the rest of the
+# test: a run of its own could take the upgrade lock during the upgrade below.
 systemctl stop agern-upgrade.timer
 upg_settle || fail "agern-upgrade.service did not settle after 'auto-upgrade on'"
 check "agern-upgrade.timer enabled" systemctl is-enabled --quiet agern-upgrade.timer
@@ -335,8 +336,6 @@ eq "that run succeeded" success "$(systemctl show -p Result --value agern-upgrad
 journal_since agern-upgrade.service "$T_RE" | grep -q 're-armed agern-upgrade.path' && pass "the run re-armed the path unit" || { fail "re-arm message"; journal_since agern-upgrade.service "$T_RE" | tail -n 20; }
 for _ in $(seq 1 20); do [ "$(upg_state agern-upgrade.path)" = active ] && break; sleep 0.5; done
 eq "agern-upgrade.path active again" active "$(upg_state agern-upgrade.path)"
-systemctl start agern-upgrade.timer
-check "agern-upgrade.timer running again" systemctl is-active --quiet agern-upgrade.timer
 # A host upgraded from 0.1.1 with automatic upgrades on has the timer enabled but no path unit:
 # the upgrade below must enable and start it.
 systemctl disable --now agern-upgrade.path >/dev/null 2>&1
