@@ -3093,7 +3093,12 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   limit is still reached it pauses again the same way. The owner may resume by hand.
 - **Network.** A release whose next issue cannot start because GitHub or the Claude API cannot be reached is `paused`
   with reason `network` and resumes by itself (§6 "Transient failures"). Pause reasons: `manual`, `usage_limit`,
-  `credentials`, `network`.
+  `credentials`, `network`, `upgrade`.
+- **Upgrade.** Between two issues (the previous one settled, the next still `waiting` with its run link, retry mode
+  and note unchanged) a building release pauses with reason `upgrade` while Agern installs a newer version, or while
+  one is waiting and no other run is active anywhere; it resumes by itself after the restart into that version, and a
+  failed upgrade leaves it paused for a person (§9 "Automatic upgrades"). Pause, resume and cancel work as for any
+  pause; a manually paused release is never touched.
 - **Rejected or missing Claude credential.** When the owner's credential is rejected (the existing detection) or
   missing when a run should start, the issue goes back to `waiting` and the release is `paused` with reason
   `credentials`, note "Claude rejected the owner's credential; update it in Settings and resume." and no
@@ -4141,6 +4146,14 @@ type Issue = { number: number; title: string; state: 'open' | 'closed'; kind: Is
   imageCount: number;    // images selected for it in a chat (§6 "Generated images")
   workspaceMembers: { directory: string; repository: string }[] };  // members whose label it carries; [] outside a workspace
 
+// §9 "Automatic upgrades". state: 'installing' | 'available' (fresh, newer) | 'none' (fresh, nothing newer) | 'unknown'
+// (no report in 45 minutes). waitingFor: only in 'available', plain ASCII. failure: whenever one is recorded.
+type UpgradeStatus = { runningVersion: string; state: 'installing' | 'available' | 'none' | 'unknown';
+  availableVersion: string | null; channel: string | null; checkedAt: string | null; waitingFor: string | null;
+  activeRuns: number; busyAgents: number; pausedReleases: { id: string; repo: string; name: string }[];
+  installingVersion: string | null; installingSince: string | null;
+  failure: { version: string; message: string; at: string } | null };
+
 type ReleaseIssue = { number: number; title: string; kind: IssueKind;   // title/kind as when it was assigned
   state: 'waiting' | 'running' | 'merged' | 'held' | 'skipped';
   runId: string | null;                     // the issue's latest release run
@@ -4171,7 +4184,7 @@ type Release = { id: string; repo: string; name: string; description: string;
   owner: { username: string; displayName: string } | null;   // who scheduled or started it
   branch: string | null;                    // 'release/<name>' once started
   startedAt: string | null; endedAt: string | null;
-  pause: { reason: 'manual' | 'usage_limit' | 'credentials' | 'network'; note: string | null; resumeAt: string | null;
+  pause: { reason: 'manual' | 'usage_limit' | 'credentials' | 'network' | 'upgrade'; note: string | null; resumeAt: string | null;
     since: string | null; attempt: number | null } | null;  // since/attempt: reason 'network' (the streak of failed starts)
   scheduledAt: string | null;               // ISO instant; set exactly while scheduled
   waitingFor: { id: string; name: string } | null;          // only while scheduled and due
@@ -4654,6 +4667,8 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 |---|---|---|
 | `GET /api/health` | → `{ status: 'ok', version, name: 'agern' }` | no auth; the web UI shows `version` in the user menu |
 | `GET /api/internal/activity` | → `{ idle, activeRuns, busyAgents, version }` | no auth, **host-local only**: answered only when the TCP peer is a loopback address and no proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) is present; anyone else gets the generic 404. `activeRuns`: runs in `queued`/`spec`/`building`/`reviewing`/`approving` (a restart fails them; `waiting_for_checks` runs are resumed after a restart and do not count); `busyAgents`: sessions `starting`/`running` (pipeline agents, chats mid-turn). `needs_human` runs and chats between turns survive a restart and do not count. Used by the upgrade timer (§9) |
+| `POST /api/internal/upgrade` | `{ event: 'available' \| 'none' \| 'installing' \| 'failed', version?, channel?: 'stable' \| 'main', message? }` → `{ accepted: true }` or, for a refused `installing`, `{ accepted: false, activeRuns, busyAgents }` | no auth, **host-local only** (as `/api/internal/activity`; `X-Factory-Request: 1` as for every POST). The upgrade service's reports (§9 "Automatic upgrades"). `version` (`^[0-9A-Za-z.+~-]{1,100}$`) is required except for `none`; `message` only for `failed`, cut to one line of ≤ 300 characters without control characters, `"` and `\`. `installing` is accepted only when no run is in progress and no agent is busy. Invalid: 400. Advisory: nothing here decides what is installed |
+| `GET /api/internal/upgrade` | → `UpgradeStatus` | no auth, **host-local only**; read by `agern auto-upgrade status` |
 | `GET /api/github/status` | → `GitHubStatus` | any logged-in user (no GitHub token needed; 401 otherwise). The same for every user except `rateLimits.own`. `?brief=1` (or `true`): `kinds` is `[]`, `rateLimits` null and no `/rate_limit` call is made — the shell's banner poll (§6 "GitHub status") |
 | `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean }` | no auth |
 | `POST /api/auth/login` | `{ username, password }` → `LoginStep` | sets cookie (pending until 2FA passes) |
@@ -4782,6 +4797,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/sessions/{id}/stop` | → `AgentSession` | owner or admin |
 | `DELETE /api/sessions/{id}` | → 204 | **Close a chat**: owner or admin (403 otherwise, 404 if the repo is not visible); chat only (409 `not_a_chat` for pipeline sessions — cancel the run instead). A live process is stopped first (as `stop`, up to 10 s; if it has not exited, 409 `agent_not_stopped` and nothing is deleted). Then the session is deleted permanently with its events, attachment rows and the files under `<dataDir>/attachments/<id>/`; its session sockets are closed with `4404` and the feed announces `session_closed`. Runs started from it keep running (their `startedBySessionId` becomes `null`). Afterwards every route for the id answers 404 |
 | `GET /api/admin/settings` · `PUT /api/admin/settings` | `Settings` | admin |
+| `GET /api/admin/upgrade` | → `UpgradeStatus` | admin; the "Upgrades" card (§9 "Automatic upgrades") |
 | `GET /api/admin/users` | → `User[]` | admin |
 | `GET /api/admin/sandboxes` | → `SandboxOverview` | admin. Every sandbox that exists on this server (also of repositories the admin cannot see, without their issue titles) |
 | `GET /api/admin/sandboxes/pending` | → `PendingSandbox[]` | admin. The projects the admin can see whose valid `.agern/sandbox.yml` on the default branch is not approved in this version (one GitHub read per project; unreadable ones are left out), by name |
@@ -5254,6 +5270,52 @@ wait. Idle: download and verify, look once more, install as above. The endpoint 
 reading the database from the script because it needs no database credentials or `psql` in the
 root path and reflects exactly the states the server itself treats as unfinished.
 
+*Between the issues of a release.* A release builds its issues back to back, so the server is never idle at a timer
+tick. The upgrade service and the server therefore talk over `POST /api/internal/upgrade` (loopback only, §8), and
+the server keeps what it learns in the single row of `upgrade_state` (survives restarts). `UpgradeGate` owns the
+state and the rules; one lock serialises the events and the decisions that depend on them.
+
+- *Reports.* Every `agern auto-upgrade run` reports what it found, best effort (one `curl --max-time 5`): `none`
+  (up to date, or gave up on the version), or `available` with the version and channel — before its idle check, on
+  every tick. Right before installing, a running server is asked `installing` instead of the second idle check; it
+  accepts only when no run is in progress and no agent is busy (`{"accepted":false,"activeRuns":n,"busyAgents":m}`
+  postpones). A server that does not answer the endpoint (too old) gets the activity check as before; a stopped one
+  needs no report. When `deb_install` fails after an accepted `installing`, the service reports `failed` with a fixed
+  message (it runs `deb_install` in a subshell so its `die` cannot skip the report).
+- *The gate.* `ReleaseBuilder.advance`, after it found the next waiting issue of a building release with nothing
+  running and before it starts anything, asks the gate. While an install is under way the release pauses with reason
+  `upgrade`, no `resume_at` and "Agern is installing version X. The release resumes by itself afterwards." While a
+  version is available — reported at most 45 minutes ago, not the running version, not the last failed one, the
+  release not marked "skip once", and no run in progress anywhere — it pauses with "Waiting for Agern to upgrade to
+  version X." and `resume_at` = now + 20 minutes, and the server overwrites `<FACTORY_DATA_DIR>/upgrade-request`
+  with the time (errors are logged). The paused release leaves the server idle.
+- *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
+  timer) starts `agern-upgrade.service` within seconds. The file is only a signal; nothing in it is read. With
+  another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
+- *Accepted install.* Upgrade-paused releases lose their `resume_at` and get the installing note; new runs
+  (`Orchestrator.create`: new, release and retried runs) are refused with 409 `upgrade_in_progress` ("Agern is
+  installing version X and restarts in a moment. Try again in a few minutes."). Other ways back into progress (a
+  step retry, update, "Review again", sync runs, chat turns) are not guarded and may be interrupted by the restart,
+  as before.
+- *After the restart.* `Services.recoverAfterRestart`, before the releases continue: when the running version equals
+  the announced or available one, the upgrade state and any recorded failure are cleared and every upgrade-paused
+  release is resumed (it then continues like any building release after a restart; merged issues are not rebuilt).
+  When an install was announced and another version runs, the upgrade failed.
+- *Failure.* A `failed` report, a restart into another version, or an install still in progress 30 minutes after it
+  was accepted (checked by the 30-second release ticker) records `{version, message, at}`, ends the install and
+  leaves every upgrade-paused release paused without `resume_at`: "The upgrade to version X failed: <message> Agern
+  still runs version V. Resume the release when you are ready." Nothing starts until someone resumes it; that version
+  is not waited for again.
+- *Skip once.* A release resumed from an `upgrade` pause without an upgrade (its `resume_at` passed, or a person
+  pressed Resume) is marked in memory; its next `advance` starts the issue without waiting, so an upgrade that never
+  starts costs at most 20 minutes per issue and is tried again at the following gap.
+- *Status.* `GET /api/internal/upgrade` (for `agern auto-upgrade status`) and `GET /api/admin/upgrade` return
+  `UpgradeStatus` (§8): `installing`, `available` (fresh and newer), `none` (fresh check, nothing newer) or `unknown`,
+  with what an available version waits for — the releases paused for it, else the runs and agents in progress (and
+  that a building release lets it in at its next gap), else the next check of the service.
+- Two releases building at the same time each see the other's run, so neither pauses; the upgrade then waits for an
+  idle moment as before.
+
 **Security boundary.** Agents run as `agern` with permissions bypassed, so the `agern` user is
 treated as hostile towards root: it has no sudo rules (the package adds none; `agern doctor`
 fails on `sudo`/`wheel`/`admin` membership and warns about root-equivalent groups such as
@@ -5266,6 +5328,13 @@ with systemd's default `PATH`, `agern.env` is parsed as data (only known keys, s
 in root-only `/var/cache/agern`, and root never runs a program found via the agents' `PATH`
 (`agern doctor` only looks those up). The checksum guards against corrupt downloads, not against
 a compromised GitHub release; the activity answer is advisory (it decides when, never what).
+The upgrade protocol keeps it that way: `/api/internal/upgrade` is host-local and unauthenticated like the activity
+endpoint, so agents on the host can call it, and everything it carries is advisory and validated (a strict version
+pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A faked event can delay or pause work on
+this host, never choose what is installed: root still installs only a checksum-verified release package of the
+configured channel, and the JSON the service sends is built only from checked values. Root never reads the trigger
+file or anything else the server writes; `agern-upgrade.path` lets the `agern` user cause an extra run of the same
+check the timer runs, and nothing else.
 Sandboxes do not move this boundary: their containers are rootless and owned by `agern`, never
 privileged and never given more than Podman's default rootless capabilities, so they grant nothing
 the `agern` user does not already have — and, since agents run on the host as that user, they also
@@ -5289,7 +5358,12 @@ deploy targets, key and approval, below), `/p/:repo/sandbox-vm` (the project's s
 and lease, below), `/p/:repo/files` (the project's files, below), `/agents` (everything running), `/settings` (own credentials, and "Models & cost": the user's own model per
 role and fix rounds, with presets — *Default* clears every choice, *Economy* picks Sonnet for chat and spec,
 Haiku for the four reviewers and one fix round), `/admin` ("Factory settings": the default models and the
-default and maximum fix rounds; installing software stays admin-only).
+default and maximum fix rounds; installing software stays admin-only). The admin page starts with the "Upgrades"
+card (`GET /api/admin/upgrade`, polled every 30 s, no buttons): the running version; the available version and what
+it waits for, an install in progress, "Up to date" with the last check, or — no fresh check — that automatic upgrades
+may be off (`sudo agern auto-upgrade on`); a recorded failure as an error notice (`role="alert"`) with links to the
+releases paused for it. The release page states an `upgrade` pause and, while it has a `resumeAt`, when it continues
+without the upgrade.
 
 **New project.** With a GitHub token, the "Projects" section head of `/` holds, on the right, the filter (more than 4
 projects) and a primary "New project" button; the group wraps under the heading when narrow. Without a token there is

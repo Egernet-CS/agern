@@ -81,7 +81,7 @@ The package installs:
 | `/var/lib/agern` | data: git workspaces, per-user homes; home of the `agern` user (`agern:agern 0750`) |
 | `/var/cache/agern` | the installed and the previous package, for rollback (root only) |
 | `agern.service` | the server, as the unprivileged system user `agern`; enabled, but not started until configured |
-| `agern-upgrade.timer` | automatic upgrades, **off** by default |
+| `agern-upgrade.timer`, `agern-upgrade.path` | automatic upgrades, **off** by default (the path unit starts an upgrade check as soon as a release pauses for one) |
 | logs | journald: `agern logs [-f]` or `journalctl -u agern` |
 
 A fresh install is not started: the configuration is incomplete. Even if something starts it, the
@@ -248,7 +248,7 @@ either way.
 ```sh
 sudo agern auto-upgrade on                  # channel from AGERN_UPGRADE_CHANNEL (default stable)
 sudo agern auto-upgrade on --channel main   # also stores the channel in agern.env
-agern auto-upgrade status                   # channel, next check, waiting/given up, recent log
+agern auto-upgrade status                   # channel, next check, waiting/given up, the server's view, recent log
 sudo agern auto-upgrade off
 ```
 
@@ -259,6 +259,21 @@ human and chats between turns survive a restart and do not count. While busy it 
 next tick; after `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24) of waiting for the same version it
 gives up on that version with a warning in the journal (`journalctl -u agern-upgrade -p warning`)
 — a newer version starts a new wait, and `sudo agern upgrade` installs it whenever you like.
+
+A building release is never idle at a timer tick, so the timer also reports what it found to the
+server (`POST /api/internal/upgrade` on loopback). When a newer version is waiting and no other run
+is in progress, a building release pauses **between two issues** (nothing running is interrupted),
+and the server touches `/var/lib/agern/upgrade-request`; `agern-upgrade.path` then starts the check
+at once. Right before installing, the check asks the server to accept the install; it refuses while
+work is in progress, and once it accepts it starts no new run until the restart. After the restart
+into the new version the release continues by itself. If the upgrade has not started within 20
+minutes, the release continues without it and tries again at its next gap. If the install fails
+(or the new version does not come up and is rolled back, or nothing happens for 30 minutes), the
+release stays paused with a note saying so until someone presses Resume.
+`agern auto-upgrade status` shows the server's view (running version, the available version and
+what it waits for, an install in progress, the last failure); so does the "Upgrades" card on the
+admin page. With a non-default `FACTORY_DATA_DIR` the path unit does not fire and the next timer
+tick installs instead.
 
 ## 9. Backup and restore
 
@@ -341,7 +356,10 @@ reach:
   follow paths inside `/var/lib/agern`.
 - **The idle signal is advisory.** `/api/internal/activity` only decides *when* the restart
   happens. An agent that fakes it can at most get its own work interrupted; it cannot choose what
-  is installed.
+  is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
+  validated (strict version pattern, bounded message) and can at most pause or delay work on this
+  host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
+  `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs.
 
 ## 12. Developing Agern with Agern
 
