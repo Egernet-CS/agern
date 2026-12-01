@@ -1,6 +1,7 @@
 package dk.egernet.factory
 
 import dk.egernet.factory.agent.FeedItem
+import dk.egernet.factory.agent.Screenshots
 import dk.egernet.factory.db.NewScreenshot
 import dk.egernet.factory.db.ScreenshotInsertResult
 import dk.egernet.factory.mcp.McpGrant
@@ -36,6 +37,8 @@ import java.nio.file.Files
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -75,9 +78,12 @@ class ScreenshotTest {
         AppJson.parseToJsonElement(runBlocking { w.services.mcp.handle(token, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""") }.second!!)
             .jsonObject["result"]!!.jsonObject["tools"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
 
-    /** Writes [bytes] as [name] into the stage's working directory and returns the name. */
+    /** The stage's own screenshot directory (`.agern-run/screenshots/<role>/`), created if absent. */
+    private fun shotDir(p: FakeProcess) = p.spec.workDir.resolve(Screenshots.hostDir(p.spec.kind)).also { Files.createDirectories(it) }
+
+    /** Writes [bytes] as [name] into the stage's own screenshot directory and returns the name. */
     private fun file(p: FakeProcess, name: String, bytes: ByteArray): String {
-        Files.write(p.spec.workDir.resolve(name), bytes)
+        Files.write(shotDir(p).resolve(name), bytes)
         return name
     }
 
@@ -137,7 +143,7 @@ class ScreenshotTest {
             if (role == "ux") answers[role] = attach(w, token(p), file(p, "shot-ux.png", png(40, 20)), "Settings ›\n  Tokens,\tempty state‮")
             if (role == "ui-design") {
                 // Absolute paths inside the worktree are fine too.
-                val abs = p.spec.workDir.resolve(file(p, "shot-ui.png", png(12, 8))).toAbsolutePath().toString()
+                val abs = shotDir(p).resolve(file(p, "shot-ui.png", png(12, 8))).toAbsolutePath().toString()
                 answers[role] = attach(w, token(p), abs, "Run page, dark theme")
             }
         })
@@ -159,7 +165,7 @@ class ScreenshotTest {
         assertEquals(12 to 8, ui.width to ui.height)
         for (role in listOf("spec-writer", "builder", "security", "code", "approver")) assertTrue(run.stage(role).screenshots.isEmpty(), role)
         // The source file is left as it is.
-        assertTrue(Files.exists(w.services.workspaces.runDir("alice", "demo-app", UUID.fromString(run.id)).resolve("shot-ux.png")))
+        assertTrue(Files.exists(w.services.workspaces.runDir("alice", "demo-app", UUID.fromString(run.id)).resolve(".agern-run/screenshots/ux/shot-ux.png")))
 
         // Only ux and ui-design have the tool.
         assertTrue("factory_attach_screenshot" in tools.getValue("ux"))
@@ -175,16 +181,117 @@ class ScreenshotTest {
         val answer = ConcurrentHashMap<String, Answer>()
         script(w, reviewer = { role, _, p ->
             if (role == "ux") {
-                // The review sandbox writes to /run/agern-review, which is .agern-run/review in the working directory.
-                val dir = dk.egernet.factory.images.ImageService.ensureRunDir(p.spec.workDir).resolve("review")
+                // The review sandbox writes to /run/agern-review/ux, which is .agern-run/review/ux in the working directory.
+                val dir = dk.egernet.factory.images.ImageService.ensureRunDir(p.spec.workDir).resolve("review/ux")
                 Files.createDirectories(dir)
                 Files.write(dir.resolve("shot.png"), png(16, 9))
-                answer[role] = attach(w, token(p), "${dk.egernet.factory.sandbox.SandboxManager.REVIEW_OUTPUT_HOST}/shot.png", "From the review sandbox")
+                answer[role] = attach(w, token(p), "${dk.egernet.factory.sandbox.SandboxManager.REVIEW_OUTPUT_HOST}/ux/shot.png", "From the review sandbox")
             }
         })
         val run = runToEnd(w)
         assertFalse(answer.getValue("ux").isError, answer.getValue("ux").text)
         assertEquals("From the review sandbox", run.stage("ux").screenshots.single().caption)
+    }
+
+    // ---------------------------------------------------------------- per-reviewer screenshot directories (#167)
+
+    @Test
+    fun `two parallel reviewers saving the same file name each attach their own image`() {
+        val w = world()
+        val bothWritten = CountDownLatch(2)
+        val answers = ConcurrentHashMap<String, Answer>()
+        script(w, reviewer = { role, _, p ->
+            if (role !in SCREENSHOT_ROLES) return@script
+            file(p, "shot.png", png(if (role == "ux") 30 else 40, 20))
+            bothWritten.countDown()
+            // Both files exist before either reviewer attaches: the interleaving that mixed them up in a shared directory.
+            check(bothWritten.await(30, TimeUnit.SECONDS)) { "the other reviewer never wrote its file" }
+            answers[role] = attach(w, token(p), "shot.png", "$role shot")
+        })
+        val run = runToEnd(w)
+        for (role in SCREENSHOT_ROLES) assertFalse(answers.getValue(role).isError, answers.getValue(role).text)
+        assertEquals(30, run.stage("ux").screenshots.single().width)
+        assertEquals(40, run.stage("ui-design").screenshots.single().width)
+    }
+
+    @Test
+    fun `files outside the caller's own screenshot directories are refused, its own are accepted in every form`() {
+        val w = world()
+        val entered = CountDownLatch(2)
+        val answers = CopyOnWriteArrayList<Pair<String, Answer>>()
+        var storedDuringRefusals = -1
+        script(w, reviewer = { role, _, p ->
+            if (role !in SCREENSHOT_ROLES) return@script
+            // Both stages have started (and so both directories are prepared) before ux writes into ui-design's.
+            entered.countDown()
+            check(entered.await(30, TimeUnit.SECONDS)) { "the other reviewer never started" }
+            if (role != "ux") return@script
+            val t = token(p)
+            fun a(label: String, path: String) { answers += label to attach(w, t, path, label) }
+            val root = p.spec.workDir
+            Files.write(root.resolve("root.png"), png(4, 4))
+            a("root", "root.png")
+            val review = root.resolve(dk.egernet.factory.sandbox.SandboxManager.REVIEW_OUTPUT_HOST).also { Files.createDirectories(it) }
+            Files.write(review.resolve("shared.png"), png(4, 4))
+            a("review root", ".agern-run/review/shared.png")
+            Files.write(root.resolve(Screenshots.hostDir("ui-design")).resolve("theirs.png"), png(4, 4))
+            a("other role", ".agern-run/screenshots/ui-design/theirs.png")
+            a("other role via dot-dot", "../ui-design/theirs.png")
+            Files.createSymbolicLink(shotDir(p).resolve("link.png"), root.resolve("root.png"))
+            a("symlink to root", "link.png")
+            storedDuringRefusals = storedCount(w)
+            file(p, "mine.png", png(5, 5))
+            a("bare", "mine.png")
+            a("cwd-relative", ".agern-run/screenshots/ux/mine.png")
+            a("absolute", shotDir(p).resolve("mine.png").toAbsolutePath().toString())
+            val ownReview = review.resolve("ux").also { Files.createDirectories(it) }
+            Files.write(ownReview.resolve("shot.png"), png(6, 6))
+            a("own review dir", ".agern-run/review/ux/shot.png")
+        })
+        val run = runToEnd(w)
+        assertEquals(0, storedDuringRefusals, "nothing stored for refusals")
+        val byLabel = answers.toMap()
+        val notOwn = "Save the screenshot in your own screenshot directory .agern-run/screenshots/ux/ (in the review sandbox: " +
+            "/run/agern-review/ux/, which is .agern-run/review/ux/) and attach it from there. The reviewers share the working " +
+            "directory, so a file elsewhere may be another reviewer's."
+        for (label in listOf("root", "review root", "other role", "other role via dot-dot", "symlink to root")) {
+            assertEquals(Answer(true, notOwn), byLabel.getValue(label), label)
+        }
+        for (label in listOf("bare", "cwd-relative", "absolute", "own review dir")) {
+            assertFalse(byLabel.getValue(label).isError, "$label: ${byLabel.getValue(label)}")
+        }
+        assertEquals(listOf("bare", "cwd-relative", "absolute", "own review dir"), run.stage("ux").screenshots.map { it.caption })
+        assertTrue(run.stage("ui-design").screenshots.isEmpty())
+    }
+
+    @Test
+    fun `each UI reviewer stage starts with its own empty screenshot directory`() {
+        val w = world()
+        val seen = ConcurrentHashMap<String, List<String>>()
+        script(w, changes = { role, round -> role == "code" && round == 0 }, reviewer = { role, round, p ->
+            if (role !in SCREENSHOT_ROLES) return@script
+            val dir = p.spec.workDir.resolve(Screenshots.hostDir(role))
+            assertTrue(Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS), "$role round $round")
+            seen["$role/$round"] = Files.list(dir).use { s -> s.map { it.fileName.toString() }.sorted().toList() }
+            // Left behind on purpose: the next stage of the same role must not see it.
+            Files.write(dir.resolve("left-$round.png"), png(4, 4))
+        })
+        val run = runToEnd(w)
+        assertTrue(run.stages.any { it.role == "ux" && it.round == 1 }, "a fix round ran")
+        for (role in SCREENSHOT_ROLES) for (round in 0..1) assertEquals(emptyList(), seen.getValue("$role/$round"), "$role round $round")
+    }
+
+    @Test
+    fun `the ux and ui-design review prompts name their own screenshot directory`() {
+        val w = world()
+        val prompts = ConcurrentHashMap<String, String>()
+        script(w, reviewer = { role, _, p -> prompts[role] = p.spec.prompt.orEmpty() })
+        runToEnd(w)
+        for (role in SCREENSHOT_ROLES) {
+            assertTrue(prompts.getValue(role).contains("`.agern-run/screenshots/$role/`"), role)
+            for (other in SCREENSHOT_ROLES - role) assertFalse(prompts.getValue(role).contains(".agern-run/screenshots/$other"), role)
+        }
+        for (role in listOf("code", "security")) assertFalse(prompts.getValue(role).contains(".agern-run/screenshots"), role)
     }
 
     @Test

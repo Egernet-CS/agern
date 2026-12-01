@@ -815,7 +815,10 @@ so an app that needs the project's toolchain or its database can be looked at an
   directory, i.e. the workspace root of a workspace run), mounted at `/run/agern-review` — `/run` cannot hold a cache
   path, so it never collides with one. The server creates it git-ignored and never through a symlink
   (`ImageService.ensureRunDir`, `SafeFiles`); when it cannot, the sandbox is made without it and
-  `factory_sandbox_info` says so.
+  `factory_sandbox_info` says so. Each UI reviewer captures into its own subdirectory `/run/agern-review/<role>/`
+  (`.agern-run/review/<role>/` on the host), which it creates itself with `mkdir -p` inside the container (no
+  ownership problems with a host-created directory); `factory_attach_screenshot` accepts review output only from there
+  (§6 "Screenshots", "Per-reviewer directories").
 - *Creation and sharing.* Lazily, by the first review-scoped `factory_sandbox_exec` of a round, in the same order as
   the build sandbox (network, services, cache volumes, container, readiness checks, `prepare-user.sh`, setup as root).
   It uses the `default` key, so it starts from the image prepared for the builder's sandbox (and the builder's sandbox
@@ -2726,18 +2729,30 @@ other roles do not get the tool.
   (`--virtual-time-budget=8000` with Chromium's `--screenshot`, or a Playwright script) — without it a single-page
   app comes out blank; for a login-protected app prefer the project's mock or development mode, seed data or a test
   user from its end-to-end setup; look at each image before attaching it; give each a one-line caption, quote the
-  caption in a finding the screenshot supports, delete the files after attaching and never commit them; stop
+  caption in a finding the screenshot supports, save the files only in its own screenshot directory
+  `.agern-run/screenshots/<role>/` (named in the role instructions and the review task), delete them after attaching
+  and never commit them; stop
   everything it started. The summary always says how many it attached, that the change has no UI, or — only after a
   real attempt — the command it ran and the error it got. Missing screenshots are never a reason for `CHANGES` and
   never fail the stage.
 - **Review sandbox:** in a run with an approved sandbox the reviewers start the app in the round's read-only review
   sandbox (§5 "Sandboxes") instead of on the host, following the spec's Verification section if there is one: started
   detached with all streams redirected (never `background: true`), checked first whether the other UI reviewer
-  already started it, the tree copied to `/tmp` inside the container when the app must write into it. They capture to
-  `/run/agern-review/<file>` inside the container, read `.agern-run/review/<file>` on the host and attach it with
-  `factory_attach_screenshot { path: ".agern-run/review/<file>" }` — the flow and checks below are unchanged — and
+  already started it, the tree copied to `/tmp` inside the container when the app must write into it. They create
+  their own output directory with `mkdir -p /run/agern-review/<role>`, capture to `/run/agern-review/<role>/<file>`
+  inside the container, read `.agern-run/review/<role>/<file>` on the host and attach it with
+  `factory_attach_screenshot { path: ".agern-run/review/<role>/<file>" }` — the flow and checks below are unchanged — and
   need not stop the app: the sandbox is removed when the round ends. When it is busy or cannot be created they review
   on the host as before.
+- **Per-reviewer directories:** the four reviewers run in parallel in the same working directory, and the tool reads
+  the file at attach time, so two UI reviewers saving the same file name (`after.png`) could attach each other's image
+  (#167). Each UI reviewer therefore has its own screenshot directory `.agern-run/screenshots/<role>/` (git-ignored
+  with `.agern-run/`), which the server empties and recreates before every `ux` or `ui-design` stage
+  (`Screenshots.prepareDir`, through `SafeFiles`, so never through a symlink; touching only that role's directory; on
+  failure it logs a warning and the stage runs anyway), plus its review sandbox output directory
+  `.agern-run/review/<role>/`. The tool accepts files only from these two directories of the caller's own role (the
+  role comes from the grant's stage). This prevents accidents; it is no security boundary between reviewers, which run
+  as the same OS user.
 - **Preview recipe:** a project can describe how to start its UI for review in `.agern/preview.md` (free text:
   command, port, how to log in, useful pages). Agern's own is in the repository: the web frontend's mock mode
   (`cd web && npm ci && npm run dev:mock -- --host 127.0.0.1 --port <free port> --strictPort`) runs against simulated
@@ -2755,7 +2770,8 @@ other roles do not get the tool.
   dimensions); at most `FACTORY_SCREENSHOT_MAX_MB` per image (checked before reading) and
   `FACTORY_SCREENSHOT_MAX_COUNT` per stage (checked under a per-stage lock; every image counts once, so a pair attached
   in one stage counts as two); the file must resolve, symlinks
-  followed, to a regular file inside the run worktree; the caption is required, made one line (control and format
+  followed, to a regular file inside the run worktree, and inside the caller's own `.agern-run/screenshots/<role>/` or
+  `.agern-run/review/<role>/` (see "Per-reviewer directories"); the caption is required, made one line (control and format
   characters removed, whitespace collapsed) and at most 200 characters.
 - **Shown** on the run page in the "Screenshots" section and with the stage (§10), live: each attach publishes the
   run on the feed. Served by
@@ -3948,11 +3964,18 @@ Screenshot tool (§6 "Screenshots"), `ux` and `ui-design` reviewers only:
   "<caption>" (image/png, 1440×900, 212.4 KB).`, for a before followed by ` Pair "<pair>": before.` and for an after
   by ` Pair "<pair>": after, paired with the before of <build | fix round N>.` (plus ` Note: the before is <w>×<h>
   and this image is <w>×<h>; a pair should use the same viewport.` when the widths differ — a note, never a refusal).
-  `pair` and `side` are optional and go together (§6 "Screenshots", "Before/after pairs"). `path` is relative to the agent's working directory (the run
-  worktree) or absolute inside it; the file is copied and left as it is. Refusals are tool errors (`isError`), never
+  `pair` and `side` are optional and go together (§6 "Screenshots", "Before/after pairs"). A relative `path` is resolved against the caller's screenshot
+  directory `.agern-run/screenshots/<role>/` first and, when nothing exists there, against the agent's working directory
+  (the run directory), so `shot.png` and `.agern-run/screenshots/<role>/shot.png` name the same file; an absolute path
+  is taken as given. The file's real path (symlinks followed) must lie in `.agern-run/screenshots/<role>/` or
+  `.agern-run/review/<role>/` of the caller's own role; the file is copied and left as it is. Refusals are tool errors (`isError`), never
   JSON-RPC errors: `Only the ux and ui-design reviewers can attach screenshots` (also for a hand-built grant whose
   session is not a `ux`/`ui-design` stage of its run, or has no run), `path must be a file inside your working
-  directory` (outside, `..`, a symlink pointing out, a directory), `No such file: <path>`, `caption is required: say
+  directory` (outside, `..`, a symlink pointing out, a directory), `Save the screenshot in your own screenshot directory
+  .agern-run/screenshots/<role>/ (in the review sandbox: /run/agern-review/<role>/, which is .agern-run/review/<role>/)
+  and attach it from there. The reviewers share the working directory, so a file elsewhere may be another reviewer's.`
+  (a regular file inside the working directory but outside the caller's own directories, e.g. in its root, directly in
+  `.agern-run/review/` or in the other reviewer's directory, also through a symlink), `No such file: <path>`, `caption is required: say
   what the screenshot shows`, `caption is too long (at most 200 characters)`, `The image is larger than <size>`,
   `The file is empty`, `Only PNG, JPEG, GIF or WebP images are accepted`, `This stage already has <n> screenshots
   (the maximum)`, and for pairs (checked after the path and caption): `pair and side go together: give both, or
@@ -3981,7 +4004,7 @@ spec-writer (`exec` and `wait` with a plan scope are refused: `The spec-writer c
   get a separate read-only review sandbox) and never creates anything. For a reviewer it describes the review
   sandbox: no `platforms`/`platformNote`, no `build`/`buildNote`, plus `access: "review"`, `readOnly: true`, `outputDir: { container:
   "/run/agern-review", host: ".agern-run/review" }` (or `null` with an `outputNote`) and a `note` on the read-only
-  `/workspace`, the output directory, starting an app detached and the other UI reviewer; `created`, `command` and
+  `/workspace`, the output directory (screenshots go to `/run/agern-review/<your role>/`), starting an app detached and the other UI reviewer; `created`, `command` and
   `capacity` refer to the review sandbox.
 - `factory_sandbox_exec { command, timeoutSeconds?, platform?, background? }` → JSON `{ handle, exitCode, output,
   truncated, durationMs, timedOut }` plus `platform` when the definition has platforms (`exitCode` −1 when timed out;

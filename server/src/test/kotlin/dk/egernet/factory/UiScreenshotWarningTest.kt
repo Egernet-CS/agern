@@ -133,7 +133,8 @@ class UiScreenshotWarningTest {
         .jsonObject["headers"]!!.jsonObject["Authorization"]!!.jsonPrimitive.content.removePrefix("Bearer ")
 
     private fun attach(w: TestWorld, p: FakeProcess, caption: String) {
-        Files.write(p.spec.workDir.resolve("shot.png"), png(8, 8))
+        val dir = p.spec.workDir.resolve(dk.egernet.factory.agent.Screenshots.hostDir(p.spec.kind)).also { Files.createDirectories(it) }
+        Files.write(dir.resolve("shot.png"), png(8, 8))
         val body = buildJsonObject {
             put("jsonrpc", "2.0"); put("id", 1); put("method", "tools/call")
             putJsonObject("params") {

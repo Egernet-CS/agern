@@ -214,8 +214,10 @@ file:
   Playwright's browser into a `caches:` path such as `/home/<user>/.cache/ms-playwright`, so it is
   downloaded once per project. Setup itself cannot fill a cache (see "Prepared images").
 - **Output directory.** The only directory the container can write on the host is `/run/agern-review`
-  (`.agern-run/review` in the agents' working directory, git-ignored); screenshots go there and are
-  attached from the host. It is deleted with the sandbox. Do not use `/run/agern-review` in `caches:`.
+  (`.agern-run/review` in the agents' working directory, git-ignored); screenshots go to each UI
+  reviewer's own subdirectory `/run/agern-review/<role>/` (`ux` or `ui-design`, created by the reviewer
+  with `mkdir -p`) and are attached from the host as `.agern-run/review/<role>/<file>`. The two
+  reviewers share the sandbox, so files directly in `/run/agern-review` are refused. It is deleted with the sandbox. Do not use `/run/agern-review` in `caches:`.
 - **Lifetime.** One per review round: created by the first reviewer command, shared by both UI
   reviewers (the app is started once), removed when the round ends. A fix round gets a fresh one.
 - **Memory and slots.** Its container takes one of the server's `FACTORY_SANDBOX_MAX_CONCURRENT` slots
@@ -485,8 +487,8 @@ A command that uses more memory than the limit is killed by the kernel; the sand
 - **"Read-only file system" in the review sandbox:** the app (or your setup script) writes into
   `/workspace`. Make it write to `/tmp` or a cache path, or let the reviewers copy the tree to `/tmp`
   first (see "The review sandbox").
-- **Screenshots from the review sandbox do not show up:** they must be written to `/run/agern-review`
-  inside the container; `factory_sandbox_info` says when the output directory could not be created.
+- **Screenshots from the review sandbox do not show up:** they must be written to the reviewer's own
+  `/run/agern-review/<role>/` inside the container; `factory_sandbox_info` says when the output directory could not be created.
 - **The app stops between reviewer commands:** start it detached with every stream redirected
   (`nohup <start> > /tmp/app.log 2>&1 < /dev/null &`); a command that hits its time limit restarts the
   container and kills the app.

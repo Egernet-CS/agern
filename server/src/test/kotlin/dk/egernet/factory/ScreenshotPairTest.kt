@@ -39,8 +39,12 @@ class ScreenshotPairTest {
 
     private data class Answer(val isError: Boolean, val text: String)
 
+    /** The stage's own screenshot directory (`.agern-run/screenshots/<role>/`), the only place it may attach from. */
+    private fun shotDir(p: FakeProcess) =
+        p.spec.workDir.resolve(dk.egernet.factory.agent.Screenshots.hostDir(p.spec.kind)).also { Files.createDirectories(it) }
+
     private fun attach(w: TestWorld, p: FakeProcess, name: String, bytes: ByteArray, caption: String, pair: String? = null, side: String? = null): Answer {
-        Files.write(p.spec.workDir.resolve(name), bytes)
+        Files.write(shotDir(p).resolve(name), bytes)
         val body = buildJsonObject {
             put("jsonrpc", "2.0"); put("id", 1); put("method", "tools/call")
             putJsonObject("params") {
@@ -176,7 +180,7 @@ class ScreenshotPairTest {
         val answers = CopyOnWriteArrayList<Answer>()
         script(w, reviewer = { role, _, p ->
             if (role != "ux") return@script
-            Files.write(p.spec.workDir.resolve("p.png"), png(6, 6))
+            Files.write(shotDir(p).resolve("p.png"), png(6, 6))
             (1..6).map { i -> Thread { answers += attachExisting(w, p, "p.png", "shot $i") }.also { it.start() } }.forEach { it.join() }
         })
         val run = runToEnd(w)
