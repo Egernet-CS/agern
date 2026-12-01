@@ -500,6 +500,8 @@ interface GitHubClient {
     fun requestReviewers(org: String, repo: String, number: Int, reviewers: List<String>, teamReviewers: List<String>)
     /** Replaces a pull request's title and body. */
     fun updatePull(org: String, repo: String, number: Int, title: String, body: String)
+    /** Closes pull request [number] without merging it; its head branch stays. */
+    fun closePull(org: String, repo: String, number: Int)
     /**
      * Merges a pull request without squashing: [method] is `rebase` or `merge` (a merge commit titled [commitTitle]).
      * [expectedHeadSha], when given, makes GitHub refuse (409) if the head branch moved since it was read. Returns the
@@ -905,6 +907,11 @@ class HttpGitHub(
         override fun updatePull(org: String, repo: String, number: Int, title: String, body: String) {
             ok(send("PATCH", "/repos/${enc(org)}/${enc(repo)}/pulls/$number",
                 buildJsonObject { put("title", title); put("body", body) }), "update pull request")
+        }
+
+        override fun closePull(org: String, repo: String, number: Int) {
+            ok(send("PATCH", "/repos/${enc(org)}/${enc(repo)}/pulls/$number",
+                buildJsonObject { put("state", "closed") }), "close pull request")
         }
 
         override fun mergePull(org: String, repo: String, number: Int, method: String, commitTitle: String?, expectedHeadSha: String?): String? {
