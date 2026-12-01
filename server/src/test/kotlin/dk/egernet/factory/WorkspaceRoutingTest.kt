@@ -12,6 +12,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -256,8 +257,15 @@ class WorkspaceRoutingTest {
         val done = world.awaitRun(next.id, RunStatus.TERMINAL + RunStatus.NEEDS_HUMAN)
         assertEquals(RunStatus.MERGED, done.status, done.error)
         assertTrue(world.git.worktrees.contains("${done.branch} <- ${s.runs.get(first.id)!!.branch}"), world.git.worktrees.toString())
-        // Earlier pull requests of the same member are named.
-        assertTrue(world.github.pullBodies[done.prNumber!!]!!.contains("Earlier runs of this issue left #${s.runs.get(first.id)!!.prNumber} open"))
+        // The continued run's pull request in the same member is replaced and closed (docs §6 "Retrying a run"), not listed.
+        val old = s.runs.get(first.id)!!.prNumber!!
+        val body = world.github.pullBodies[done.prNumber!!]!!
+        assertTrue(body.contains("This pull request replaces #$old."), body)
+        assertFalse(body.contains("Earlier runs of this issue left"), body)
+        assertEquals("closed", world.github.pullMeta[old]!!.state)
+        assertTrue("close-pr demo-ws-app #$old" in world.github.actions, world.github.actions.toString())
+        val issueComments = world.github.repos.getValue(ws).comments[1].orEmpty().mapNotNull { it.body }
+        assertTrue(issueComments.any { it.endsWith("It replaces test-org/demo-ws-app#$old, which Agern closed.") }, issueComments.toString())
         // start_over looks at the labels again: there are none now.
         val e = assertFailsWith<ApiException> { runBlocking { s.orchestrator.retry(alice, first.id, RetryMode.START_OVER) } }
         assertEquals("member_label_missing", e.code)
