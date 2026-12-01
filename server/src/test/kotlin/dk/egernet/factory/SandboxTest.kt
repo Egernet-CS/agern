@@ -400,9 +400,16 @@ class SandboxTest {
         assertEquals("info", stageEvents(w, run.id, "spec-writer").first { it.type == "system" }.payload.jsonObject["level"]!!.jsonPrimitive.content)
         assertTrue(w.launcher.byRole("builder").single().spec.prompt!!.contains("When the spec has a Verification section"))
         for (role in listOf("ux", "ui-design")) {
-            assertTrue(w.launcher.byRole(role).single().spec.prompt!!.contains("Review sandbox: this run has a read-only review sandbox"), role)
+            val prompt = w.launcher.byRole(role).single().spec.prompt!!
+            assertTrue(prompt.contains("Review sandbox: this run has a read-only review sandbox"), role)
+            // Each UI reviewer captures into its own subdirectory of the shared output directory (#167).
+            assertTrue(prompt.contains("capture to `/run/agern-review/$role/` (create it with `mkdir -p`), which is `.agern-run/review/$role/`"), role)
         }
-        for (role in listOf("security", "code")) assertFalse(w.launcher.byRole(role).single().spec.prompt!!.contains("Review sandbox"), role)
+        for (role in listOf("security", "code")) {
+            val prompt = w.launcher.byRole(role).single().spec.prompt!!
+            assertFalse(prompt.contains("Review sandbox"), role)
+            assertFalse(prompt.contains("agern-review") || prompt.contains(".agern-run/screenshots"), role)
+        }
     }
 
     @Test
@@ -527,6 +534,7 @@ class SandboxTest {
             assertEquals(false, info["created"]!!.jsonPrimitive.booleanOrNull)
             assertEquals("/run/agern-review", info["outputDir"]!!.jsonObject["container"]!!.jsonPrimitive.content)
             assertEquals(".agern-run/review", info["outputDir"]!!.jsonObject["host"]!!.jsonPrimitive.content)
+            assertTrue(info["note"]!!.jsonPrimitive.content.contains("screenshots go to /run/agern-review/<your role>/"), role)
             assertFalse(info.containsKey("platforms"))
         }
         assertTrue(platformRefusal!!.isError && platformRefusal!!.text == "The review sandbox has only the default image; leave platform out.", platformRefusal!!.text)

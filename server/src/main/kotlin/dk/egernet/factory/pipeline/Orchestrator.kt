@@ -2956,6 +2956,7 @@ class Orchestrator(
             REVIEWER_ROLES.map { role ->
                 async {
                     val ui = role in SCREENSHOT_ROLES
+                    if (ui) prepareScreenshotDir(runId, ctx, role)
                     val r = stage(runId, role, round, owner, ctx, prompt(role), schema = Schemas.REVIEW,
                         disallowed = READ_ONLY_TOOLS,
                         extraTools = if (!ui) emptySet()
@@ -2978,6 +2979,19 @@ class Orchestrator(
     }).let { list ->
         if (list.any { it == null }) throw StageFailed("A reviewer did not return a valid verdict")
         list.filterNotNull().toMap()
+    }
+
+    /**
+     * Empties and recreates the screenshot directory of the UI reviewer [role] before its stage starts (docs/ARCHITECTURE.md
+     * §6 "Screenshots"): the reviewers share [ctx]'s working directory, so each attaches only from its own. A failure is
+     * logged and the stage runs anyway (factory_attach_screenshot then refuses what it cannot find there).
+     */
+    private suspend fun prepareScreenshotDir(runId: UUID, ctx: RunContext, role: String) {
+        try {
+            withContext(Dispatchers.IO) { dk.egernet.factory.agent.Screenshots.prepareDir(ctx.root, role) }
+        } catch (e: java.io.IOException) {
+            log.warn("Run {}: the screenshot directory of {} could not be prepared: {}", runId, role, e.message)
+        }
     }
 
     /**
@@ -5173,7 +5187,7 @@ class Orchestrator(
         |
         |${c.workspaceBlock}Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`, `${c.git} log ${c.baseRef}..HEAD` and by reading the code; run tests or
         |the app where that helps your review.
-        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c) + (if (reviewSandbox) reviewSandboxLine(c) else "") + pairNote(c, role, spec, reviewSandbox) else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
+        |${if (role in SCREENSHOT_ROLES) uiReviewNote(c, role) + (if (reviewSandbox) reviewSandboxLine(c, role) else "") + pairNote(c, role, spec, reviewSandbox) else ""}${projectFilesLine(c, sandboxNow = reviewSandbox)}
         |${c.releaseNote}${c.issueText}
         |<spec>
         |$spec
@@ -5188,11 +5202,13 @@ class Orchestrator(
     }
 
     /** For the ux and ui-design reviewers: where to start, and the port that is never theirs (docs/ARCHITECTURE.md §6 "Screenshots"). */
-    private fun uiReviewNote(c: RunContext) =
+    private fun uiReviewNote(c: RunContext, role: String) =
         "If the change touches a UI, run the app and attach screenshots as your role instructions say (read " +
             "`${c.memberDir?.let { "$it/" }.orEmpty()}.agern/preview.md` " +
             "first if the repository has one). Agern itself listens on port ${cfg.port} on this host: never start anything on " +
-            "that port, never stop or call that server, and never use a production service.\n"
+            "that port, never stop or call that server, and never use a production service. Save your screenshots in " +
+            "`${dk.egernet.factory.agent.Screenshots.hostDir(role)}/` (yours alone, emptied when your stage starts; the other " +
+            "reviewers share your working directory) and attach them from there.\n"
 
     /**
      * For the ux and ui-design reviewers: what to do about before/after pairs (docs/ARCHITECTURE.md §6 "Screenshots").
@@ -5239,11 +5255,13 @@ class Orchestrator(
     }
 
     /** For the ux and ui-design reviewers of a run with a review sandbox (docs/ARCHITECTURE.md §5 "Review sandbox"). */
-    private fun reviewSandboxLine(c: RunContext) =
+    private fun reviewSandboxLine(c: RunContext, role: String) =
         "Review sandbox: this run has a read-only review sandbox (image `${c.sandbox?.image}`), shared with the other UI reviewer of " +
             "this round. Start the app there with `factory_sandbox_exec` instead of on the host (see \"Review sandbox\" in your role " +
             "instructions and `factory_sandbox_info`); follow the spec's Verification section if it has one. If the sandbox is busy or " +
-            "cannot be created, review on the host as usual.\n"
+            "cannot be created, review on the host as usual. In the review sandbox capture to " +
+            "`${dk.egernet.factory.sandbox.SandboxManager.REVIEW_OUTPUT}/$role/` (create it with `mkdir -p`), which is " +
+            "`${dk.egernet.factory.agent.Screenshots.reviewDir(role)}/` on the host.\n"
 
     /** [extra]: one more line after the fix rounds (an update round's). */
     private fun approvalPrompt(

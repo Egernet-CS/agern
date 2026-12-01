@@ -113,13 +113,14 @@ Behaviour
         and then factory_sandbox_vm_exec (command "echo checked on the vm") and append "Sandbox VM deploy: <answer>" and
         "Sandbox VM exec: <answer>" to its result, each marked " (error)" when the tool answered with an error (it does
         not trigger "fake:sandbox")
-    - "fake:screenshots" makes the ux and ui-design reviewers, before answering, write a small PNG into their working
-        directory, attach it through the MCP tool factory_attach_screenshot with the caption
+    - "fake:screenshots" makes the ux and ui-design reviewers, before answering, write a small PNG into their own
+        screenshot directory .agern-run/screenshots/<role>/, attach it by its bare file name through the MCP tool factory_attach_screenshot with the caption
         "Fake <role> screenshot (<build | fix round N>)", delete the file and append "Attached 1 screenshot." (or the
         tool's error text) to their summary; other roles ignore it
     - "fake:pair" makes the ux reviewer attach a before/after pair with pair id "fake-pair" and the caption
-        "Fake run page, 1280×800, dark theme": in its first round (no "Before/after pairs of earlier rounds" in its prompt)
-        a before (an amber PNG) and an after (a blue PNG), in later rounds only the after; it appends
+        "Fake run page, 1280×800, dark theme" (written into .agern-run/screenshots/ux/, attached by bare file name): in
+        its first round (no "Before/after pairs of earlier rounds" in its prompt) a before (an amber PNG) and an after (a
+        blue PNG), in later rounds only the after; it appends
         "Attached pair fake-pair." (or the tool's error text) to its summary
     - "fake:norepro" makes the ux reviewer attach nothing as a pair and append "Could not reproduce the state on the
         base: the base version did not start (tried: npm ci && npm run dev on the archived base)." to its summary
@@ -434,13 +435,22 @@ def tiny_png(width=4, height=3, rgb=(0x2B, 0x6C, 0xB0)):
             chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def screenshot_dir():
+    """The reviewer's own screenshot directory (Agern creates it at stage start; created here too, just in case)."""
+    d = os.path.join(".agern-run", "screenshots", role)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def attach_fake_screenshot(prompt):
     """fake:screenshots: one screenshot through factory_attach_screenshot; returns the line for the summary."""
     m = re.search(r"after fix round (\d+)", prompt)
     when = "fix round %s" % m.group(1) if m else "build"
     name = "agern-fake-screenshot-%s.png" % role
+    path = None
     try:
-        with open(name, "wb") as f:
+        path = os.path.join(screenshot_dir(), name)
+        with open(path, "wb") as f:
             f.write(tiny_png())
         mcp_call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "0"}}, 1)
         text, is_error = mcp_tool_roundtrip("factory_attach_screenshot",
@@ -449,7 +459,8 @@ def attach_fake_screenshot(prompt):
         text, is_error = "Screenshot failed: %s" % e, True
     finally:
         try:
-            os.remove(name)
+            if path:
+                os.remove(path)
         except OSError:
             pass
     return text if is_error else "Attached 1 screenshot."
@@ -465,14 +476,15 @@ def attach_fake_pair(prompt):
         mcp_call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "0"}}, 1)
         for i, (side, rgb) in enumerate(sides):
             name = "agern-fake-pair-%s.png" % side
-            with open(name, "wb") as f:
+            path = os.path.join(screenshot_dir(), name)
+            with open(path, "wb") as f:
                 f.write(tiny_png(16, 10, rgb))
             try:
                 text, is_error = mcp_tool_roundtrip("factory_attach_screenshot",
                                                     {"path": name, "caption": caption, "pair": "fake-pair", "side": side}, 2 + i)
             finally:
                 try:
-                    os.remove(name)
+                    os.remove(path)
                 except OSError:
                     pass
             if is_error:

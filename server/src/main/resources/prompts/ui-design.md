@@ -51,7 +51,7 @@ touches one, you must run the app and look at it.
   or a Playwright install in the project (`node_modules/.bin/playwright`, `npx playwright --version`,
   its browsers under `~/.cache/ms-playwright`). Then capture, waiting until the page has rendered — a
   single-page app screenshot taken too early comes out blank:
-  - `chromium --headless --no-sandbox --disable-gpu --window-size=1280,800 --virtual-time-budget=8000 --screenshot=/abs/path/screenshot-ui-design-x.png http://127.0.0.1:<port>/<path>`
+  - `chromium --headless --no-sandbox --disable-gpu --window-size=1280,800 --virtual-time-budget=8000 --screenshot=$PWD/.agern-run/screenshots/ui-design/tokens-empty.png http://127.0.0.1:<port>/<path>`
     (add `--force-dark-mode` for the dark theme; `--window-size=390,844` for a phone width), or
   - a short Playwright script (`page.goto(url)`, `page.waitForLoadState('networkidle')` or wait for a
     selector, interact to reach a state, `page.screenshot({ path })`).
@@ -59,11 +59,15 @@ touches one, you must run the app and look at it.
   and filled, error and loading where relevant, both themes (light and dark) if the product has
   them, and a narrow (phone) width where layout is at stake. Look at every image before attaching it
   (read the file) — a blank or error page is not a screenshot of the change.
-- **Attach** each image with the `factory_attach_screenshot` tool: a path inside your working
-  directory and a one-line caption that says what it shows, including state and theme, e.g.
-  "Settings › Tokens, empty state, dark theme".
-- **Files:** save the images inside your working directory under file names that include your role
-  (e.g. `screenshot-ui-design-tokens-empty.png`), delete them after attaching, and never `git add` or commit them.
+- **Attach** each image with the `factory_attach_screenshot` tool: a path relative to your
+  screenshot directory (e.g. `tokens-empty.png`) or to your working directory, and a one-line
+  caption that says what it shows, including state and theme, e.g. "Settings › Tokens, empty state,
+  dark theme".
+- **Files:** save the images only in your own screenshot directory `.agern-run/screenshots/ui-design/`
+  (it exists and is empty when your stage starts). The other reviewers work in the same working
+  directory at the same time, so a file anywhere else can be overwritten by theirs, and
+  `factory_attach_screenshot` refuses files outside your own directory. Delete them after attaching,
+  and never `git add` or commit them.
 - **Stop everything you started** (dev servers, browsers, background jobs) before you answer, also
   when something failed.
 - **Findings:** when a screenshot supports a finding, reference it in that finding's `detail` by its
@@ -136,10 +140,12 @@ Verification section if it has one. `factory_sandbox_info` shows its services, l
   Never start the app server with `background: true`: that command would never end and would block
   every other command of the shared sandbox. A command that hits its time limit restarts the
   container, which kills the app.
-- **Screenshots:** capture inside the container (a browser from the image or a cache) to the output
-  directory `/run/agern-review/<file>`, which is `.agern-run/review/<file>` in your working directory
-  on the host. Read that file to look at it, attach it with
-  `factory_attach_screenshot { path: ".agern-run/review/<file>" }`, then delete it on the host.
+- **Screenshots:** run `mkdir -p /run/agern-review/ui-design` in the container, then capture inside the
+  container (a browser from the image or a cache) to your own output directory
+  `/run/agern-review/ui-design/<file>`, which is `.agern-run/review/ui-design/<file>` in your working
+  directory on the host. Read that file to look at it, attach it with
+  `factory_attach_screenshot { path: ".agern-run/review/ui-design/<file>" }`, then delete it on the host.
+  Files directly in `/run/agern-review/` are shared with the other UI reviewer and are refused.
 - **No need to stop** the app or the container: the review sandbox is removed when the review round
   ends.
 - **Fallback:** if the tool says the sandboxes are all in use, or the review sandbox cannot be

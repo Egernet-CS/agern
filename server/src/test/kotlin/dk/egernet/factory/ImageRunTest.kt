@@ -129,7 +129,7 @@ class ImageRunTest {
     }
 
     @Test
-    fun `a run without selected images or tool calls has unchanged prompts and no agern-run directory`() {
+    fun `a run without selected images or tool calls has unchanged prompts and no images directory`() {
         val w = world()
         val seen = Seen()
         script(w, seen)
@@ -138,7 +138,10 @@ class ImageRunTest {
         assertTrue(seen.prompts.values.none { "<images>" in it })
         assertTrue("</issue_body>\n\nYour working directory is a checkout" in seen.prompts.getValue("spec-writer:0"))
         assertTrue("</issue_body>\n\n<spec>" in seen.prompts.getValue("builder:0"))
-        assertFalse(Files.exists(seen.workDir.single().resolve(".agern-run")))
+        // No image handover. `.agern-run/` itself exists since #167: the UI reviewers' screenshot directories live there.
+        val runDir = seen.workDir.single().resolve(".agern-run")
+        assertFalse(Files.exists(runDir.resolve("images")))
+        assertEquals(setOf(".gitignore", "screenshots"), Files.list(runDir).use { l -> l.map { it.fileName.toString() }.toList().toSet() })
         val dto = w.services.runs.toDto(w.services.runs.get(runId)!!)
         assertTrue(dto.stages.all { it.images.isEmpty() })
         val builderSession = UUID.fromString(dto.stages.first { it.role == "builder" }.sessionId)

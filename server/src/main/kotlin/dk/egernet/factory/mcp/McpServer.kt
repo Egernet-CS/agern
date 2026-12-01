@@ -171,12 +171,15 @@ class McpServer(
                 Triple("waitSeconds", "integer", "Optional: wait at most this long (0: answer at once); default: until the command ends"))),
         Tool("factory_attach_screenshot", "Attach a screenshot of the running app to your review stage, so the people following " +
             "the run see what was built (on the run page; the pull request gets a note listing the captions). Only for the ux " +
-            "and ui-design reviewers. The file must be a PNG, JPEG, GIF or WebP image inside your working directory; it is " +
+            "and ui-design reviewers. The file must be a PNG, JPEG, GIF or WebP image in your own screenshot directory, " +
+            "`.agern-run/screenshots/<role>/` (in the review sandbox `/run/agern-review/<role>/`, which is " +
+            "`.agern-run/review/<role>/`), where <role> is ux or ui-design; the reviewers share the working directory, so files " +
+            "elsewhere are refused. It is " +
             "copied and left as it is (delete it yourself afterwards, never commit it). The caption is one line saying what " +
             "the screenshot shows, including state and theme. A before/after pair shows the same screen in the same state " +
             "(same viewport, theme and data) on the base commit (`before`) and on this branch (`after`): give both images the " +
             "same `pair` id and caption, and attach the before first. Without pair and side it is a plain screenshot.",
-            schema(Triple("path", "string", "Image file, relative to your working directory (or absolute, inside it)"),
+            schema(Triple("path", "string", "Image file, relative to your screenshot directory or your working directory (or absolute)"),
                 Triple("caption", "string", "What the screenshot shows, e.g. 'Settings › Tokens, empty state, dark theme' (at most 200 characters)"),
                 Triple("pair", "string", "Optional, with side: the pair id, e.g. 'run-page-long-chat' (1–40 lowercase letters, digits and hyphens)"),
                 Triple("side", "string", "Optional, with pair: 'before' (the base commit, attach it first) or 'after' (this branch)"),

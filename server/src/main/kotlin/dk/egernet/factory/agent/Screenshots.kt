@@ -10,6 +10,9 @@ import dk.egernet.factory.db.ScreenshotInsertResult
 import dk.egernet.factory.db.ScreenshotStore
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.forbidden
+import dk.egernet.factory.images.ImageService
+import dk.egernet.factory.images.SafeFiles
+import dk.egernet.factory.sandbox.SandboxManager
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,13 +77,42 @@ class Screenshots(
             else -> "bin"
         }
 
+        /** The directory below `.agern-run/` that holds each UI reviewer's own screenshot directory. */
+        const val DIR = "screenshots"
+
+        /** The screenshot directory of [role], relative to the agents' working directory (the run directory). */
+        fun hostDir(role: String) = "${ImageService.RUN_DIR}/$DIR/$role"
+
+        /** The review sandbox output directory of [role], relative to the working directory (`/run/agern-review/<role>` inside). */
+        fun reviewDir(role: String) = "${SandboxManager.REVIEW_OUTPUT_HOST}/$role"
+
+        /**
+         * Empties and recreates `<root>/.agern-run/screenshots/<role>/` before a stage of [role] starts, so that the
+         * reviewer starts with its own empty directory (docs/ARCHITECTURE.md §6 "Screenshots"). Touches nothing else and
+         * never follows a symlink: [dk.egernet.factory.images.UnsafeDirectoryException] when `.agern-run` or a segment
+         * below it is not a plain directory. Blocking.
+         */
+        fun prepareDir(root: Path, role: String): Path {
+            ImageService.ensureRunDir(root)
+            val dir = SafeFiles.plainDirectories(root, ImageService.RUN_DIR, DIR, role)
+            SafeFiles.deleteTree(dir)
+            return SafeFiles.plainDirectories(root, ImageService.RUN_DIR, DIR, role)
+        }
+
+        /** The refusal for a file inside the working directory but outside the caller's own screenshot directories. */
+        fun notOwnDirMessage(role: String) =
+            "Save the screenshot in your own screenshot directory ${hostDir(role)}/ (in the review sandbox: " +
+                "${SandboxManager.REVIEW_OUTPUT}/$role/, which is ${reviewDir(role)}/) and attach it from there. The reviewers " +
+                "share the working directory, so a file elsewhere may be another reviewer's."
+
         private fun refused() = forbidden("Only the ux and ui-design reviewers can attach screenshots")
         private fun outside() = badRequest("path must be a file inside your working directory")
         private fun tooLarge(msg: String) = ApiException(HttpStatusCode.PayloadTooLarge, "screenshot_too_large", msg)
     }
 
     /**
-     * Attaches the image at [path] (relative to the run worktree, or absolute) with [caption] to the stage the agent
+     * Attaches the image at [path] (relative to the caller's screenshot directory or to the run directory, or absolute;
+     * it must lie in the caller's own screenshot directory, see [read]) with [caption] to the stage the agent
      * session [sessionId] runs in. [runId] and [repo] come from the grant, [owner] is the grant's owner. Returns the
      * tool's answer; the source file is left untouched. [pair] and [side] (both or neither) make it one side of a
      * before/after pair (docs/ARCHITECTURE.md §6 "Screenshots"); where it was taken comes from [refs], never from the agent.
@@ -107,7 +139,7 @@ class Screenshots(
             throw badRequest("pair must be 1–40 characters: lowercase letters, digits and hyphens, starting with a letter or digit")
         }
 
-        val bytes = withContext(Dispatchers.IO) { read(workspaces.runDir(owner.username, run.repo, run.id), given) }
+        val bytes = withContext(Dispatchers.IO) { read(workspaces.runDir(owner.username, run.repo, run.id), stage.role, given) }
         val type = Sniff.mediaType(bytes)
         val dims = if (type in INLINE_IMAGE_TYPES) Sniff.dimensions(type, bytes) else null
         if (dims == null) throw ApiException(HttpStatusCode.UnsupportedMediaType, "unsupported_type", "Only PNG, JPEG, GIF or WebP images are accepted")
@@ -154,16 +186,23 @@ class Screenshots(
     }
 
     /**
-     * The bytes of [given], which must resolve (symlinks followed) to a regular file inside [worktree]. The size is
-     * checked before reading, and never more than the limit + 1 bytes are read. Blocking.
+     * The bytes of [given] for a reviewer of [role] working in [worktree] (the run directory). A relative path is
+     * resolved against the role's screenshot directory first ([hostDir]) and, when nothing exists there, against
+     * [worktree]; an absolute path is taken as given. The file's real path (symlinks followed) must be a regular file
+     * inside the real [worktree], else "path must be a file inside your working directory", and inside the role's own
+     * [hostDir] or [reviewDir], else [notOwnDirMessage]: the reviewers share the working directory, so a file elsewhere
+     * may be another reviewer's. The size is checked before reading, and never more than the limit + 1 bytes are read.
+     * Blocking.
      */
-    private fun read(worktree: Path, given: String): ByteArray {
+    private fun read(worktree: Path, role: String, given: String): ByteArray {
         val root = runCatching { worktree.toRealPath() }.getOrElse { throw outside() }
-        val candidate = try {
-            Paths.get(given).let { if (it.isAbsolute) it else root.resolve(it) }
+        val candidates = try {
+            val p = Paths.get(given)
+            if (p.isAbsolute) listOf(p) else listOf(root.resolve(hostDir(role)).resolve(p), root.resolve(p))
         } catch (e: InvalidPathException) {
             throw outside()
         }
+        val candidate = candidates.firstOrNull { Files.exists(it, LinkOption.NOFOLLOW_LINKS) } ?: candidates.last()
         val real = try {
             candidate.toRealPath()
         } catch (e: NoSuchFileException) {
@@ -172,6 +211,8 @@ class Screenshots(
             throw outside()
         }
         if (!real.startsWith(root) || !Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) throw outside()
+        val own = listOf(hostDir(role), reviewDir(role)).map { root.resolve(it).normalize() }
+        if (own.none { real.startsWith(it) }) throw badRequest(notOwnDirMessage(role))
         val limit = cfg.screenshotMaxBytes
         val tooLarge = "The image is larger than ${Attachments.humanSize(limit)}"
         if (Files.size(real) > limit) throw tooLarge(tooLarge)
