@@ -883,6 +883,19 @@ class RunStore(private val db: Db) {
         repo, issueNumber, exceptRunId, targetRepo,
     ) { it.getInt("pr_number") }
 
+    /** A pull request of a release's issue run that did not merge (see [unmergedReleasePulls]). */
+    data class ReleasePull(val runId: UUID, val issueNumber: Int, val targetRepo: String?, val prNumber: Int, val branch: String?)
+
+    /**
+     * Pull requests of a release's issue runs that did not end as `merged` (their pull requests may still be open);
+     * closed at release cleanup (docs/ARCHITECTURE.md §6 "Releasing").
+     */
+    fun unmergedReleasePulls(releaseId: UUID): List<ReleasePull> = db.query(
+        """SELECT id, issue_number, target_repo, pr_number, branch FROM runs
+           WHERE release_id = ? AND kind = 'issue' AND pr_number IS NOT NULL AND status <> 'merged' ORDER BY created_at""",
+        releaseId,
+    ) { ReleasePull(it.uuid("id"), it.getInt("issue_number"), it.getString("target_repo"), it.getInt("pr_number"), it.getString("branch")) }
+
     fun activeRunsByIssue(repo: String): Map<Int, UUID> = db.query(
         "SELECT issue_number, id FROM runs WHERE repo = ? AND kind = 'issue' AND status IN ('queued','spec','building','reviewing','approving','waiting_for_checks','needs_human')",
         repo,

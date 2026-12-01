@@ -791,6 +791,94 @@ class ReleaseApprovalTest {
         assertEquals(ReleaseStatus.RELEASED, runBlocking { s2.releases.approve(alice, r1.id) }.status)
     }
 
+    // ------------------------------------------------------------ leftover pull requests of the release's runs
+
+    /**
+     * A failed run of issue [issue] in release [r] with an open pull request from [branch] into the release branch, as a
+     * run that was later started over leaves it (docs/ARCHITECTURE.md §6 "Releasing").
+     */
+    private fun leftoverRun(r: ReleaseRecord, issue: Int, branch: String): Pair<UUID, Int> {
+        val run = s.runs.createIfNoActive(
+            "demo-app", issue, "Leftover", "feature", 3, alice.id, null, releaseId = r.id, baseBranch = "release/${r.name}",
+        )!!
+        val pr = gh.client("fake-alice").createPull("test-org", "demo-app", branch, "release/${r.name}", "Leftover", "body")
+        s.runs.setBranch(run.id, branch)
+        s.runs.setPr(run.id, pr.number, pr.htmlUrl)
+        s.runs.setStatus(run.id, RunStatus.FAILED, "ux failed: Agent exited with code 143 without a result")
+        return run.id to pr.number
+    }
+
+    @Test
+    fun `releasing closes the open pull requests of the release's unmerged runs before deleting the branch`() {
+        val r = readyRelease("lo", "Shipped later")
+        val issue = r.issues.single()
+        val (_, old) = leftoverRun(r, issue.number, "factory/release-lo/issue-${issue.number}-old")
+        assertEquals("release/lo", gh.pullMeta[old]!!.base)
+
+        assertEquals(ReleaseStatus.RELEASED, approve(r.id).status)
+        val done = awaitRelease(r.id, "cleaned up") { !it.cleanupPending }
+        assertNull(done.notice)
+        assertEquals("closed", gh.pullMeta[old]!!.state)
+        assertFalse(gh.pullMeta[old]!!.merged)
+        val expected = "**Agern:** closed. Issue #${issue.number} was released in release `lo` (pull request ${r.prUrl}) through pull " +
+            "request ${issue.prUrl}, which replaced this one."
+        assertEquals(listOf(expected), comments(old))
+        val actions = gh.actions.toList()
+        assertTrue(actions.indexOf("close-pr demo-app #$old") in 0 until actions.indexOf("delete-branch demo-app release/lo"), actions.toString())
+        assertTrue(actions.none { it.startsWith("retarget-pr") }, actions.toString())
+        assertTrue(actions.none { it == "delete-branch demo-app factory/release-lo/issue-${issue.number}-old" }, actions.toString())
+        // The release's own issue pull request (merged) is left alone.
+        assertTrue(actions.none { it == "close-pr demo-app #${issue.prNumber}" }, actions.toString())
+
+        // Cleanup runs again after a restart while pending: no second comment.
+        s.db.update("UPDATE releases SET cleanup_pending = true WHERE id = ?", r.id)
+        s.releaseMerger.recoverAfterRestart()
+        awaitRelease(r.id, "cleaned up again") { !it.cleanupPending }
+        assertEquals(1, comments(old).size)
+        assertEquals(1, gh.actions.count { it == "close-pr demo-app #$old" })
+    }
+
+    @Test
+    fun `a leftover pull request that cannot be closed is in the notice and the branch is still deleted`() {
+        val r = readyRelease("lf", "Ships anyway")
+        val (_, old) = leftoverRun(r, gh.addIssue("demo-app", "Not in the release", "body").number, "factory/release-lf/issue-x-old")
+        gh.closePullFailure = 502
+        assertEquals(ReleaseStatus.RELEASED, approve(r.id).status)
+        val done = awaitRelease(r.id, "cleaned up") { !it.cleanupPending }
+        assertEquals(ReleaseStatus.RELEASED, done.status)
+        assertTrue(done.notice!!.startsWith("Released, but could not close pull request #$old: "), done.notice)
+        assertTrue("delete-branch demo-app release/lf" in gh.actions)
+
+        // Once GitHub answers again, a second cleanup closes it, with the text for an issue the release did not ship.
+        gh.closePullFailure = null
+        s.db.update("UPDATE releases SET cleanup_pending = true WHERE id = ?", r.id)
+        s.releaseMerger.recoverAfterRestart()
+        val again = awaitRelease(r.id, "cleaned up again") { !it.cleanupPending }
+        assertNull(again.notice)
+        assertEquals("closed", gh.pullMeta[old]!!.state)
+        val texts = comments(old)
+        assertEquals(
+            "**Agern:** closed. Release `lf` was released (pull request ${r.prUrl}) without this pull request, and its base " +
+                "branch `release/lf` is deleted. The branch `factory/release-lf/issue-x-old` is kept.",
+            texts.last(),
+        )
+        // The failed attempt commented before closing failed; the retry comments again only because the pull request stayed open.
+        assertEquals(2, texts.size)
+    }
+
+    @Test
+    fun `the fake retargets open pull requests when the head branch of a merged pull request is deleted, as GitHub does`() {
+        val c = gh.client("fake-alice")
+        c.createBranch("test-org", "demo-app", "release/rt", "sha-main")
+        val release = c.createPull("test-org", "demo-app", "release/rt", "main", "Release rt", "")
+        val leftover = c.createPull("test-org", "demo-app", "factory/old", "release/rt", "Old", "")
+        gh.mergeOnGitHub(release.number)
+        c.deleteBranch("test-org", "demo-app", "release/rt")
+        assertEquals("main", gh.pullMeta[leftover.number]!!.base)
+        assertEquals("open", gh.pullMeta[leftover.number]!!.state)
+        assertTrue("retarget-pr demo-app #${leftover.number} -> main" in gh.actions, gh.actions.toString())
+    }
+
     // ------------------------------------------------------------ HTTP helpers
 
     private fun json(r: String) = AppJson.parseToJsonElement(r)
