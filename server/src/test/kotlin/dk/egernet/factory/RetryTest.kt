@@ -59,6 +59,8 @@ class RetryTest {
     /** What each builder saw: its prompt and `git log --format=%s` of its worktree when it started. */
     private val builderPrompts = CopyOnWriteArrayList<String>()
     private val builderLogs = CopyOnWriteArrayList<List<String>>()
+    /** Issues whose first approver exits with an error, so the run fails after its pull request was opened. */
+    private val failApprover = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     /** Stdin messages the hanging builder picked up after its task (the time-limit warning). */
     private val warnings = CopyOnWriteArrayList<String>()
 
@@ -90,7 +92,16 @@ class RetryTest {
                         }
                     }
                 }
-                "approver" -> { p.init(); p.result(null, buildJsonObject { put("verdict", "APPROVE"); put("summary", "ok") }); p.exit(0) }
+                "approver" -> {
+                    p.init()
+                    val n = Regex("issue #(\\d+) in").find(p.spec.prompt ?: "")?.groupValues?.get(1)?.toInt()
+                    if (n != null && failApprover.remove(n)) {
+                        p.result("Agent exited with code 143", isError = true)
+                        p.exit(143)
+                    } else {
+                        p.result(null, buildJsonObject { put("verdict", "APPROVE"); put("summary", "ok") }); p.exit(0)
+                    }
+                }
                 else -> {
                     p.init()
                     p.result(null, buildJsonObject { put("verdict", "PASS"); put("summary", "ok"); put("findings", buildJsonArray { }) })
@@ -444,5 +455,96 @@ class RetryTest {
         assertNotEquals(held.runId, newRun.id)
         assertNull(newRun.continuesRunId)
         assertEquals(2, launched("spec-writer"))
+    }
+
+    /** A run of a new issue that fails at its approver, after its pull request was opened. */
+    private fun failedWithPull(title: String): dk.egernet.factory.db.RunRecord {
+        val n = issue(title)
+        failApprover += n
+        val failed = await(start(n).id)
+        assertEquals(RunStatus.FAILED, failed.status, failed.error)
+        assertNotNull(failed.prNumber)
+        assertEquals("open", world.github.pullMeta[failed.prNumber!!]!!.state)
+        return failed
+    }
+
+    @Test
+    fun `a continuing run closes the pull request of the run it continues`() {
+        val failed = failedWithPull("Replace my pull request")
+        val old = failed.prNumber!!
+        val next = retry(failed.id, RetryMode.CONTINUE)
+        val done = await(UUID.fromString(next.id))
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        val pr = done.prNumber!!
+        assertNotEquals(old, pr)
+        val body = world.github.pullBodies[pr]!!
+        assertTrue(body.contains("Its commits are part of this pull request. This pull request replaces #$old."), body)
+        assertFalse(body.contains("Earlier runs of this issue left"), body)
+        // The earlier pull request: commented, then closed; its branch and run record stay.
+        assertEquals("closed", world.github.pullMeta[old]!!.state)
+        assertFalse(world.github.pullMeta[old]!!.merged)
+        val comment = "**Agern:** closed. Run `${done.id}` continues run `${failed.id}` from this branch; its pull request " +
+            "${done.prUrl} contains these commits and replaces this one. The branch `${failed.branch}` is kept."
+        val comments = world.github.repos["demo-app"]!!.comments[old].orEmpty().mapNotNull { it.body }
+        assertEquals(listOf(comment), comments)
+        val actions = world.github.actions.toList()
+        assertTrue(actions.indexOf("comment demo-app#$old ${comment.lineSequence().first()}") < actions.indexOf("close-pr demo-app #$old"), actions.toString())
+        assertTrue(actions.none { it == "delete-branch demo-app ${failed.branch}" }, actions.toString())
+        val after = s.runs.get(failed.id)!!
+        assertEquals(RunStatus.FAILED, after.status)
+        assertEquals(old, after.prNumber)
+        assertEquals(failed.prUrl, after.prUrl)
+        // The issue hears which pull request was replaced.
+        val issueComments = world.github.repos["demo-app"]!!.comments[failed.issueNumber].orEmpty().mapNotNull { it.body }
+        assertTrue(issueComments.any { it.contains("${done.prUrl} is open; reviews are running. It replaces #$old, which Agern closed.") }, issueComments.toString())
+    }
+
+    @Test
+    fun `a continuing run that cannot close the earlier pull request still merges`() {
+        val failed = failedWithPull("Cannot close it")
+        val old = failed.prNumber!!
+        world.github.closePullFailure = 502
+        val done = await(UUID.fromString(retry(failed.id, RetryMode.CONTINUE).id))
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals("open", world.github.pullMeta[old]!!.state)
+        assertTrue(world.github.pullBodies[done.prNumber!!]!!.contains("This pull request replaces #$old."))
+        val issueComments = world.github.repos["demo-app"]!!.comments[failed.issueNumber].orEmpty().mapNotNull { it.body }
+        assertTrue(issueComments.none { it.contains("which Agern closed") }, issueComments.toString())
+    }
+
+    @Test
+    fun `a run that starts over leaves the earlier pull request open and lists it`() {
+        val failed = failedWithPull("Start over, keep it open")
+        val old = failed.prNumber!!
+        val done = await(UUID.fromString(retry(failed.id, RetryMode.START_OVER).id))
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals("open", world.github.pullMeta[old]!!.state)
+        assertTrue(world.github.actions.none { it.startsWith("close-pr") }, world.github.actions.toString())
+        val body = world.github.pullBodies[done.prNumber!!]!!
+        assertTrue(body.contains("Earlier runs of this issue left #$old open"), body)
+        assertFalse(body.contains("replaces"), body)
+    }
+
+    @Test
+    fun `a failed release issue's pull request targets the release branch and is closed when a continuation opens its own`() {
+        val a = issue("Release failing approver")
+        failApprover += a
+        val r = release("3.3", listOf(a))
+        runBlocking { s.releases.start(alice, r.id) }
+        val ready = awaitRelease(r.id) { it.status == ReleaseStatus.READY }
+        assertEquals(ReleaseIssueState.HELD, ready.issue(a).state)
+        val held = s.runs.get(ready.issue(a).runId!!)!!
+        assertEquals(RunStatus.FAILED, held.status)
+        val old = held.prNumber!!
+        assertEquals("release/3.3", world.github.pullMeta[old]!!.base)
+
+        runBlocking { s.releases.retry(alice, r.id, a, RetryMode.CONTINUE) }
+        val done = awaitRelease(r.id) { it.status == ReleaseStatus.READY && it.issue(a).state == ReleaseIssueState.MERGED }
+        val newRun = s.runs.get(done.issue(a).runId!!)!!
+        assertEquals(held.id, newRun.continuesRunId)
+        assertEquals("release/3.3", world.github.pullMeta[newRun.prNumber!!]!!.base)
+        assertEquals("closed", world.github.pullMeta[old]!!.state)
+        val comments = world.github.repos["demo-app"]!!.comments[old].orEmpty().mapNotNull { it.body }
+        assertTrue(comments.single().startsWith("**Agern:** closed. Run `${newRun.id}` continues run `${held.id}`"), comments.toString())
     }
 }
