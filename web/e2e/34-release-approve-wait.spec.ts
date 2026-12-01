@@ -133,9 +133,23 @@ test('a required check that fails withdraws the approval, and nothing can releas
   const confirm = page.getByRole('dialog', { name: `Release ${name}?` });
   await confirm.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(confirm).toBeHidden();
+  // A frame callback may run before React has rendered the answer: focus must not depend on that order (issue #164).
+  await page.evaluate(() => {
+    const w = window as unknown as { __raf?: typeof requestAnimationFrame };
+    w.__raf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb) => {
+      queueMicrotask(() => cb(performance.now()));
+      return 0;
+    };
+  });
   await section.getByRole('button', { name: 'Withdraw approval' }).click();
   await expect(status).toHaveText('Waiting for checks (0 of 1 passed).');
   await expect(section.getByRole('button', { name: 'Approve and release' })).toBeFocused();
+  await page.evaluate(() => {
+    const w = window as unknown as { __raf?: typeof requestAnimationFrame };
+    if (w.__raf) window.requestAnimationFrame = w.__raf;
+    delete w.__raf;
+  });
   await expect(page.getByRole('region', { name: 'Approval history' })).toContainText('Approval withdrawn by alice.');
   await section.getByRole('button', { name: 'Approve and release' }).click();
   await confirm.getByRole('button', { name: 'Approve', exact: true }).click();
