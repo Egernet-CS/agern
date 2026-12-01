@@ -301,7 +301,11 @@ class FakeGitHub(private val org: String) : GitHub {
      * Checks set with [setStatus], [setCheckRun] or [setWorkflowRun] take precedence. `"conflict": true` makes pull
      * requests with that head conflict, exactly like an entry of [conflicting], while the file says so. `"pull": "merged"`
      * (optionally with `"mergedBy": "carol"`) or `"pull": "closed"` merges or closes an open pull request with that head on
-     * its next read, as a person on GitHub would ([mergeOnGitHub], [closePull]).
+     * its next read, as a person on GitHub would ([mergeOnGitHub], [closePull]). In the file of the default branch
+     * (`<repo>/main.json`), `"tags": {"v1.0": "sha-elsewhere"}` makes tags exist while the file lists them and no tag of
+     * that name was created in memory ([tags]): a value `@<branch>` is `sha-<branch>-<commits on that branch>`, the fake's
+     * merge commit right after a merge into that branch (so `"@main"` is a tag already at the release's merge commit);
+     * any other value is the commit itself.
      */
     @Volatile var checksDir: java.nio.file.Path? = null
 
@@ -313,6 +317,8 @@ class FakeGitHub(private val org: String) : GitHub {
         val pull: String? = null, val mergedBy: String? = null,
         /** In the file of a base branch: GitHub's rules for merging into it ([rules]). */
         val rules: RulesFile? = null,
+        /** In the file of the default branch: tags that exist, by name → commit or `@<branch>` ([checksDir]). */
+        val tags: Map<String, String> = emptyMap(),
     )
 
     @kotlinx.serialization.Serializable
@@ -327,6 +333,28 @@ class FakeGitHub(private val org: String) : GitHub {
         val f = dir.resolve(repo).resolve("$branch.json")
         if (!java.nio.file.Files.isRegularFile(f)) return null
         return runCatching { dk.egernet.factory.AppJson.decodeFromString(ChecksFile.serializer(), java.nio.file.Files.readString(f)) }.getOrNull()
+    }
+
+    /** Tags by `"<repo>:<tag>"` → the commit they point at ([Client.tagCommit], [Client.createTag]). */
+    val tags = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** A GitHub release with the notes it was created with. */
+    data class FakeRelease(val release: GhRelease, val name: String, val body: String)
+    /** GitHub releases by `"<repo>:<tag>"` ([Client.releaseByTag], [Client.createRelease]). */
+    val ghReleases = java.util.concurrent.ConcurrentHashMap<String, FakeRelease>()
+    /** Lets tests make creating a tag fail with this HTTP status (e.g. 502). */
+    @Volatile var createTagFailure: Int? = null
+    /** Lets tests make creating a GitHub release fail with this HTTP status (e.g. 502). */
+    @Volatile var createReleaseFailure: Int? = null
+
+    /**
+     * The commit [tag] points at in the checks file of [repo]'s default branch (`"tags": {"v1.0": "@main"}`), for an
+     * end-to-end test: `@<branch>` is the fake's merge commit right after a merge into that branch, anything else the sha.
+     */
+    private fun fileTag(repo: String, tag: String): String? {
+        val v = checksFile(repo, "main")?.tags?.get(tag) ?: return null
+        if (!v.startsWith("@")) return v
+        val branch = v.removePrefix("@")
+        return "sha-$branch-${commitList(repo, branch).size}"
     }
 
     /** As if a person ([by]) merged pull request [number] on GitHub (rebase), outside Agern. */
@@ -371,6 +399,7 @@ class FakeGitHub(private val org: String) : GitHub {
     override val isFake = true
     override fun cloneUrl(org: String, repo: String) = cloneUrls[repo] ?: "fake://$org/$repo"
     override fun blobUrl(org: String, repo: String, sha: String, path: String) = "https://github.com/$org/$repo/blob/$sha/$path?raw=true"
+    override fun tagUrl(org: String, repo: String, tag: String) = "https://github.com/$org/$repo/releases/tag/${GitHub.encodePath(tag)}"
 
     fun addRepo(
         name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null, isTemplate: Boolean = false,
@@ -783,6 +812,42 @@ class FakeGitHub(private val org: String) : GitHub {
             moveBranch(repo, branch, sha)
             actions += "branch $repo $branch"
             Unit
+        }
+
+        override fun tagCommit(org: String, repo: String, tag: String): String? = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            tags["$repo:$tag"] ?: fileTag(repo, tag)
+        }
+
+        override fun createTag(org: String, repo: String, tag: String, sha: String) = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            createTagFailure?.let { throw failure(it, "create tag", "GitHub create tag failed: $it") }
+            if (tags.containsKey("$repo:$tag") || fileTag(repo, tag) != null) throw GitHubException(422, "GitHub create tag failed: 422 Reference already exists")
+            tags["$repo:$tag"] = sha
+            actions += "tag $repo $tag $sha"
+            Unit
+        }
+
+        override fun releaseByTag(org: String, repo: String, tag: String): GhRelease? = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            ghReleases["$repo:$tag"]?.release
+        }
+
+        override fun createRelease(org: String, repo: String, tag: String, name: String, body: String): GhRelease = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            createReleaseFailure?.let { throw failure(it, "create release", "GitHub create release failed: $it") }
+            if (ghReleases.containsKey("$repo:$tag")) {
+                throw GitHubException(422, "GitHub create release failed: 422 Validation Failed", details = listOf("tag_name: already_exists"))
+            }
+            if (!tags.containsKey("$repo:$tag") && fileTag(repo, tag) == null) throw GitHubException(422, "GitHub create release failed: 422 Validation Failed")
+            val rel = GhRelease("https://github.com/$org/$repo/releases/tag/${GitHub.encodePath(tag)}")
+            ghReleases["$repo:$tag"] = FakeRelease(rel, name, body)
+            actions += "release $repo $tag"
+            rel
         }
 
         override fun getPull(org: String, repo: String, number: Int): GhPullInfo? = synchronized(this@FakeGitHub) {

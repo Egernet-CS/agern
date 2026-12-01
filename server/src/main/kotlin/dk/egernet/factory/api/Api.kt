@@ -922,9 +922,19 @@ private fun Route.runRoutes(s: Services) {
 private suspend fun Services.releaseDto(u: dk.egernet.factory.db.UserRecord, r: dk.egernet.factory.db.ReleaseRecord): dk.egernet.factory.ReleaseDto =
     withPolicy(r.toDto()).let { d -> if (d.repositories.isEmpty()) d else withContext(Dispatchers.IO) { d.forViewer { access.canSee(u, it) } } }
 
-/** [d] with its project's current merge policy (docs/ARCHITECTURE.md §6 "Merge policy"). */
-private suspend fun Services.withPolicy(d: dk.egernet.factory.ReleaseDto): dk.egernet.factory.ReleaseDto =
-    d.copy(mergePolicy = withContext(Dispatchers.IO) { projectSettings.get(d.repo).mergePolicy })
+/**
+ * [d] with its project's current merge policy (docs/ARCHITECTURE.md §6 "Merge policy"), the tag's web page and, for a
+ * release that is neither released nor cancelled, the tag the current settings would create (§6 "Tag and GitHub release").
+ */
+private suspend fun Services.withPolicy(d: dk.egernet.factory.ReleaseDto): dk.egernet.factory.ReleaseDto {
+    val settings = withContext(Dispatchers.IO) { projectSettings.get(d.repo) }
+    val finished = d.status == dk.egernet.factory.ReleaseStatus.RELEASED || d.status == dk.egernet.factory.ReleaseStatus.CANCELLED
+    return d.copy(
+        mergePolicy = settings.mergePolicy,
+        plannedTag = if (finished) null else dk.egernet.factory.FactoryService.plannedTag(settings, d.name),
+        tag = d.tag?.copy(url = github.tagUrl(cfg.githubOrg, d.repo, d.tag.name)),
+    )
+}
 
 private fun Route.releaseRoutes(s: Services) {
     get("/projects/{repo}/releases") {
@@ -1022,6 +1032,11 @@ private fun Route.releaseRoutes(s: Services) {
     post("/releases/{id}/check") {
         val u = call.requireUser(s)
         call.respond(s.releaseDto(u, s.releases.check(u, uuidParam("id"))))
+    }
+    // "Try again" on the tag and GitHub release of a released release (docs/ARCHITECTURE.md §6 "Tag and GitHub release").
+    post("/releases/{id}/tag") {
+        val u = call.requireUser(s)
+        call.respond(s.releaseDto(u, s.releases.retryTag(u, uuidParam("id"))))
     }
     post("/releases/{id}/sync") {
         val u = call.requireUser(s)
