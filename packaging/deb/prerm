@@ -1,6 +1,6 @@
 #!/bin/sh
 # prerm for the agern .deb (packaging/deb/prerm).
-# remove: stop and disable the service, the upgrade timer and the sandbox units (stopping
+# remove: stop and disable the service, the upgrade timer and path unit and the sandbox units (stopping
 # agern-sandbox.service stops every sandbox container; images and volumes stay on disk). upgrade: nothing — the server keeps
 # running on the old files until the new package's postinst restarts it.
 set -e
@@ -9,7 +9,7 @@ case "$1" in
     remove | deconfigure)
         if command -v systemctl >/dev/null 2>&1; then
             if [ -d /run/systemd/system ]; then
-                systemctl stop agern-upgrade.timer >/dev/null 2>&1 || true
+                systemctl stop agern-upgrade.timer agern-upgrade.path >/dev/null 2>&1 || true
                 if command -v deb-systemd-invoke >/dev/null 2>&1; then
                     deb-systemd-invoke stop agern.service >/dev/null 2>&1 || true
                 else
@@ -17,7 +17,7 @@ case "$1" in
                 fi
                 systemctl stop agern-sandbox-prune.timer agern-sandbox.socket agern-sandbox.service >/dev/null 2>&1 || true
             fi
-            systemctl disable agern.service agern-upgrade.timer agern-sandbox.socket agern-sandbox-prune.timer >/dev/null 2>&1 || true
+            systemctl disable agern.service agern-upgrade.timer agern-upgrade.path agern-sandbox.socket agern-sandbox-prune.timer >/dev/null 2>&1 || true
         fi
         ;;
     upgrade | failed-upgrade) ;;

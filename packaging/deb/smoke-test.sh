@@ -118,6 +118,7 @@ eq "/usr/bin/agern" "root:root 755" "$(stat_of /usr/bin/agern)"
 eq "/usr/share/agern/agern.jar" "root:root 644" "$(stat_of /usr/share/agern/agern.jar)"
 check "agern.service at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern.service
 check "agern-upgrade.timer at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.timer
+check "agern-upgrade.path at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.path
 for u in agern-sandbox.socket agern-sandbox.service agern-sandbox-prune.service agern-sandbox-prune.timer; do
     check "$u at /usr/lib/systemd/system" test -f "/usr/lib/systemd/system/$u"
 done
@@ -409,6 +410,8 @@ if [ "$SERVER" = 1 ]; then
     printf '%s' "$out" | grep -q 'postponing the upgrade' && pass "auto-upgrade postponed while busy" || fail "auto-upgrade postponed"
     eq "still on $LAST" "$LAST" "$(dpkg-query -W -f='${Version}' agern)"
     check "state file records the pending upgrade" grep -q "^pending_target=$NEXT2$" /var/cache/agern/auto-upgrade.state
+    upg=$(curl -fsS http://127.0.0.1:8080/api/internal/upgrade || true)
+    case $upg in *"\"availableVersion\":\"$NEXT2\""*) pass "the server knows the waiting upgrade" ;; *) fail "upgrade status after postponing: $upg" ;; esac
     sed -i 's/^AGERN_UPGRADE_MAX_WAIT_HOURS=.*/AGERN_UPGRADE_MAX_WAIT_HOURS=0/' /etc/agern/agern.env
     out=$(agern auto-upgrade run 2>&1) || true
     printf '%s\n' "$out"
@@ -424,6 +427,8 @@ if [ "$SERVER" = 1 ]; then
     eq "a newer release is installed once idle" "$NEXT3" "$(dpkg-query -W -f='${Version}' agern)"
     out=$(agern auto-upgrade run 2>&1) || true
     printf '%s' "$out" | grep -q 'up to date' && pass "auto-upgrade: up to date" || fail "auto-upgrade up to date ($out)"
+    upg=$(curl -fsS http://127.0.0.1:8080/api/internal/upgrade || true)
+    case $upg in *'"availableVersion":"'*) fail "upgrade status after up to date: $upg" ;; *'"runningVersion"'*) pass "the server no longer reports an available upgrade" ;; *) fail "upgrade status: $upg" ;; esac
     stop_server
     LAST=$NEXT3
 fi

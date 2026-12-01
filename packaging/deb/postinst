@@ -119,6 +119,11 @@ case "$1" in
                     invoke start agern-sandbox.socket agern-sandbox-prune.timer >/dev/null 2>&1 || true
                 fi
             fi
+            # Automatic upgrades on: the server may ask for an upgrade between the issues of a release
+            # through agern-upgrade.path (new in 0.1.2), so hosts that turned them on earlier get it too.
+            if systemd_running && systemctl is-enabled --quiet agern-upgrade.timer 2>/dev/null; then
+                systemctl enable --now agern-upgrade.path >/dev/null 2>&1 || true
+            fi
         fi
 
         if has_value FACTORY_DB_URL && has_value FACTORY_GITHUB_ORG; then
