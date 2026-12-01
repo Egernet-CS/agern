@@ -73,9 +73,10 @@ function SettingsForm({ repo, settings, onCancel, onSaved }: {
     setBusy(true);
     setErr(null);
     try {
-      // The endpoint replaces the whole settings object: the base branch goes along unchanged.
+      // The endpoint replaces the whole settings object: the base branch and the release tag settings go along unchanged.
       onSaved(
         await api.setProjectSettings(repo, {
+          ...settings,
           mergePolicy: policy,
           reviewers: splitList(reviewers),
           teamReviewers: splitList(teams),

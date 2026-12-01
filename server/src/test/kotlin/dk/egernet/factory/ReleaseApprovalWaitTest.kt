@@ -133,7 +133,7 @@ class ReleaseApprovalWaitTest {
         assertNull(done.approvedAt)
         assertEquals(1, gh.mergeCallsOf(pr))
         assertTrue("merge-rebase demo-app #$pr" in gh.actions)
-        assertEquals(listOf("released", "approved"), get(r.id).events.map { it.kind })
+        assertEquals(listOf("tagged", "released", "approved"), get(r.id).events.map { it.kind }, "tagged after the merge (§6 \"Tag and GitHub release\")")
     }
 
     @Test

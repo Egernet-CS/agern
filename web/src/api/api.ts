@@ -176,6 +176,11 @@ export interface Api {
   /** Owner only: "Check again" — re-reads (or opens) the release pull request and its mergeability. 409 `release_not_ready`. */
   checkRelease(id: string): Promise<Release>;
   /**
+   * Owner only: "Try again" on the tag and GitHub release of a released release. 409 `release_not_released`,
+   * `release_tag_nothing_to_do`.
+   */
+  retryReleaseTag(id: string): Promise<Release>;
+  /**
    * "Bring up to date" (owner or admin): starts a run that merges the default branch into `release/<name>`. 404 / 403;
    * 409 `release_not_ready`, `release_sync_unsupported`, `release_sync_merge_commits_disallowed`, `release_sync_running`,
    * `release_up_to_date`; 422 `claude_credential_required`.

@@ -11,6 +11,7 @@ import { sandboxVmSummary } from '../components/sandboxvm/SandboxVmBits';
 import { ProjectIconControl } from '../components/ui/ProjectIconControl';
 import { MergePolicyControl } from '../components/ui/MergePolicyControl';
 import { BaseBranchControl } from '../components/ui/BaseBranchControl';
+import { ReleaseTagControl } from '../components/ui/ReleaseTagControl';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
@@ -163,6 +164,14 @@ export function ProjectPage() {
             repo={repo}
             settings={p.settings}
             defaultBranch={p.defaultBranch}
+            isAdmin={me.isAdmin}
+            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
+          />
+        )}
+        {p?.settings && (
+          <ReleaseTagControl
+            repo={repo}
+            settings={p.settings}
             isAdmin={me.isAdmin}
             onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
           />

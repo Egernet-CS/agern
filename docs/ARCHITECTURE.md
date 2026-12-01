@@ -2875,7 +2875,9 @@ automatic update round per run (trigger `release`).
   `automatic`, checked), `released_automatically`, `checks_state`, `checks_sha`, `checks_detail`, `checks_failure_sha`,
   `auto_merge_failed_sha`, `checks_head_seen_at`; for approvals that wait for checks (V39) `checks_info` (also on
   `release_repos`), `approved_by` (→ `users`, `ON DELETE SET NULL`), `approved_at`, `approved_key`,
-  `merge_blocked_key`, `merge_blocked_at`, and the table `release_events`) and `release_issues` (`release_id`, `repo`, `issue_number`, `position`, `issue_title`, `issue_kind`,
+  `merge_blocked_key`, `merge_blocked_at`, and the table `release_events`; for the tag and GitHub release (V40)
+  `tag_name`, `tag_state`, `tag_sha`, `tag_detail`, `github_release_mode`, `github_release_state`, `github_release_url`,
+  `github_release_detail`, with `project_settings.release_tag`, `release_tag_pattern` and `github_release`) and `release_issues` (`release_id`, `repo`, `issue_number`, `position`, `issue_title`, `issue_kind`,
   `added_by`, `added_at`, `state`, `run_id` = the issue's latest release run, `note`, and since V16 `retry_mode`
   (`continue` | `step` | `update` (V31) | null, checked; §6 "Retrying a run")). `runs` carry `release_id`
   (`ON DELETE SET NULL`) and `base_branch` (the branch the run starts from and merges into: `release/<name>`, a member's
@@ -3323,7 +3325,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   sync run starts; while a sync run is `running` it is not acted on. It is stored, so it survives a restart, and has
   no time limit. "As soon as the checks pass" means the next periodic round, at most 60 s later.
 - **Approval history.** `release_events` (`approved`, `approval_withdrawn`, `checks_failed`, `merge_refused`,
-  `released`, each with its time, actor and text): `GET /api/releases/{id}`, the action responses and feed frames
+  `released`, `tagged`, `tag_problem`, `github_release`, each with its time, actor and text): `GET /api/releases/{id}`, the action responses and feed frames
   carry the newest 50 as `history`; lists carry none.
 - **Merge method: rebase, so each issue stays one commit.** Every issue reached the release branch as one squash
   commit `<title> (#<issue>)`. A *rebase merge* replays exactly those commits onto the default branch: one commit per
@@ -3481,8 +3483,54 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   of that name unless a worktree uses it or it holds commits found nowhere else). Then `cleanup_pending` is cleared
   and anything that failed becomes the notice ("Released, but could not close #7: …"). The release's runs, their
   `factory/release-<name>/…` branches and pull requests are not touched (their worktrees and local branches went when
-  each run merged). Agern does nothing further: no tag, no version; the repository's own GitHub Actions for pushes to
-  the default branch run as usual.
+  each run merged). Between the transition and this clean-up Agern tags the merge commit and, if the project asks for
+  it, creates the GitHub release ("Tag and GitHub release" below); nothing else: no version bump. The repository's own
+  GitHub Actions for pushes to the default branch run as usual.
+- **Tag and GitHub release** (#159). Per project (`PUT /api/projects/{repo}/settings`, `project_settings`, V40):
+  `releaseTag` (default `true`), `releaseTagPattern` (default `v{name}`; `{name}` is the release's name) and
+  `githubRelease` — `off` (default), `agern` (Agern creates it) or `workflow` (left to the repository's own workflow
+  that runs on the tag, e.g. one that builds and uploads assets). Validation (`FactoryService.validTagPattern`, 400
+  `bad_request` naming the field): the pattern is trimmed, blank is `v{name}`, at most 100 characters, `{name}`
+  exactly once and otherwise only `[A-Za-z0-9._/-]`; with `{name}` replaced by `1.0` it must be a valid ref name (no
+  leading `-`, `/` or `.`, no trailing `/`, `.` or `.lock`, no `..` or `//`, no path segment starting with `.` or ending
+  in `.lock`). `githubRelease` must be one of the three, and anything but `off` needs `releaseTag` ("githubRelease
+  needs releaseTag"). With tagging off the pattern is kept as sent.
+  - *When.* In `ReleaseMerger.finishLocked`, at every `ready` → `released` (approval, automatic, merged on GitHub), in
+    the same pass, before the clean-up. The settings are read once there (`releaseTagOf`, wired to the project
+    settings): the tag name (`FactoryService.tagName`) and the GitHub release mode are stored on the release
+    (`releases.tag_name`, `tag_state = 'pending'`, `github_release_mode`, `github_release_state = 'pending'` for
+    `agern`), so a later settings change does not alter them. It applies only when the project repository's release
+    pull request is part of the release (`pr_number` set): a multi-repository release tags only the project
+    repository, and nothing when it merged nothing there. Releases released before V40 are never tagged.
+  - *Tag* (`tagLocked`, project repository, release owner's token). The commit is `merge_sha` (what GitHub reported for
+    the merge; for a rebase the target's new tip), else `getPull(…).mergeCommitSha` once (then stored), else `failed`
+    "GitHub did not report the merge commit." `tagCommit` reads the tag (`GET …/git/ref/tags/<tag>`, an annotated tag
+    peeled through `…/git/tags/<sha>`, at most 5 hops). Absent → `createTag` (`POST …/git/refs`, a lightweight
+    `refs/tags/<tag>`) → `created`. At the merge commit → `existed`, nothing changed. At another commit → `conflict`
+    with that commit in `tag_sha`: Agern never moves or deletes a tag; the owner deletes or moves it on GitHub and
+    presses "Try again", or leaves it. A 422 on create (a race) reads once more and compares. Any other failure, an
+    owner without a GitHub token included ("The owner has no GitHub token."), is `failed` with the message as
+    `tag_detail` (at most 500 characters, untrusted text).
+  - *GitHub release* (mode `agern`, only once the tag is `created` or `existed`; while the tag is `conflict` or
+    `failed` it stays `pending`). An existing release for the tag (`releaseByTag`) is left as it is → `existed`;
+    otherwise `createRelease` (`POST …/releases`, `tag_name` and `name` = the tag, not a draft, not a pre-release) with
+    one line `- <title> (#<number>)` per merged issue in build order (`No issues.` without any) → `created`, its
+    `html_url` stored when it starts with `https://`. A 422 (`already_exists`) looks it up again. Other failures:
+    `failed` with a detail. Mode `workflow` makes no GitHub call; the mode is recorded for the release page.
+  - *Never blocks.* Every exception is caught and logged; the approval call answers the released release, the status
+    stays `released` and the clean-up runs. History events (`tagged`, `tag_problem`, `github_release`, actor null) are
+    written only when the state changes, so retries with the same outcome add nothing.
+  - *Retry and restart.* `POST /api/releases/{id}/tag` (§8) runs both steps again under the release's mutex with the
+    stored name and mode; a conflict resolved on GitHub becomes `created` or `existed`. `recoverAfterRestart` processes
+    every released release whose tag or GitHub release is still `pending` (`ReleaseStore.tagPending`); the steps are
+    idempotent because a tag at the merge commit is `existed`.
+  - *Credential.* The tag is created through the REST API with the **release owner's personal access token**
+    (`Access.client(owner)`), never a workflow's `GITHUB_TOKEN`, and Agern has no GitHub App. A tag pushed with a
+    personal token triggers the repository's `on: push: tags` workflows; a tag created with a workflow's `GITHUB_TOKEN`
+    would not, which is why `workflow` mode works.
+  - *Shown.* `ReleaseDto.tag` (`name`, `state`, `sha`, `url` = `<web>/<org>/<repo>/releases/tag/<tag>` with each segment
+    encoded, `detail`), `githubRelease` (`mode`, `state`, `url`, `detail`) and, for a release neither released nor
+    cancelled, `plannedTag` from the current settings (filled in by the API with the merge policy).
 - **Several repositories** (a multi-repository release, "Member branches" above). Ready, complete and empty are
   decided from the issues as for any release. A member repository is **touched** when a `merged` issue was built by a
   run with that `target_repo`; the project repository is touched when a `merged` issue was built in it or a touched
@@ -4070,7 +4118,10 @@ type MergePolicy = 'automatic' | 'owner_approves' | 'github';
 type ProjectSettings = { mergePolicy: MergePolicy;   // default 'automatic'
   reviewers: string[];         // GitHub logins requested on a `github` run's pull request
   teamReviewers: string[];     // team slugs of the organisation, likewise
-  baseBranch: string | null }; // §6 "Base branch": where new single runs start and merge; null = the default branch
+  baseBranch: string | null;   // §6 "Base branch": where new single runs start and merge; null = the default branch
+  releaseTag: boolean;         // §6 "Tag and GitHub release": tag the merge commit (default true)
+  releaseTagPattern: string;   // default 'v{name}'
+  githubRelease: 'off' | 'agern' | 'workflow' }; // default 'off'
 
 type Workspace = { path: '.agern/workspace.yml' | '.gitmodules'; valid: boolean; // .gitmodules: members from the submodules
   errors: string[];            // every problem, with its path; [] when valid
@@ -4140,8 +4191,14 @@ type Release = { id: string; repo: string; name: string; description: string;
   gate: { state: 'clear' | 'waiting' | 'blocked'; byRules: boolean;      // §6 "Approval"; null unless ready, complete
           passed: number; total: number; reason: string | null } | null; //   and every unmerged pull request is open
   approval: { by: { username: string; displayName: string }; at: string } | null;  // approved, waiting for checks
-  history: { at: string; kind: 'approved' | 'approval_withdrawn' | 'checks_failed' | 'merge_refused' | 'released';
+  history: { at: string; kind: 'approved' | 'approval_withdrawn' | 'checks_failed' | 'merge_refused' | 'released'
+               | 'tagged' | 'tag_problem' | 'github_release';
              actor: string | null; text: string }[];   // newest first, at most 50; [] in lists
+  tag: { name: string; state: 'pending' | 'created' | 'existed' | 'conflict' | 'failed';   // §6 "Tag and GitHub
+         sha: string | null; url: string | null; detail: string | null } | null;          //   release"; null: none
+  githubRelease: { mode: 'agern' | 'workflow'; state: 'pending' | 'created' | 'existed' | 'failed' | null;
+                   url: string | null; detail: string | null } | null;   // null: off, or no tag
+  plannedTag: string | null;                // not released or cancelled: the tag the current settings would create
   mergePolicy: MergePolicy;                 // the project's current policy (§6 "Merge policy")
   repositories: ReleaseRepo[];              // §6 "Several repositories"; [] unless multi-repository
   behindBy: number | null;                  // commits on targetBranch not on the release branch, as last compared
@@ -4635,7 +4692,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/projects/{repo}` | → `Project` | with `workspace` (read with the caller's token; members' `accessible` per caller) |
 | `PUT /api/projects/{repo}/icon` | raw image bytes (PNG, JPEG, WebP, GIF or SVG) → `Project` | admin (403 before the body is read; 404 when the admin cannot see the project). Sets or replaces the icon; 400 `empty_icon`, 413 `icon_too_large`, 415 `unsupported_icon_type`, 422 `invalid_icon` (also every refused SVG) / `icon_dimensions_too_large`; see "Project icons" below |
 | `POST /api/projects/{repo}/icon/from-repository` | `{path}` → `Project` | admin (403; 404 as above). Sets the icon from a file on the repository's default branch, read once with the admin's own GitHub token; 400 `bad_request` for an invalid path, 404 `icon_file_not_found`, then the upload's 400/413/415/422; see "Project icons" below |
-| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty and an omitted, null or blank `baseBranch` clears it. 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
+| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch?, releaseTag?, releaseTagPattern?, githubRelease? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty, an omitted, null or blank `baseBranch` clears it, and omitted release tag fields get their defaults (`true`, `v{name}`, `off`); 400 an invalid `releaseTagPattern` or `githubRelease`, or `githubRelease` other than `off` without `releaseTag` (rules in §6 "Tag and GitHub release"). 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
 | `DELETE /api/projects/{repo}/icon` | → `Project` | admin (403; 404 as above); removes the icon (also when there is none), `iconUrl: null` |
 | `GET /api/projects/{repo}/icon?v=<version>` | → image bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif` or `image/svg+xml`) | anyone who can see the project; 404 when not visible or no icon is set |
 | `GET /api/projects/{repo}/issues?state=open\|closed\|all` | → `Issue[]` | pull requests excluded; checks the project's runs for outside merges in the background, as `GET …/runs` |
@@ -4658,6 +4715,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `DELETE /api/releases/{id}/approval` | → `Release` | the owner or an admin (403 otherwise; 404 when not visible); withdraws an approval that waits for checks (history entry, one comment); 409 `release_not_approved` without one (§6 "Approved, waiting for checks") |
 | `PUT /api/releases/{id}/mode` | `{ mode: 'manual' \| 'automatic' }` → `Release` | §6 "Release mode": `planning` anyone; `scheduled`/started: automatic owner only, manual owner or admin (403); 400 missing or unknown mode; 409 `release_not_editable` (released), `release_closed` (cancelled), `release_mode_not_allowed`. A `ready` release is re-evaluated in the background (switched to automatic and green, it is merged) |
 | `POST /api/releases/{id}/sync` | → `Release` | "Bring up to date" (§6 "Bringing a release up to date"): owner or admin; 404 not visible, 409 `release_not_ready`, 403, 409 `release_sync_unsupported`, 422 `claude_credential_required`, GitHub token as everywhere, 409 `release_sync_merge_commits_disallowed`, then under the mutex 409 `release_not_ready`, `release_sync_running`, `release_up_to_date`; starts a sync run owned by the caller and answers the release |
+| `POST /api/releases/{id}/tag` | → `Release` | "Try again" on the tag and GitHub release (§6 "Tag and GitHub release"): 404 when not visible, then the release owner only (403, admins too); 409 `release_not_released` unless released; 409 `release_tag_nothing_to_do` unless the tag is `conflict`, `failed` or `pending` or the GitHub release `failed` or `pending`. Uses the stored tag name and mode, under the release's mutex; publishes the release |
 | `POST /api/releases/{id}/check` | → `Release` | owner only; `ready` only (409 `release_not_ready`): re-reads the pull request (opens it when the release is complete and has none, replaces one closed without merging, finishes the release when it was merged on GitHub) and its mergeability |
 | `GET /api/releases/{id}/issues/{number}/retry` | → `RetryOptions` | anyone who can see the release; the issue must be `held`/`skipped` (409 `release_issue_not_held`); the options of its linked run, or only `start_over` when it has none |
 | `POST /api/releases/{id}/issues/{number}/retry` | `{ mode?: … }` (body optional) → `Release` | no body or no mode = `start_over`, as before; `continue`/`step`/`update`/`recommended` as in §6 "Retrying a run" (409 `retry_mode_unavailable`); owner only; release `building`/`paused`/`ready` (else 409 `release_not_building`; released: 409 `release_not_editable`), issue `held`/`skipped` (else 409 `release_issue_not_held`); it is built again (a `ready` release builds again: 409 `release_already_building` while another release of the project builds); a partly released release: 409 `release_partially_merged` |
@@ -5684,6 +5742,24 @@ settings object, so each dialog sends the other's values unchanged. The run head
 started since the setting exists (plain text; a link to the release page for release runs). The mock gives every
 project the branches `main`, `dev` and `staging` (anything else: 422 `base_branch_not_found`), applies the server's
 name rules and stores the default branch's name as null.
+
+**Release tag** (§6 "Tag and GitHub release"). Below the base branch row everyone sees "Release tag: `v{name}` · GitHub
+release: off" (or "created by Agern", "left to the repository's workflow"), or "Release tag: off"
+(`ReleaseTagControl`, `.ph-release-tag`, texts from `lib/releaseTag.ts`). Admins get a ghost button "Change"
+(`aria-label="Change release tag settings"`, `aria-haspopup="dialog"`) that opens "Tag and GitHub release": the
+checkbox "Tag the merge commit when a release is released" (focused), the monospace input "Tag pattern" with its hint
+(`aria-describedby`) "`{name}` is replaced by the release's name. A tag pushed by Agern triggers the repository's
+workflows that run on tags.", the radio group "GitHub release" (Off; "Agern creates it, with notes listing the release's
+issues"; "Left to the repository's workflow (a workflow that runs on the tag creates it)"), both disabled while the
+checkbox is off (unchecking selects Off), "Applies to releases released from now on.", Cancel and Save. Errors stay in
+the dialog (`role="alert"`); Escape returns focus to "Change". All three settings dialogs send the whole settings
+object. On a `released` release, `ReleasedFacts` adds "Tagged <link>v1.2</link>" (monospace, new tab,
+`rel="noreferrer"`), then " · GitHub release" (link) or " · the GitHub release is left to the repository's workflow";
+a pending tag reads "Tagging `v1.2`…". A conflict, a failed tag or a failed GitHub release is a separate
+`role="alert"` block (`.release-tag-problem`, styled as the notice) with "Try again" for the owner only ("Trying…"
+while busy; its error is its own alert). The approve dialog adds "The merge commit is tagged `<plannedTag>`." History
+labels: "Tagged", "Tag problem", "GitHub release". The mock tags every approved release (`created`), seeds `1.1` with a
+GitHub release and `1.0` with a tag conflict.
 
 **Checks before a merge** (§6 "Checks before a merge"). A `waiting_for_checks` run shows a status notice (`role="status"`):
 "Waiting for checks on `<sha7>`. <detail>. The pull request is merged automatically when they pass; Agern stops waiting at

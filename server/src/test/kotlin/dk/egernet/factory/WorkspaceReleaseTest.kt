@@ -257,6 +257,9 @@ class WorkspaceReleaseTest {
         assertTrue(comments(ws, 3).any { it.startsWith("**Agern: released** in release `r1`: pull request ${r.prUrl} was rebased onto `main`") }, comments(ws, 3).toString())
         for (repo in listOf(ws, "demo-shop-api", "demo-shop-web")) assertTrue("delete-branch $repo release/r1" in gh.actions, gh.actions.toString())
         assertNull(after.notice)
+        // Only the project repository is tagged, at its own merge commit (docs §6 "Tag and GitHub release").
+        assertEquals(listOf("tag $ws vr1 ${after.mergeSha}"), gh.actions.filter { it.startsWith("tag ") })
+        assertEquals(ReleaseTagState.CREATED, after.tagState)
         val reply = FactoryService.approvedReply(after)
         assertTrue(reply.contains("`services/api` → `${row(after, "demo-shop-api").mergeSha!!.take(12)}`"), reply)
     }
@@ -490,6 +493,9 @@ class WorkspaceReleaseTest {
         assertTrue(gh.actions.none { it.startsWith("gitlink-commit") }, gh.actions.toString())
         assertTrue("delete-branch demo-workspace release/w" in gh.actions && "delete-branch demo-ws-app release/w" in gh.actions, gh.actions.toString())
         assertTrue(comments("demo-workspace", 1).any { it.contains("was rebased onto `dev`") }, comments("demo-workspace", 1).toString())
+        // No pull request in the project repository: no tag anywhere.
+        assertTrue(gh.actions.none { it.startsWith("tag ") }, gh.actions.toString())
+        assertNull(released.toDto().tag)
     }
 
     // ------------------------------------------------------------ visibility

@@ -382,6 +382,24 @@ class ReleaseService(
         return merger.check(user, id)
     }
 
+    /**
+     * "Try again" on the tag and GitHub release of a released release (docs/ARCHITECTURE.md §6 "Tag and GitHub
+     * release"): visibility first (404), the release owner only (403), `released` (409 `release_not_released`) and
+     * something left to do: a tag that is `conflict`, `failed` or `pending`, or a GitHub release that is `failed` or
+     * `pending` (409 `release_tag_nothing_to_do`). Uses the stored tag name and mode, not the current settings.
+     */
+    suspend fun retryTag(user: UserRecord, id: UUID): ReleaseRecord {
+        val r = visible(user, id)
+        requireOwner(user, r)
+        if (r.status != ReleaseStatus.RELEASED) throw conflict("Release \"${r.name}\" is not released.", "release_not_released")
+        val tagOpen = r.tagName != null && r.tagState in setOf(ReleaseTagState.CONFLICT, ReleaseTagState.FAILED, ReleaseTagState.PENDING)
+        val releaseOpen = r.githubReleaseState in setOf(ReleaseTagState.FAILED, ReleaseTagState.PENDING)
+        if (!tagOpen && !releaseOpen) {
+            throw conflict("Release \"${r.name}\" has no tag or GitHub release left to try again.", "release_tag_nothing_to_do")
+        }
+        return merger.retryTag(id)
+    }
+
     /** A sync run that was started: the release afterwards, the run and the branch it merges ([target]). */
     data class SyncStarted(val release: ReleaseRecord, val run: dk.egernet.factory.db.RunRecord, val target: String)
 

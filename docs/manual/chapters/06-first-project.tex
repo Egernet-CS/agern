@@ -104,6 +104,10 @@ request is merged into the default branch, so for a merge into another base bran
 issue. The chat's checkout follows the base branch too. Releases are still created from and merged
 into the default branch.
 
+A third line, \ui{Release tag}, shows what Agern does after a release is merged: the tag it puts on
+the merge commit (by default \texttt{v\{name\}}) and whether it creates a GitHub release
+(section~\ref{sec:approve-release}). Admins change it with \ui{Change} next to it.
+
 \section{Project files}\label{sec:project-files}
 
 Some projects need files that must not be committed, such as a vendor SDK, a licensed library or a
