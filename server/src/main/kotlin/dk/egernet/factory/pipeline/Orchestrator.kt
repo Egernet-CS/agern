@@ -3949,7 +3949,8 @@ class Orchestrator(
                     needsHuman(
                         run, owner,
                         "Could not read the checks of ${prRef(run, pr)}: ${ev.refusal}. The run owner's GitHub token needs read " +
-                            "access to commit statuses, checks and Actions.",
+                            "access to commit statuses and Actions (fine-grained token: the repository permissions " +
+                            "\"Commit statuses\" and \"Actions\", read-only; classic token: the `repo` scope).",
                     )
                     return MergeStep.Done
                 }

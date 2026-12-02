@@ -31,6 +31,7 @@ class GitHubHealthTest {
             "/repos/acme/app/pulls/4/merge" to "pulls",
             "/repos/acme/app/releases/12" to "releases",
             "/repos/acme/app/actions/runs/1/rerun" to "actions",
+            "/repos/acme/app/actions/runs/12/jobs?filter=latest" to "actions",
             "/repos/acme/app/commits/abc/status?per_page=100" to "checks",
             "/repos/acme/app/commits/abc/check-runs?filter=latest" to "checks",
             "/repos/acme/app/check-suites/9" to "checks",

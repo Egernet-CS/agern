@@ -51,6 +51,9 @@ pull requests and comment with it. GitHub enforces the access; Agern never widen
       \item a \textbf{classic token} with the \texttt{repo} scope.
     \end{itemize}
     These are the permissions the \ui{GitHub} card lists (figure~\ref{fig:settings-github}).
+    For the checks before a merge, a fine-grained token additionally needs \textbf{Commit statuses}
+    and \textbf{Actions}: read (GitHub offers such tokens no Checks permission, so Agern reads the
+    GitHub Actions jobs instead).
   \item Paste it into \ui{Personal access token} in the \ui{GitHub} card and choose \ui{Save}.
     Agern checks it with GitHub (\ui{Checking with GitHub\ldots}) and refuses a token GitHub rejects.
   \item The card now says \ui{connected as @}\emph{your-login} and shows the kind of token and,
