@@ -1,6 +1,8 @@
 // Small, safe markdown renderer (no HTML injection): fenced code, headings, lists, tables,
-// quotes, rules, paragraphs; inline code, bold, italics, links. Streaming-tolerant.
+// quotes, rules, paragraphs; inline code, bold, italics, links and CommonMark backslash escapes (\( shows "(" without
+// its Markdown meaning; see lib/inlineMarkdown.ts). Streaming-tolerant.
 import { Fragment, memo, type ReactNode } from 'react';
+import { inlineTokens, type InlineToken } from '../../lib/inlineMarkdown';
 
 type Block =
   | { t: 'code'; lang: string; text: string; open: boolean }
@@ -84,26 +86,28 @@ function parse(src: string): Block[] {
   return out;
 }
 
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([^*]+)\*\*|__([^_]+)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w])_([^_\s][^_]*?)_(?![\w])|\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]*)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+function nodes(tokens: InlineToken[], keyBase: string): ReactNode[] {
+  return tokens.map((tk, n) => {
+    const k = `${keyBase}-${n}`;
+    switch (tk.t) {
+      case 'text':
+        return tk.text;
+      case 'code':
+        return <code key={k} className="md-code">{tk.text}</code>;
+      case 'strong':
+        return <strong key={k}>{nodes(tk.children, k)}</strong>;
+      case 'em':
+        return <em key={k}>{nodes(tk.children, k)}</em>;
+      case 'link':
+        return <a key={k} href={tk.href} target={tk.href.startsWith('http') ? '_blank' : undefined} rel="noreferrer">{nodes(tk.children, k)}</a>;
+      case 'autolink':
+        return <a key={k} href={tk.href} target="_blank" rel="noreferrer">{tk.href}</a>;
+    }
+  });
+}
 
 export function inline(text: string, keyBase = 'i'): ReactNode[] {
-  const out: ReactNode[] = [];
-  let last = 0;
-  let n = 0;
-  for (const m of text.matchAll(INLINE)) {
-    const idx = m.index ?? 0;
-    if (idx > last) out.push(text.slice(last, idx));
-    const k = `${keyBase}-${n++}`;
-    if (m[2] !== undefined) out.push(<code key={k} className="md-code">{m[2]}</code>);
-    else if (m[3] !== undefined || m[4] !== undefined) out.push(<strong key={k}>{inline(m[3] ?? m[4], k)}</strong>);
-    else if (m[5] !== undefined || m[6] !== undefined) out.push(<em key={k}>{inline(m[5] ?? m[6], k)}</em>);
-    else if (m[7] !== undefined)
-      out.push(<a key={k} href={m[8]} target={m[8].startsWith('http') ? '_blank' : undefined} rel="noreferrer">{inline(m[7], k)}</a>);
-    else if (m[9] !== undefined) out.push(<a key={k} href={m[9]} target="_blank" rel="noreferrer">{m[9]}</a>);
-    last = idx + m[0].length;
-  }
-  if (last < text.length) out.push(text.slice(last));
-  return out;
+  return nodes(inlineTokens(text), keyBase);
 }
 
 function withBreaks(text: string, k: string): ReactNode[] {

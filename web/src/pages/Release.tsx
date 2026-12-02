@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleaseRepo } from '../api';
+import { Inline } from '../components/chat/Markdown';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
@@ -479,7 +480,7 @@ export function ReleasePage() {
                       <span className="issue-num">#{i.number}</span> {i.title}
                     </a>
                     {started && (i.state === 'held' || i.state === 'skipped' || i.state === 'waiting') && i.note && (
-                      <span className="ro-note small">{i.note}</span>
+                      <span className="ro-note small"><Inline text={i.note} /></span>
                     )}
                     {started && i.state === 'held' && i.openBlockers != null && (
                       <span className={`ro-note ro-blockers small ${i.openBlockers > 0 ? 'ro-blockers--open' : ''}`}>
@@ -1080,13 +1081,13 @@ function SyncPart({
       )}
       {sync?.state === 'failed' && (
         <div className="release-sync release-sync--failed form-error small" role="alert">
-          Could not bring it up to date. {sync.error} {runLink}
+          Could not bring it up to date. {sync.error && <Inline text={sync.error} />} {runLink}
         </div>
       )}
       {sync?.state === 'unreviewed' && (
         <div className="release-sync release-sync--unreviewed form-error small" role="alert">
           {target} was merged into {branch} (commit <code>{(sync.pushedSha ?? '').slice(0, 7)}</code>), but the review of the merge did not pass or
-          did not finish. {sync.error} Look at the run before releasing. {runLink}
+          did not finish. {sync.error && <Inline text={sync.error} />} Look at the run before releasing. {runLink}
         </div>
       )}
       {sync?.state === 'done' && (

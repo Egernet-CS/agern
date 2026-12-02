@@ -3063,6 +3063,8 @@ function seed() {
     // Its run waits for a check the rules on main require.
     issue('web-shop', 74, 'task', 'Cache product images for a day', 'alice', 1),
     issue('web-shop', 75, 'bug', 'Order confirmation shows the wrong delivery date', 'carl', 12),
+    // Its run needs a human: checks failed, one named with parentheses (the reason escapes them as Markdown).
+    issue('web-shop', 76, 'bug', 'Invoice PDF cuts off long product names', 'carl', 2),
   ];
   db.issues['billing-service'] = [
     issue('billing-service', 17, 'feature', 'Switch card payments to the new provider', 'alice', 5),
@@ -3279,6 +3281,36 @@ function seed() {
   });
   db.issues['web-shop'].find((i) => i.number === 74)!.state = 'open';
   db.issues['web-shop'].find((i) => i.number === 74)!.activeRunId = waitingRun.id;
+  // Approved, but checks failed: the reason is built like the server's (check names escaped as Markdown text, as links).
+  const checksRun = startRun('web-shop', 76, alice, null, { changes: {}, liveFrom: never }, Date.now() - 35 * 60_000);
+  const manualUrl = `https://github.com/${ORG}/web-shop/actions/runs/7801`;
+  const ciUrl = `https://github.com/${ORG}/web-shop/actions/runs/7802`;
+  const checksPr = checksRun.prNumber ?? 93;
+  Object.assign(checksRun, {
+    status: 'needs_human',
+    failureKind: 'checks',
+    failedStep: 'merge',
+    prNumber: checksPr,
+    prUrl: `https://github.com/${ORG}/web-shop/pull/${checksPr}`,
+    error:
+      `Checks failed on \`1d8870c\` of #${checksPr}, so Agern did not merge it: [Manual \\(screenshots and PDF\\)](${manualUrl}) (failure), ` +
+      `[CI](${ciUrl}) (failure). Push a fix to the branch or re-run the checks, then approve again; the run owner can also merge anyway on the run page.`,
+    checks: {
+      state: 'failed',
+      sha: '1d8870c4b2e6a9f3d5c7e1b0a8f6d4c2e0b9a7f5',
+      detail: 'Failed: Manual (screenshots and PDF), CI',
+      items: [
+        { name: 'Manual (screenshots and PDF)', state: 'failed', conclusion: 'failure', url: manualUrl, required: false, expected: false },
+        { name: 'CI', state: 'failed', conclusion: 'failure', url: ciUrl, required: false, expected: false },
+      ],
+      waitingSince: null,
+      deadline: null,
+      overriddenBy: null,
+      overriddenAt: null,
+      byRules: false,
+      base: 'main',
+    },
+  });
   // Finished, but its migration clashes with one that landed on main meanwhile: "Update and merge" is offered.
   startRun('data-pipeline', 3, alice, null, { changes: {}, liveFrom: never, refuseMerge: 'migration' }, Date.now() - 30 * 60_000);
   // Updated once after a merge conflict, then merged (history).
