@@ -3289,13 +3289,14 @@ function seed() {
   db.issues['web-shop'].find((i) => i.number === 74)!.activeRunId = waitingRun.id;
   // Checks Agern re-ran once (docs/ARCHITECTURE.md §6 "Checks before a merge"): one run waits for the re-run, one needs a
   // human but Agern keeps watching its head commit (failed), one is watched while the checks run again on GitHub.
+  // Started before bob's failed run #44 (1 hour ago), so they do not push it out of the 12 runs the project page lists.
   const keepActive = (r: Run, extra: Partial<Run>) => {
     Object.assign(r, { endedAt: null, ...extra });
     const i = db.issues[r.repo].find((x) => x.number === r.issueNumber)!;
     i.state = 'open';
     i.activeRunId = r.id;
   };
-  const rerun80 = startRun('web-shop', 80, alice, null, { changes: {}, liveFrom: never }, Date.now() - 20 * 60_000);
+  const rerun80 = startRun('web-shop', 80, alice, null, { changes: {}, liveFrom: never }, Date.now() - 80 * 60_000);
   const sha80 = '8e1d4c7a2b9f0e3d6c5a4b7e8f9d0c1b2a3e4f50';
   keepActive(rerun80, {
     status: 'waiting_for_checks',
@@ -3313,7 +3314,7 @@ function seed() {
     },
     checkReruns: [{ sha: sha80, at: ago(2), items: [{ name: 'Manual (screenshots and PDF)', reason: 'cancelled', marker: null }] }],
   });
-  const rerun81 = startRun('web-shop', 81, alice, null, { changes: {}, liveFrom: never }, Date.now() - 18 * 60_000);
+  const rerun81 = startRun('web-shop', 81, alice, null, { changes: {}, liveFrom: never }, Date.now() - 75 * 60_000);
   const sha81 = 'abc1234f5e6d7c8b9a0f1e2d3c4b5a6978877665';
   const watch81 = Date.now() + 40 * 60_000;
   keepActive(rerun81, {
@@ -3339,7 +3340,7 @@ function seed() {
     },
     checkReruns: [{ sha: sha81, at: ago(12), items: [{ name: 'e2e', reason: 'infrastructure', marker: 'E: Failed to fetch' }] }],
   });
-  const rerun82 = startRun('web-shop', 82, alice, null, { changes: {}, liveFrom: never }, Date.now() - 16 * 60_000);
+  const rerun82 = startRun('web-shop', 82, alice, null, { changes: {}, liveFrom: never }, Date.now() - 70 * 60_000);
   const sha82 = '5f0e7d2c9b4a1e8d3c6b5a2f9e0d7c4b1a8e5f23';
   const watch82 = Date.now() + 25 * 60_000;
   keepActive(rerun82, {
