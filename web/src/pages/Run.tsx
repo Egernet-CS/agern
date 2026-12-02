@@ -21,6 +21,7 @@ import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
 import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
 import { checkStateWords } from '../lib/releaseGate';
+import { detailText, needsHumanChecks, rerunSentence, sha7 } from '../lib/checksRerun';
 import { useAsync } from '../lib/async';
 import { runCrumbs, runPendingCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
@@ -492,6 +493,8 @@ export function RunPage() {
       {err && <p className="form-error" role="alert">{err}</p>}
       <SandboxVmPreviewPanel run={run} canAct={isOwner || me.isAdmin} onRun={(r) => runQ.setData(() => r)} />
       {run.status === 'waiting_for_checks' && checks && <WaitingForChecks checks={checks} />}
+      {run.status === 'needs_human' && run.failureKind === 'checks' && checks && <NeedsHumanChecksNotice checks={checks} />}
+      {(run.checkReruns ?? []).length > 0 && <CheckReruns reruns={run.checkReruns} />}
       {(run.warnings ?? []).map((w) => {
         // "<title>: <detail>" — the title in bold, the detail as a sentence.
         const cut = w.text.indexOf(':');
@@ -838,6 +841,58 @@ function WaitingForChecks({ checks }: { checks: NonNullable<Run['checks']> }) {
         {checks.deadline ? <>; Agern stops waiting at {dateTime(checks.deadline)}.</> : '.'}
         <CheckList items={pending} base={checks.base} />
       </div>
+    </div>
+  );
+}
+
+/**
+ * A run that needs a human because its checks failed: the checks on the head commit as Agern last read them, and whether
+ * it still watches them (then it merges without a new approval when they pass).
+ */
+function NeedsHumanChecksNotice({ checks }: { checks: NonNullable<Run['checks']> }) {
+  const sha = <code>{sha7(checks.sha)}</code>;
+  const detail = detailText(checks.detail);
+  const until = checks.watchUntil ? dateTime(checks.watchUntil) : '';
+  const pending = checks.items.filter((c) => c.state === 'pending');
+  const kind = needsHumanChecks(checks);
+  return (
+    <div className="notice run-checks" role="status">
+      <div className="notice-text">
+        {kind === 'watch-failed' && (
+          <>
+            Agern keeps watching the checks on {sha} until {until}. If they are re-run on GitHub and pass, the pull request is merged
+            without a new approval.
+          </>
+        )}
+        {kind === 'watch-pending' && (
+          <>
+            Waiting: checks were re-run on GitHub. {detail}. The pull request is merged when they pass on {sha}; Agern stops watching
+            at {until}.
+            <CheckList items={pending} base={checks.base} />
+          </>
+        )}
+        {kind === 'watch-passed' && <>The checks on {sha} have passed; merging…</>}
+        {kind === 'now-passed' && <>The checks on {sha} pass now. Approve to merge.</>}
+        {kind === 'now-pending' && <>Checks are running on {sha} ({detail}). Approve to wait for them and merge.</>}
+        {kind === 'now-failed' && <>Current checks on {sha}: {detail}.</>}
+      </div>
+    </div>
+  );
+}
+
+/** The checks Agern re-ran once (cancelled, timed out, infrastructure), kept after the run ends. GitHub text is plain text. */
+function CheckReruns({ reruns }: { reruns: Run['checkReruns'] }) {
+  return (
+    <div className="notice run-check-reruns" role="note" aria-label="Checks re-run by Agern">
+      <ul className="notice-text run-check-reruns-list">
+        {reruns.flatMap((r, i) =>
+          r.items.map((item, j) => (
+            <li key={`${i}-${j}`}>
+              {rerunSentence(item)} · <code title={r.sha}>{sha7(r.sha)}</code> · <time dateTime={r.at}>{dateTime(r.at)}</time>
+            </li>
+          )),
+        )}
+      </ul>
     </div>
   );
 }

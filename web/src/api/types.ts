@@ -76,6 +76,11 @@ export type ProjectSettings = {
   releaseTagPattern: string;
   /** Who creates the GitHub release for the tag: nobody, Agern, or the repository's own workflow. */
   githubRelease: GitHubReleaseMode;
+  /**
+   * Re-run failed GitHub Actions jobs once per head commit when a required check was cancelled, timed out, did not start or
+   * failed on infrastructure (ARCHITECTURE §6 "Checks before a merge"). Default true.
+   */
+  rerunChecks: boolean;
 };
 
 export type GitHubReleaseMode = 'off' | 'agern' | 'workflow';
@@ -686,6 +691,8 @@ export type Run = {
   mergedBy?: string | null;
   /** The checks on the pull request's head commit as last evaluated before a merge; null until the first evaluation. */
   checks?: RunChecks | null;
+  /** The checks Agern re-ran once on a head commit (cancelled, timed out, infrastructure), oldest first. Always present. */
+  checkReruns: RunCheckRerun[];
   /** Set while the run waits for the network before trying again; it keeps its status meanwhile. */
   waiting?: RunWait | null;
   /** `issue`, or `sync` for a run that brings a release up to date (it belongs to no issue: `issueNumber` is 0). */
@@ -859,6 +866,29 @@ export type RunChecks = {
   byRules?: boolean;
   /** The base branch the rules were read for. */
   base?: string | null;
+  /**
+   * Set only while Agern keeps watching the head commit after the run went to `needs_human` for failed checks: until then
+   * it merges without a new approval when the checks pass.
+   */
+  watchUntil?: string | null;
+};
+
+/** Why Agern re-ran a failed check; other values may come from newer servers. */
+export type RunCheckRerunReason = 'cancelled' | 'timed_out' | 'startup_failure' | 'infrastructure';
+
+/** One check Agern re-ran. Name and marker come from GitHub (untrusted text: render as plain text). */
+export type RunCheckRerunItem = {
+  name: string;
+  reason: RunCheckRerunReason | string;
+  /** The infrastructure log marker found (reason `infrastructure`). */
+  marker?: string | null;
+};
+
+/** The checks Agern re-ran once on a head commit. */
+export type RunCheckRerun = {
+  sha: string;
+  at: string;
+  items: RunCheckRerunItem[];
 };
 
 /** Checks states that block a merge (and that the owner may merge anyway). */

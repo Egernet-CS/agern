@@ -37,6 +37,11 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   A workspace project (several repositories side by side) is `/p/shop-workspace`: its members are in
   the "agents & runs" pane, its issues show their member, and issue #5 has a merged workspace run.
   As `observer` (bob) the member `ios` is marked "no access".
+  Checks Agern re-ran (cancelled, infrastructure) are in `/p/web-shop`: issue #80 "Print-friendly order
+  confirmation" waits for a re-run check (the "Checks re-run by Agern" note), issue #81 "Discount code field
+  ignores lower case" needs a human for failed checks while Agern keeps watching its commit, and issue #82
+  "Lazy-load the product gallery" needs a human while its checks run again on GitHub ("Waiting: checks were
+  re-run on GitHub").
 - Sandboxes: `web-shop` has an approved sandbox. Its merged run of issue #47 shows "review sandbox ✓"
   in the run page's sandbox line; the `ux` stage's transcript has a command block with the `review`
   chip (the app started in the read-only review sandbox). `/p/web-shop/sandbox` shows the build row
