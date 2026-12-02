@@ -6,7 +6,7 @@ import { RunProjectFilesLine } from '../components/files/FilesBits';
 import { RunSandboxLine } from '../components/sandbox/SandboxBits';
 import { RunSandboxVmLine } from '../components/sandboxvm/SandboxVmBits';
 import { SandboxVmPreviewPanel } from '../components/sandboxvm/SandboxVmPreview';
-import { Markdown } from '../components/chat/Markdown';
+import { Inline, Markdown } from '../components/chat/Markdown';
 import { approverEscalation, buildNodes, humanSelectable, isFollowUp, latestStage, REVIEWERS, ROLE_BLURB, roundName, rounds, stagesFor, updateOf, type NodeId } from '../components/pipeline/model';
 import { EscalationPanel } from '../components/verdict/EscalationPanel';
 import { VerdictOutline } from '../components/verdict/VerdictOutline';
@@ -658,7 +658,7 @@ function UpdatesSection({ run, onShowBuilder }: { run: Run; onShowBuilder: (roun
             {(u.trigger === 'release' || u.trigger === 'base_moved') && <span className="muted"> · automatic</span>}
             <span className={`run-update-status run-update-status--${u.status}`}> · {UPDATE_STATUS[u.status]}</span>
           </h2>
-          {u.reason && <p className="small run-update-reason">{u.reason}</p>}
+          {u.reason && <p className="small run-update-reason"><Inline text={u.reason} /></p>}
           <p className="small">
             {u.mergeStatus === 'up_to_date' ? (
               <>Already up to date with <code>{u.target}</code></>

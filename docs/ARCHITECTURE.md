@@ -1749,7 +1749,8 @@ this pull request although its checks had not passed on `<sha7>` (<detail>).") a
 ends "(approved by @<login>, despite checks: <detail>)").
 
 *Untrusted.* Check names, details and URLs come from GitHub: they are escaped as Markdown text in comments and
-reasons, a URL is used as a link only when it starts with `https://`, and the UI renders them as text.
+reasons, a URL is used as a link only when it starts with `https://`, and the UI renders them as text. The web app's
+Markdown renderer honours backslash escapes, so the same reason text shows there without the backslashes (issue #178).
 
 #### Retrying a run
 
