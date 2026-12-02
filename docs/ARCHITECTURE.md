@@ -1709,8 +1709,9 @@ alike. Decided by these rules alone, never by an agent.
      issue (the needs-human comment) and on the pull request ("**Agern: not merged.** …"). The pull request comment is
      posted before the run becomes `needs_human`, so a run seen as `needs_human` already has both comments.
    - **`unknown`**: a read GitHub refused (401/403/404) is `needs_human` at once (`failureKind` `checks`): "Could not
-     read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses, checks and
-     Actions." Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
+     read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses and
+     Actions (fine-grained token: the repository permissions "Commit statuses" and "Actions", read-only; classic
+     token: the `repo` scope)." — whichever read was refused. Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
 5. **Time limit.** After `FACTORY_RUN_CHECKS_WAIT_MINUTES` (default 60) in `waiting_for_checks`, counted from the first
    transition into it of this merge attempt (a head move does not restart it), the run goes to `needs_human`
    (`failureKind` `checks`, `failedStep` `merge`): "Checks on `<sha7>` of <ref> did not finish within <n> minutes
@@ -3411,7 +3412,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   - *Failed checks*: `notice` "Checks failed on pull request #n (<detail>), so it is not released automatically. …"
     and **one** comment on the pull request per head commit (`checks_failure_sha`): "**Agern:** checks failed on this
     release pull request (<detail>). Release `<name>` is set to release automatically, so Agern will not merge it while
-    a check fails. …". Checks that cannot be read (e.g. a fine-grained token without the Checks / Commit statuses read
+    a check fails. …". Checks that cannot be read (e.g. a fine-grained token without the Commit statuses or Actions read
     permission): notice "Could not read the checks: … It is not released automatically until they can be read."
   - *GitHub refuses the automatic merge* (branch protection, a required review, the head moved): the release stays
     `ready` with the approval's notice, the pull request gets one comment "**Agern:** merging release `<name>`
@@ -3454,7 +3455,17 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   `timed_out`, `action_required`, `stale`, `startup_failure` fail); otherwise `pending` if any status is `pending` or
   any check run or workflow run is not `completed`; otherwise `passed` (a passing workflow run is one passed check),
   or `none` when there are no statuses, check runs or workflow runs at all. A token that may not read Actions: the
-  workflow runs are left out (logged) and the rest decides. These rules are shared with the checks before a run is
+  workflow runs are left out (logged) and the rest decides. **Check runs refused (Actions API).** Fine-grained tokens
+  have no Checks permission, so the check-runs read answers 403. On a 403 that is not a rate limit (401, 404, a
+  rate-limit 403, 5xx and I/O errors throw as before) the read goes on through the Actions API: the workflow runs of
+  the head commit, then for the latest run per workflow and event (at most the 30 newest) its jobs
+  (`GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest`, paged); each job is the check run of the same name and
+  takes its place, so required checks match job names. A refused or failed read of the workflow runs or of any jobs
+  then throws instead of being left out, so a token that can read neither is never judged as having no checks. The
+  refusal is remembered in process memory per token fingerprint and repository (`CheckRunsRefusals`) for one hour, so
+  the check runs are not asked for on every poll; after that they are tried once more, and another 403 renews it (one
+  info log line, without the token). Such a summary has `viaActions` and its detail ends with " (read through the
+  Actions API; checks from other apps are not seen)", for every state. These rules are shared with the checks before a run is
   merged (§6 "Checks before a merge"), one function for both (GitHub reports `state: pending` with `total_count: 0` then —
   that is not pending). **Settle period:** GitHub Actions and other CI register their checks only some seconds after
   the push or pull request event, so a head commit with no checks right after Agern opened the pull request (or the
@@ -3683,7 +3694,9 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   own commits, a merge commit adds them plus the merge commit), so tests can count commits per issue on `main`;
   `conflicting` head branches (not mergeable, merging fails); mergeability "still computing"; the repository's
   merge settings; deleting a branch closes its open pull requests, as on GitHub; commit statuses and check runs per
-  head branch (`setStatus`, `setCheckRun`; none: no checks), and a failure to read them. In development
+  head branch (`setStatus`, `setCheckRun`; none: no checks), and a failure to read them (`checksFailure`; `checkRunsFailure`
+  refuses the check runs alone, as for a fine-grained token); workflow runs and their jobs (`setWorkflowRun`,
+  `setWorkflowJob`). In development
   (`FACTORY_DEV_FAKE_GITHUB`) `<dataDir>/fake-github-checks/<repo>/<branch>.json` (`{"statuses": {"ci": "pending"},
   "checkRuns": [{"name", "status", "conclusion"}]}`) sets the checks of a branch while the server runs, and
   `"conflict": true` makes its pull requests conflict (reported and refused on merge like `conflicting`) while the
