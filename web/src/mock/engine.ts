@@ -3081,6 +3081,7 @@ function seed() {
     issue('shop-workspace', 3, 'feature', 'Share the price formatter between shop and design system', 'carl', 3, { labels: [LABEL.feature, lbl('shop'), lbl('design')] }),
     issue('shop-workspace', 4, 'bug', 'Scanner crashes on damaged labels', 'alice', 4, { labels: [LABEL.bug, lbl('ios')] }),
     issue('shop-workspace', 5, 'feature', 'Bigger buttons on the product page', 'alice', 9, { labels: [LABEL.feature, lbl('design')] }),
+    issue('shop-workspace', 6, 'feature', 'Scanner: remember the last camera', 'alice', 2, { labels: [LABEL.feature, lbl('ios')] }),
   ];
   db.issues['design-system'] = [
     issue('design-system', 12, 'feature', 'Dark theme tokens', 'alice', 20, { state: 'closed' }),
@@ -3285,6 +3286,9 @@ function seed() {
   // History from two days ago, when alice had a Claude credential: seeded the same in every scenario (in 'fresh'
   // and 'noclaude' she has none today, and updateRun would refuse and break loading the mock).
   updateRun(updated, { ...alice, claudeCredentialKind: alice.claudeCredentialKind ?? 'oauth_token' }, 'owner', Date.now() - 2 * 86400_000 + 3_600_000);
+  // A workspace run into a long release branch: the merge node's target line is cut in the middle (stops before the merge).
+  const longBase = startRun('shop-workspace', 6, alice, null, { changes: {}, approver: 'ESCALATE', liveFrom: never }, Date.now() - 40 * 60_000);
+  longBase.baseBranch = 'release/2026.12-payments-hotfix';
 
   // Chats.
   const chat = createChat('web-shop', alice, Date.now() - 50 * 60_000);
