@@ -167,7 +167,22 @@ data class GhCombinedStatus(
 data class GhCheckRun(
     val name: String = "", val status: String = "queued", val conclusion: String? = null,
     @SerialName("html_url") val htmlUrl: String? = null,
+    /** For a GitHub Actions job: equal to the job's [GhWorkflowJob.id]; 0 when unknown. */
+    val id: Long = 0,
 )
+
+/**
+ * One job of a GitHub Actions workflow run (`GET /repos/{o}/{r}/actions/runs/{id}/jobs`). Its [id] is the id of the check
+ * run it reports as; [status] and [conclusion] as for [GhCheckRun].
+ */
+@Serializable
+data class GhWorkflowJob(
+    val id: Long = 0, val name: String = "", val status: String = "queued", val conclusion: String? = null,
+    @SerialName("html_url") val htmlUrl: String? = null,
+)
+
+@Serializable
+private data class GhWorkflowJobPage(@SerialName("total_count") val totalCount: Int = 0, val jobs: List<GhWorkflowJob> = emptyList())
 
 /**
  * One GitHub Actions workflow run (`GET /repos/{o}/{r}/actions/runs?head_sha=`). A run that is queued but not started,
@@ -268,6 +283,8 @@ data class ChecksSummary(
     val failing: List<CheckItem> = emptyList(), val pending: List<CheckItem> = emptyList(),
     val passed: Int = 0, val total: Int = 0, val ruleBlockers: List<String> = emptyList(),
     val rules: GhBranchRules? = null,
+    /** What [read] fetched to judge the checks (null when made otherwise): an automatic re-run decides on the same data. */
+    val source: ChecksSource? = null,
 ) {
     /** GitHub's rules would refuse the merge: a rule blocker, or a failing or pending check they require. */
     val byRules: Boolean
@@ -365,7 +382,7 @@ data class ChecksSummary(
                     null
                 }
             }
-            val summary = of(status, runs, workflowRuns, rules)
+            val summary = of(status, runs, workflowRuns, rules).copy(source = ChecksSource(status, runs, workflowRuns))
             if (rules == null || base == null) return summary
             val blockers = mutableListOf<String>()
             if (rules.requiredApprovals > 0 && pr != null) {
@@ -388,6 +405,9 @@ data class ChecksSummary(
         fun byRulesOn(base: String) = "(required by the repository's rules on `$base`)"
     }
 }
+
+/** The statuses, check runs and workflow runs [ChecksSummary.read] judged one commit by. */
+data class ChecksSource(val status: GhCombinedStatus, val checkRuns: List<GhCheckRun>, val workflowRuns: List<GhWorkflowRun>)
 
 /**
  * What a merge GitHub refused means (docs/ARCHITECTURE.md §6 "GitHub refuses the merge"): every refusal that becomes a
@@ -522,6 +542,24 @@ interface GitHubClient {
      * are none (404 included). Other refusals surface as [GitHubException].
      */
     fun branchRules(org: String, repo: String, branch: String): GhBranchRules = GhBranchRules.NONE
+    /**
+     * The latest jobs of workflow run [runId] (`GET …/actions/runs/{id}/jobs?filter=latest`, at most 100). Refusals surface
+     * as [GitHubException] (docs/ARCHITECTURE.md §6 "Automatic re-run").
+     */
+    fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhWorkflowJob> =
+        throw GitHubException(501, "Reading workflow jobs is not supported")
+    /**
+     * The last [maxBytes] of the log of job [jobId] as text (`GET …/actions/jobs/{id}/logs`); null when GitHub has no log
+     * for it any more (404, 410). The log is untrusted and never stored. Other refusals surface as [GitHubException].
+     */
+    fun jobLogTail(org: String, repo: String, jobId: Long, maxBytes: Int): String? =
+        throw GitHubException(501, "Reading job logs is not supported")
+    /**
+     * Re-runs workflow run [runId]: its failed and cancelled jobs ([failedOnly], `POST …/rerun-failed-jobs`) or all of it
+     * (`POST …/rerun`, for a startup failure, which has no jobs). Refusals surface as [GitHubException].
+     */
+    fun rerunWorkflowRun(org: String, repo: String, runId: Long, failedOnly: Boolean): Unit =
+        throw GitHubException(501, "Re-running workflow runs is not supported")
     /** How many users approve pull request [number] ([GhBranchRules.approvals] over its reviews). */
     fun approvingReviews(org: String, repo: String, number: Int): Int = 0
     /** Whether commit [sha] exists in [repo] (`GET /repos/{o}/{r}/commits/{sha}`: 404 and 422 mean it does not). */
@@ -606,6 +644,11 @@ class HttpGitHub(
     private val health: GitHubHealth? = null,
 ) : GitHub {
     private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NORMAL).build()
+    /**
+     * For job logs: GitHub answers with a redirect to a short-lived URL on another host, which is followed by hand without
+     * the token ([GitHubClient.jobLogTail]).
+     */
+    private val httpNoRedirect = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build()
 
     override fun client(token: String): GitHubClient = Client(token)
     override fun cloneUrl(org: String, repo: String) = "$webUrl/$org/$repo.git"
@@ -636,10 +679,11 @@ class HttpGitHub(
          * headers and [bodyMessage], or the exception, which is rethrown unchanged).
          */
         private fun <T> exchange(
-            req: HttpRequest, path: String, handler: HttpResponse.BodyHandler<T>, bodyMessage: (HttpResponse<T>) -> String?,
+            req: HttpRequest, path: String, handler: HttpResponse.BodyHandler<T>, client: HttpClient = http,
+            bodyMessage: (HttpResponse<T>) -> String?,
         ): HttpResponse<T> {
             val r = try {
-                http.send(req, handler)
+                client.send(req, handler)
             } catch (e: Throwable) {
                 health?.recordHttpFailure(relative(path), e)
                 throw e
@@ -1075,6 +1119,54 @@ class HttpGitHub(
             return AppJson.decodeFromString(GhWorkflowRunPage.serializer(), ok(r, "GET workflow runs")).workflowRuns
         }
 
+        override fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhWorkflowJob> {
+            val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/actions/runs/$runId/jobs?filter=latest&per_page=100")
+            return AppJson.decodeFromString(GhWorkflowJobPage.serializer(), ok(r, "GET workflow jobs")).jobs.take(100)
+        }
+
+        override fun rerunWorkflowRun(org: String, repo: String, runId: Long, failedOnly: Boolean) {
+            val what = if (failedOnly) "rerun-failed-jobs" else "rerun"
+            ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/actions/runs/$runId/$what"), "re-run workflow run")
+        }
+
+        override fun jobLogTail(org: String, repo: String, jobId: Long, maxBytes: Int): String? {
+            val path = "/repos/${enc(org)}/${enc(repo)}/actions/jobs/$jobId/logs"
+            // Not followed automatically: the redirect target is another host and must never see the token.
+            val r = exchange(request("GET", path), path, HttpResponse.BodyHandlers.ofInputStream(), httpNoRedirect) { null }
+            val status = r.statusCode()
+            val stream = when {
+                status in 200..299 -> r.body()
+                status in setOf(301, 302, 303, 307, 308) -> {
+                    r.body().close()
+                    val location = r.headers().firstValue("location").orElse(null)
+                        ?: throw GitHubException(502, "GitHub GET job log failed: $status without a location")
+                    val plainAllowed = apiUrl.startsWith("http://")
+                    if (!(location.startsWith("https://") || plainAllowed && location.startsWith("http://"))) {
+                        throw GitHubException(502, "GitHub GET job log failed: the log is not served over https")
+                    }
+                    val req = HttpRequest.newBuilder(URI.create(location)).timeout(Duration.ofSeconds(30)).header("User-Agent", "agern").GET().build()
+                    val second = httpNoRedirect.send(req, HttpResponse.BodyHandlers.ofInputStream())
+                    when (second.statusCode()) {
+                        in 200..299 -> second.body()
+                        404, 410 -> { second.body().close(); return null }
+                        else -> { second.body().close(); throw GitHubException(second.statusCode(), "GitHub GET job log failed: ${second.statusCode()}") }
+                    }
+                }
+                status == 404 || status == 410 -> { r.body().close(); return null }
+                else -> {
+                    val body = r.body().use { it.readNBytes(64 * 1024).toString(Charsets.UTF_8) }
+                    throw failure(status, body, "GET job log", r.headers())
+                }
+            }
+            // The request timeout ends with the headers: the body is bounded in time by closing it.
+            val closer = logTimeouts.schedule({ runCatching { stream.close() } }, LOG_READ_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+            try {
+                return stream.use { tailOf(it, maxBytes) }
+            } finally {
+                closer.cancel(false)
+            }
+        }
+
         override fun branchRules(org: String, repo: String, branch: String): GhBranchRules = try {
             GhBranchRules.parse(paged("/repos/${enc(org)}/${enc(repo)}/rules/branches/${encBranch(branch)}?per_page=100", JsonObject.serializer()))
         } catch (e: GitHubException) {
@@ -1092,6 +1184,42 @@ class HttpGitHub(
             )
         }
     }
+}
+
+/** How long reading one job log may take ([GitHubClient.jobLogTail]). */
+private const val LOG_READ_SECONDS = 30L
+
+/** Closes job log streams that take longer than [LOG_READ_SECONDS]. */
+private val logTimeouts: java.util.concurrent.ScheduledExecutorService =
+    java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "github-log-timeout").apply { isDaemon = true } }
+
+/** At most this many bytes of a job log are read ([GitHubClient.jobLogTail]); only the tail is kept. */
+const val MAX_JOB_LOG_READ = 20L * 1024 * 1024
+
+/**
+ * The last [maxBytes] of [input] decoded leniently as UTF-8 (a split character at the start becomes a replacement), reading
+ * at most [MAX_JOB_LOG_READ] bytes.
+ */
+internal fun tailOf(input: java.io.InputStream, maxBytes: Int, maxRead: Long = MAX_JOB_LOG_READ): String {
+    val cap = maxBytes.coerceAtLeast(0)
+    val ring = ByteArray(cap)
+    var size = 0L
+    val buf = ByteArray(64 * 1024)
+    while (size < maxRead) {
+        val n = input.read(buf, 0, minOf(buf.size.toLong(), maxRead - size).toInt())
+        if (n < 0) break
+        for (i in 0 until n) if (cap > 0) ring[((size + i) % cap).toInt()] = buf[i]
+        size += n
+    }
+    if (cap == 0) return ""
+    val bytes = if (size <= cap) ring.copyOf(size.toInt()) else {
+        val start = (size % cap).toInt()
+        ring.copyOfRange(start, cap) + ring.copyOfRange(0, start)
+    }
+    return Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+        .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
 }
 
 /** How many annotated tags [GitHubClient.tagCommit] follows to reach a commit. */
