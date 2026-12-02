@@ -98,3 +98,22 @@ test('failed checks: the run needs a human, and Merge anyway names the check and
   await expect(page.locator('.run-override')).toHaveText('Merged by alice despite checks: Failed: e2e');
   await expect(mergeNode(page)).toHaveAttribute('aria-label', /despite checks/);
 });
+
+test('failed checks: check names with Markdown characters show without backslash escapes, still as links', async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page, 'alice');
+  const url = 'https://github.com/agern-e2e/demo-app/runs/3';
+  await startRun(page, `Escaped check names ${tag}`, [
+    { name: 'Manual (screenshots and PDF)', status: 'completed', conclusion: 'failure', html_url: url },
+    { name: 'CI [x]*_`', status: 'completed', conclusion: 'failure' },
+  ]);
+
+  await expect(pill(page)).toHaveText('needs human', { timeout: 60_000 });
+  const banner = page.locator('.run-error');
+  await expect(banner).toContainText('Manual (screenshots and PDF) (failure)');
+  await expect(banner).toContainText('CI [x]*_` (failure)');
+  await expect(banner).not.toContainText('\\');
+  const link = banner.getByRole('link', { name: 'Manual (screenshots and PDF)' });
+  await expect(link).toHaveAttribute('href', url);
+  await expect(link).toHaveAttribute('target', '_blank');
+});
