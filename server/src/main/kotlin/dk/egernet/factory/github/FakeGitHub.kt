@@ -500,7 +500,8 @@ class FakeGitHub(private val org: String) : GitHub {
             // Also a template repository, to create new projects from (docs/ARCHITECTURE.md §8 "New project").
             addRepo("demo-app", "A small demo web app used to try Agern without GitHub", private = false, isTemplate = true)
             // A second branch to choose as the project's base branch (docs/ARCHITECTURE.md §6 "Base branch").
-            synchronized(this) { branches.getOrPut("demo-app") { mutableSetOf() } += "dev" }
+            // A long one for the pipeline graph's title check (web/e2e/37-pipeline-titles.spec.ts).
+            synchronized(this) { branches.getOrPut("demo-app") { mutableSetOf() } += setOf("dev", "release/2026.12-payments-hotfix") }
             addRepo("private-lab", "Only visible to alice", private = true, visibleTo = setOf("alice"))
             addIssue("demo-app", "Add a dark mode toggle", "Users want a dark mode. Add a toggle in the header that remembers the choice.", listOf("enhancement"))
             addIssue("demo-app", "Crash when the list is empty", "Opening the list view with no items throws a TypeError.", listOf("bug"))
