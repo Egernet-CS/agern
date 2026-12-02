@@ -253,8 +253,8 @@ jobs:
           exit 1
       # Installs the package, PostgreSQL and Podman with apt; 'agern sandbox enable' and its
       # self-test; doctor; the server under the hardened unit reaping a leftover sandbox through the
-      # socket; PodmanIntegrationTest as the agern user inside agern.service; upgrade, prune,
-      # disable, purge. Prints PASS/FAIL per check and fails the job on any FAIL.
+      # socket; PodmanIntegrationTest as the agern user inside agern.service; agern-upgrade.path
+      # started by the agern user and its trigger limit; upgrade, prune, disable, purge. Prints PASS/FAIL per check and fails the job on any FAIL.
       - name: Sandbox host test
         env:
           VERSION: ${{ needs.deb.outputs.version }}

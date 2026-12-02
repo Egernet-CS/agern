@@ -20,7 +20,12 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   `default`, `fresh` (new user, nothing set up), `noclaude`, `observer` (logged in as `bob`),
   `loggedout` (the login page: a known user such as `alice`, any password, any six-digit code but
   `000000`), `nosandbox`,
-  `usage-none`, `usage-high`, `usage-limit`.
+  `usage-none`, `usage-high`, `usage-limit`, `upgrade-failed`, `upgrade-none`.
+- Automatic upgrades: `/admin` has the "Upgrades" card first. `default`: version 0.1.1 is available
+  and waits for one run and two agents; `upgrade-failed`: the upgrade to 0.1.1 failed (error notice)
+  and release `1.3` of `web-shop` is paused for it (the notice links to it; its release page shows the
+  `upgrade` pause line with Resume and Cancel); `upgrade-none`: up to date; `fresh`: no check has
+  reported (state unknown, with `sudo agern auto-upgrade on`).
 - Useful pages: `/` (projects), `/p/web-shop` (a project with issues and runs), `/agents`
   (live agents; click a run to open its run page), `/settings`, `/admin`. A merged run with the
   warning "UI change reviewed without screenshots" is in `/p/design-system` (issue #12).

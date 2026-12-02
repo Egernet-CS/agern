@@ -730,6 +730,9 @@ function releaseStatusLine(release: Release, running: ReleaseIssue | undefined, 
       const note = sentence(p?.note ?? 'Paused');
       if (p?.reason === 'usage_limit') return `${note}${p.resumeAt ? ` Resumes automatically ${clockTime(p.resumeAt)}.` : ''}`;
       if (p?.reason === 'credentials') return note;
+      if (p?.reason === 'upgrade') {
+        return `${note}${p.resumeAt ? ` It continues without the upgrade ${clockTime(p.resumeAt)} if the upgrade has not started by then.` : ''}`;
+      }
       if (p?.reason === 'network') return releaseNetworkLine(release, now);
       return `${note}${running ? ` #${running.number} is finishing; no further issue starts.` : ''}`;
     }

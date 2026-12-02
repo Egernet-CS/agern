@@ -3359,7 +3359,20 @@ function seed() {
   const held60 = building.issues.find((i) => i.number === 60)!;
   const run60 = db.runs.get(held60.runId!)!;
   Object.assign(held60, { prNumber: run60.prNumber, prUrl: run60.prUrl, updateAvailable: updatable(run60), updateRounds: 0, maxUpdateRounds: 2 });
-  seededRun(58, { liveFrom: (role) => role !== 'spec-writer' && role !== 'builder' }, 3);
+  if (scenario === 'upgrade-failed') {
+    // Paused between #58 and #44 for an upgrade that failed (docs/ARCHITECTURE.md §9 "Automatic upgrades").
+    seededRun(58, { liveFrom: never }, 30);
+    Object.assign(building, {
+      status: 'paused',
+      pause: {
+        reason: 'upgrade',
+        note: "The upgrade to version 0.1.1 failed: the package did not install or the new version did not start (see 'journalctl -u agern-upgrade.service'). Agern still runs version 0.1.0-mock. Resume the release when you are ready.",
+        resumeAt: null,
+      },
+    });
+  } else {
+    seededRun(58, { liveFrom: (role) => role !== 'spec-writer' && role !== 'builder' }, 3);
+  }
 
   // Releasing (step 3): finished releases with their runs, in every state of the release pull request.
   const finished = (name: string, description: string, owner: User, issues: [number, Partial<Plan>][], startedMin: number) => {

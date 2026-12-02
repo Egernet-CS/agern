@@ -39,6 +39,7 @@ import type {
   SandboxVmCheck,
   SandboxVmStatus,
   SandboxOverview,
+  UpgradeStatus,
   SandboxStatus,
   Settings,
   SoftwareRequest,
@@ -210,6 +211,8 @@ export interface Api {
   revokeSandboxApproval(repo: string): Promise<SandboxStatus>;
   /** Admin: the sandbox runtime, its limits and the sandboxes that exist right now. */
   sandboxes(): Promise<SandboxOverview>;
+  /** Admin: the automatic upgrade the server knows about and what it waits for. */
+  upgradeStatus(): Promise<UpgradeStatus>;
   /** Admin: projects (that the admin can see) whose valid definition is not approved in this version. */
   pendingSandboxes(): Promise<PendingSandbox[]>;
   /**

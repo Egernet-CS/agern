@@ -56,6 +56,8 @@ class ReleaseBuilder(
     private val merger: ReleaseMerger,
     /** Routes a member issue to its member repository, as for a single run (docs/ARCHITECTURE.md §6 "Workspace runs"). */
     private val workspaceDefs: dk.egernet.factory.workspace.WorkspaceService? = null,
+    /** Pauses the release between two issues for an upgrade (docs/ARCHITECTURE.md §9 "Automatic upgrades"); null = never. */
+    private val upgradeGate: dk.egernet.factory.UpgradeGate? = null,
 ) {
     private val log = LoggerFactory.getLogger(ReleaseBuilder::class.java)
     private val org get() = cfg.githubOrg
@@ -128,7 +130,9 @@ class ReleaseBuilder(
 
     /** `paused` → `building`, and continue. */
     suspend fun resume(id: UUID) {
+        val before = io { store.get(id) }
         if (!io { store.resume(id) }) throw conflict("The release is not paused", "release_not_paused")
+        if (before?.pauseReason == PauseReason.UPGRADE) upgradeGate?.markSkipOnce(id)
         publish(id)
         advance(id)
     }
@@ -279,6 +283,11 @@ class ReleaseBuilder(
                     if (io { store.markReady(id) }) { becameReady = true; break }
                     continue // an issue was added meanwhile, or the status changed: look again
                 }
+                // Between two issues: wait while Agern upgrades itself (nothing is running, nothing has started yet).
+                if (upgradeGate != null && io { upgradeGate.pauseBeforeNextIssue(id) }) {
+                    publish(id)
+                    return
+                }
                 val owner = r.ownerId?.let { io { users.byId(it) } }
                 if (owner?.claudeCredEnc == null) {
                     pauseForCredentials(r.id)
@@ -327,6 +336,11 @@ class ReleaseBuilder(
                 } catch (e: ApiException) {
                     if (e.code == "claude_credential_required") {
                         pauseForCredentials(r.id)
+                        return
+                    }
+                    // An install was accepted while this issue was being prepared: wait for it rather than hold the issue.
+                    if (e.code == "upgrade_in_progress" && upgradeGate != null && io { upgradeGate.pauseBeforeNextIssue(id) }) {
+                        publish(id)
                         return
                     }
                     val waited = if (Transient.isTransient(e)) networkPause(r, next, e) ?: return else ""
@@ -616,7 +630,10 @@ class ReleaseBuilder(
     /** Resumes paused releases whose automatic resume time has passed. */
     suspend fun resumeDue(now: Instant = Instant.now()) {
         for (id in io { store.dueForResume(now) }) {
+            val before = io { store.get(id) }
             if (io { store.resume(id) }) {
+                // The upgrade did not start in time: the next issue starts without it.
+                if (before?.pauseReason == PauseReason.UPGRADE) upgradeGate?.markSkipOnce(id)
                 log.info("Release {} resumes automatically", id)
                 publish(id)
                 advance(id)
@@ -624,11 +641,12 @@ class ReleaseBuilder(
         }
     }
 
-    /** Calls [resumeDue] every 30 s. */
+    /** Calls [resumeDue] every 30 s, after letting the upgrade gate notice an install that never finished. */
     fun startTicker() = scope.launch {
         while (isActive) {
             delay(30_000)
             try {
+                upgradeGate?.let { io { it.checkInstallTimeout() } }
                 resumeDue()
             } catch (e: Exception) {
                 log.warn("Automatic release resume failed: {}", Transient.describe(e))

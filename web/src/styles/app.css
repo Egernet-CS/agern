@@ -2983,6 +2983,18 @@ html.app-locked #root {
 .sc-head h2 {
   font-size: 1.15rem;
 }
+/* Admin "Upgrades" card: a few short lines and, after a failure, the error notice. */
+.upg-body {
+  display: grid;
+  gap: 8px;
+}
+.upg-body p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.upg-body .notice {
+  margin-top: 4px;
+}
 .steps {
   padding-left: 20px;
   margin: 0 0 18px;

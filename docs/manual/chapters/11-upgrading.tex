@@ -68,7 +68,8 @@ only safe if the older version tolerates the newer schema.
 
 \section{Upgrade automatically}\label{sec:auto-upgrade}
 
-Agern can install new versions by itself, when nobody's work is in progress.
+Agern can install new versions by itself, when nobody's work is in progress or between two issues of a
+release.
 
 \begin{enumerate}
   \item Turn it on, optionally for the main channel:
@@ -85,6 +86,36 @@ agern auto-upgrade status
 sudo agern auto-upgrade off
 \end{lstlisting}
 \end{enumerate}
+
+\subsection*{Between the issues of a release}
+
+A release builds its issues one after another, so the factory is rarely idle while one builds. When a
+newer version is waiting, the release stops after an issue is finished (merged, held, skipped or failed)
+and before it starts the next. Nothing running is interrupted. The release shows as paused with
+``Waiting for Agern to upgrade to version X.''; it asks the upgrade service to come at once, which
+installs the version and restarts Agern within a minute or two. The release then continues by itself with
+its next issue; finished issues are not built again.
+
+\begin{itemize}
+  \item This happens only when no other run is in progress anywhere in the factory. Otherwise the release
+    goes on and the upgrade waits for an idle moment, as before.
+  \item If the upgrade has not started within 20 minutes, the release continues without it and tries again
+    at its next gap.
+  \item If the upgrade fails (the package does not install, or the new version does not start and is rolled
+    back), the release stays paused with a note such as ``The upgrade to version X failed: \dots{}
+    Agern still runs version V. Resume the release when you are ready.'' Check the upgrade with
+    \cmd{agern auto-upgrade status} and \cmd{journalctl -u agern-upgrade.service}, then press
+    \ui{Resume} on the release page. The release does not wait for that version again.
+  \item While the upgrade installs, new runs are refused for a few minutes (``Agern is installing
+    version X and restarts in a moment.'').
+  \item The release can ask for the upgrade at most three times in ten minutes (a limit, because every
+    agent could ask). Past that, \texttt{agern-upgrade.path} shows as failed until the next check of the
+    timer, about 15 minutes later, starts it again; the timer's own checks are not limited.
+\end{itemize}
+
+You see the waiting upgrade, and what it waits for, in the \ui{Upgrades} card at the top of the admin
+page and in \cmd{agern auto-upgrade status} (lines \texttt{available}, \texttt{waiting for},
+\texttt{installing} and \texttt{last failure}).
 
 If the factory stays busy for 24 hours (\texttt{AGERN\_UPGRADE\_MAX\_WAIT\_HOURS}), the timer gives up
 on that version with a warning in the journal; \cmd{sudo agern upgrade} installs it whenever it

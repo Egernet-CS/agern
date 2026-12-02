@@ -9,7 +9,10 @@ Files
   /var/lib/agern                   data: git workspaces, per-user homes (home of the 'agern' user)
   /var/cache/agern                 current.deb / previous.deb kept for 'agern rollback' (root)
   agern.service                    the server, runs as the unprivileged 'agern' user
-  agern-upgrade.timer/.service     automatic upgrades, off by default ('agern auto-upgrade on')
+  agern-upgrade.timer/.service     automatic upgrades, off by default ('agern auto-upgrade on');
+  agern-upgrade.path               with them: installs between two issues of a building release
+                                   as soon as the server asks (touches /var/lib/agern/upgrade-request;
+                                   at most 3 runs per 10 minutes, re-armed by the next timer run)
   agern-sandbox.socket/.service    rootless Podman for build/test sandboxes, as the 'agern' user;
                                    off by default ('agern sandbox enable', which names the packages
                                    to install); storage in /var/lib/agern/containers
