@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunUpdate, Stage, Verdict } from '../../api/types';
-import { approverEscalation, buildNodes, findingStatuses, isFollowUp, openBlockers, roundName } from './model.ts';
+import { approverEscalation, buildNodes, findingStatuses, fitChars, isFollowUp, middle, openBlockers, roundName } from './model.ts';
 
 const approver = (round: number, verdict: Verdict | null, summary: string | null) =>
   ({ role: 'approver', round, verdict, summary, status: 'done' }) as unknown as Stage;
@@ -74,6 +74,10 @@ test('a sync run: spec-writer and approver skipped, nothing approved by a human,
   assert.notEqual(n.human.verdict, 'APPROVED');
   assert.equal(n.issue.title, 'sync');
   assert.equal(n.merge.title, 'push release/x');
+  assert.equal(n.merge.head, 'push');
+  assert.equal(n.merge.target, 'release/x');
+  assert.equal(buildNodes({ ...r, baseBranch: null }, new Map()).merge.title, 'push release branch');
+  assert.equal(buildNodes({ ...r, baseBranch: null }, new Map()).merge.target, 'release branch');
   assert.equal(n.merge.verdict, 'UP TO DATE');
 });
 
@@ -144,18 +148,55 @@ test('a merge despite checks is noted on the merge node', () => {
 
 // Base branch (ARCHITECTURE §6 "Base branch")
 test('the merge node names the base branch; "merge to release" only for release runs', () => {
-  assert.equal(buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: 'dev', releaseId: null, targetRepo: null }), new Map()).merge.title, 'merge to dev');
-  assert.equal(buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: 'main', releaseId: null, targetRepo: null }), new Map()).merge.title, 'merge to main');
-  assert.equal(buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: null, releaseId: null, targetRepo: null }), new Map()).merge.title, 'merge to main');
-  assert.equal(
-    buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: 'release/1.0', releaseId: 'rel-1', targetRepo: null }), new Map()).merge.title,
+  const merge = (status: Run['status'], extra: Partial<Run>) => {
+    const m = buildNodes(policyRun(status, extra), new Map()).merge;
+    assert.equal(m.title, `${m.head} ${m.target}`);
+    return [m.head, m.target, m.title];
+  };
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: 'dev', releaseId: null, targetRepo: null }), ['merge to', 'dev', 'merge to dev']);
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: 'main', releaseId: null, targetRepo: null }), ['merge to', 'main', 'merge to main']);
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: null, releaseId: null, targetRepo: null }), ['merge to', 'main', 'merge to main']);
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: 'release/1.0', releaseId: 'rel-1', targetRepo: null }), [
+    'merge to',
+    'release',
     'merge to release',
-  );
-  assert.equal(
-    buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: 'develop', releaseId: null, targetRepo: 'demo-ws-app' }), new Map()).merge.title,
+  ]);
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: 'develop', releaseId: null, targetRepo: 'demo-ws-app' }), [
+    'merge to',
+    'develop',
     'merge to develop',
-  );
-  assert.equal(buildNodes(policyRun('ready', { mergePolicy: 'github', baseBranch: 'dev', releaseId: null, targetRepo: null }), new Map()).merge.title, 'merge on GitHub');
+  ]);
+  // A workspace run names its branch also when it belongs to a release.
+  assert.deepEqual(merge('building', { mergePolicy: 'automatic', baseBranch: 'release/0.1.2', releaseId: 'rel-1', targetRepo: 'demo-ws-app' }), [
+    'merge to',
+    'release/0.1.2',
+    'merge to release/0.1.2',
+  ]);
+  assert.deepEqual(merge('ready', { mergePolicy: 'github', baseBranch: 'dev', releaseId: null, targetRepo: null }), ['merge on', 'GitHub', 'merge on GitHub']);
+  // Only the merge node has a head and a target.
+  const n = buildNodes(policyRun('building', { mergePolicy: 'automatic', baseBranch: 'dev' }), new Map());
+  assert.equal(n.human.head, null);
+  assert.equal(n.builder.target, null);
+});
+
+test('middle keeps the start and the end of a long text', () => {
+  assert.equal(middle('release/0.1.2', 16), 'release/0.1.2');
+  assert.equal(middle('exactly-16-chars', 16), 'exactly-16-chars');
+  assert.equal(middle('release/2026.12-payments-hotfix', 16), 'release/…-hotfix');
+  const long = 'feature/' + 'x'.repeat(180) + '-end';
+  for (const n of [4, 5, 14, 16, 21]) {
+    const out = middle(long, n);
+    assert.equal(out.length, n);
+    assert.equal(out.split('…').length, 2);
+    assert.ok(long.startsWith(out.slice(0, out.indexOf('…'))));
+    assert.ok(long.endsWith(out.slice(out.indexOf('…') + 1)));
+  }
+});
+
+test('fitChars counts whole characters, at least 4', () => {
+  assert.equal(fitChars(118, 7), 16);
+  assert.equal(fitChars(118, 8), 14);
+  assert.equal(fitChars(10, 8), 4);
 });
 
 const reviewer = (id: string, round: number, findings: Partial<Stage['findings'][number]>[], headline: string | null = 'h') =>

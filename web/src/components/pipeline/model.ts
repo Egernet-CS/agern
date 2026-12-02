@@ -27,6 +27,10 @@ export type NodeView = {
   endedAt: string | null;
   note: string | null;
   round: number | null;
+  /** The merge node's short head line ("merge to", "merge on", "push"); null on other nodes. */
+  head: string | null;
+  /** The merge node's target line (a branch, "release", "GitHub"); null on other nodes. `title` is `${head} ${target}`. */
+  target: string | null;
 };
 
 export const ROLE_TITLE: Record<NodeId, string> = {
@@ -115,7 +119,7 @@ const TERMINAL_FAIL = ['failed', 'cancelled'];
 export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Record<NodeId, NodeView> {
   const modelFor = (st: Stage | null, role: StageRole) => st?.model || (st?.sessionId && sessions.get(st.sessionId)?.model) || DEFAULT_MODELS[role];
   const nodes = {} as Record<NodeId, NodeView>;
-  const base = (id: NodeId): NodeView => ({ id, title: ROLE_TITLE[id], sub: null, model: null, state: 'pending', verdict: null, tone: null, stage: null, startedAt: null, endedAt: null, note: null, round: null });
+  const base = (id: NodeId): NodeView => ({ id, title: ROLE_TITLE[id], sub: null, model: null, state: 'pending', verdict: null, tone: null, stage: null, startedAt: null, endedAt: null, note: null, round: null, head: null, target: null });
 
   const sync = run.kind === 'sync';
   // A sync run belongs to no issue: its first node is the release branch it brings up to date.
@@ -176,17 +180,21 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
   const onGitHub = run.mergePolicy === 'github';
   const mergedOnGitHub = run.status === 'merged' && !!run.mergedOnGitHub;
   const prSub = run.prNumber ? `PR #${run.prNumber}` : null;
+  // The merge node draws a short head and the target on its own line, which fits a long branch name (truncated in the middle).
+  const [head, target] = run.targetRepo && run.baseBranch
+    ? ['merge to', run.baseBranch]
+    : run.releaseId
+      ? ['merge to', 'release']
+      : onGitHub
+        ? ['merge on', 'GitHub']
+        : run.baseBranch
+          ? ['merge to', run.baseBranch]
+          : ['merge to', 'main'];
   nodes.merge = {
     ...base('merge'),
-    title: run.targetRepo && run.baseBranch
-      ? `merge to ${run.baseBranch}`
-      : run.releaseId
-        ? 'merge to release'
-        : onGitHub
-          ? 'merge on GitHub'
-          : run.baseBranch
-            ? `merge to ${run.baseBranch}`
-            : ROLE_TITLE.merge,
+    title: `${head} ${target}`,
+    head,
+    target,
     state: run.status === 'merged' ? 'done' : TERMINAL_FAIL.includes(run.status) ? 'skipped' : 'pending',
     sub: mergedOnGitHub ? 'merged on GitHub' : run.status === 'ready' ? `${prSub ?? 'PR'} · waiting on GitHub` : prSub,
     tone: run.status === 'merged' ? 'pass' : null,
@@ -213,6 +221,8 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
     nodes.merge = {
       ...nodes.merge,
       title: `push ${run.baseBranch ?? 'release branch'}`,
+      head: 'push',
+      target: run.baseBranch ?? 'release branch',
       sub: run.status === 'merged' ? (pushed ? 'up to date' : 'already up to date') : pushed ? `pushed ${run.syncPushedSha!.slice(0, 7)}` : null,
       verdict: run.status === 'merged' ? 'UP TO DATE' : null,
       note: null,
@@ -227,6 +237,20 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
   };
   return nodes;
 }
+
+/**
+ * [s] cut in the middle with one "…" to at most [n] characters, keeping its start and end; unchanged when it fits.
+ */
+export function middle(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const keep = n - 1;
+  const head = Math.ceil(keep / 2);
+  const tail = Math.floor(keep / 2);
+  return `${s.slice(0, head)}…${tail > 0 ? s.slice(-tail) : ''}`;
+}
+
+/** How many characters of [charPx] pixels each fit into [widthPx] (at least 4). */
+export const fitChars = (widthPx: number, charPx: number): number => Math.max(4, Math.floor(widthPx / charPx));
 
 /** What [roundName] and [isFollowUp] read of a run. */
 type RoundsOf = Pick<Run, 'conversation'> & Partial<Pick<Run, 'updates'>>;
