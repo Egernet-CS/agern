@@ -168,8 +168,10 @@ network.
 
 A fine-grained token works too: resource owner the organization, limited to the repositories Agern
 should work on, with Contents, Issues and Pull requests read & write and Metadata read; Workflows
-read & write if runs may change workflow files; Commit statuses (and Checks, where GitHub offers it)
-read if releases should be released automatically. The organization may have to approve the token.
+read & write if runs may change workflow files; Commit statuses and Actions read for the checks
+before a merge and for automatic releases. GitHub offers fine-grained tokens no Checks permission, so
+Agern reads the GitHub Actions jobs through the Actions API instead; checks reported only by other
+check apps are not seen with such a token. The organization may have to approve the token.
 Limiting it to selected repositories is the way to narrow what Agern and its agents can touch.
 Creating a project from Agern ("New project") needs a fine-grained token with access to all
 repositories of the organization and Administration read & write. With either kind of token the
