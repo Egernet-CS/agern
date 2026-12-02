@@ -133,6 +133,11 @@ data class ProjectSettingsDto(
     val releaseTagPattern: String = DEFAULT_TAG_PATTERN,
     /** [GitHubReleaseMode]: who creates the GitHub release for the tag. */
     val githubRelease: String = GitHubReleaseMode.OFF,
+    /**
+     * Failed checks that look like cancellations, timeouts or infrastructure trouble are re-run once per head commit before
+     * the run needs a human (docs/ARCHITECTURE.md §6 "Checks before a merge", "Automatic re-run").
+     */
+    val rerunChecks: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_TAG_PATTERN = "v{name}"
@@ -141,13 +146,14 @@ data class ProjectSettingsDto(
 
 /**
  * `PUT /api/projects/{repo}/settings`, a full replacement. Omitted lists are empty lists; an omitted [baseBranch] clears it;
- * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release).
+ * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release); an omitted [rerunChecks] is on.
  */
 @Serializable
 data class ProjectSettingsReq(
     val mergePolicy: String? = null, val reviewers: List<String>? = null, val teamReviewers: List<String>? = null,
     val baseBranch: String? = null,
     val releaseTag: Boolean? = null, val releaseTagPattern: String? = null, val githubRelease: String? = null,
+    val rerunChecks: Boolean? = null,
 )
 
 /** [ProjectSettingsDto.githubRelease] (docs/ARCHITECTURE.md §6 "Tag and GitHub release"). */
@@ -684,7 +690,24 @@ data class RunDto(
     val escalation: RunEscalationDto? = null,
     /** The project files the run had (docs/ARCHITECTURE.md §5 "Project files"); null for runs from before project files. */
     val projectFiles: RunProjectFilesDto? = null,
+    /** The failed checks Agern re-ran before the merge, oldest first (docs/ARCHITECTURE.md §6 "Automatic re-run"). */
+    val checkReruns: List<RunCheckRerunDto> = emptyList(),
 )
+
+/**
+ * One automatic re-run of failed checks on head commit [sha] at [at] (docs/ARCHITECTURE.md §6 "Automatic re-run"): the
+ * workflow runs re-run, each with why. Names come from GitHub (untrusted, plain text).
+ */
+@Serializable
+data class RunCheckRerunDto(val sha: String, val at: String, val items: List<RunCheckRerunItemDto>)
+
+/**
+ * A re-run workflow run: its [name], [reason] (`cancelled`, `timed_out`, `startup_failure` or `infrastructure`) and, for
+ * `infrastructure`, the fixed label of the log marker that matched ([dk.egernet.factory.pipeline.ChecksRerun.MARKERS]);
+ * never text from the log.
+ */
+@Serializable
+data class RunCheckRerunItemDto(val name: String, val reason: String, val marker: String? = null)
 
 /** A spec's Delivery plan (docs/ARCHITECTURE.md §6 "Partial delivery"): what this run delivers and the steps that remain. */
 @Serializable
@@ -770,6 +793,11 @@ data class RunChecksDto(
     val byRules: Boolean = false,
     /** The pull request's base branch the rules were read for; null when not known. */
     val base: String? = null,
+    /**
+     * While Agern watches [sha] after the run needed a human for failed checks: until when (docs/ARCHITECTURE.md §6
+     * "Watching after a failure"); null otherwise. Never stored with the checks.
+     */
+    val watchUntil: String? = null,
 ) {
     companion object {
         const val MAX_ITEMS = 50

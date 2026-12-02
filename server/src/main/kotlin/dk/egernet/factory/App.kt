@@ -109,7 +109,7 @@ class Services(
     val webSessions = WebSessionStore(db)
     val sessions = SessionStore(db)
     val events = EventStore(db)
-    val runs = RunStore(db)
+    val runs = RunStore(db, clock)
     val settings = SettingsStore(db)
     val softwareRequests = SoftwareRequestStore(db)
     val twoFactorStore = TwoFactorStore(db)
@@ -303,6 +303,8 @@ class Services(
         releaseBuilder.startTicker()
         releaseMerger.startTicker()
         orchestrator.startFollower()
+        // Runs that need a human for failed checks: merged when the watched commit's checks pass (docs/ARCHITECTURE.md §6).
+        orchestrator.startChecksWatcher()
         attachments.startReaper(scope)
     }
 

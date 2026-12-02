@@ -108,7 +108,7 @@ together.
 | `FACTORY_SANDBOX_VM` | `ssh` | `ssh` or `off`: per-project sandbox VMs for run builders and human previews (§5 "Sandbox VMs"). `off`: runs decide `disabled`, builders get no sandbox VM tools, a preview and a check answer 409 `sandbox_vm_disabled`; definitions can still be approved. `fake` (development and end-to-end tests only, accepted only with `FACTORY_DEV_FAKE_GITHUB`): the deploy targets' fake transport |
 | `FACTORY_SANDBOX_VM_EXEC_TIMEOUT_MINUTES` | `30` | Default and maximum time for one sandbox VM command and for one whole deploy (1–1440), also capped by `FACTORY_STAGE_TIMEOUT_MINUTES`; included in the MCP tool timeouts (§5) |
 | `FACTORY_SANDBOX_VM_PREVIEW_MINUTES` | `120` | How long a human preview holds a sandbox VM (5–1440) |
-| `FACTORY_DEV_FAKE_GITHUB` | `false` | Development only, requires `FACTORY_AUTH=dev`: in-memory fake GitHub (org with `demo-app` (branches `main` and `dev`, to try a base branch, §6 "Base branch"), `private-lab` and the workspace `demo-workspace` with its members `demo-ws-app` (base branch `dev`), `demo-ws-tools` and `demo-ws-lab` (only alice can read it); issues #1–#5 of `demo-workspace` carry one, no, several and an inaccessible member's label; the submodule workspace `demo-shop` whose `.gitmodules` declares `services/api` (`demo-shop-api`, SSH URL), `web` (`demo-shop-web`, relative URL, `branch = main`), `tools/cli` (`demo-ws-tools`, whose label no issue of `demo-shop` carries, so it is missing until Agern creates it) and `vendor/icons` (another organization, context only), with issues #1–#2 labelled `demo-shop-api` and `demo-shop-web` and #3 without a member label (a run of `demo-shop` itself); tokens `fake-<login>` = classic with `repo`, `read:org`; `fake-<login>~<scope>,…` = only those scopes), local `git init` instead of clones, pushes skipped (a sync run's fast-forward push moves the local release branch instead); `<dataDir>/fake-github-checks/<repo>/<branch>.json` sets the checks of a branch's head and, with `"conflict": true`, makes its pull requests conflict, and with `"pull": "merged"` (optionally `"mergedBy": "<login>"`) or `"pull": "closed"` merges or closes an open pull request of that head on its next read, as a person on GitHub would (§6 "Releasing", "Fake-GitHub mode", "Pull requests merged or closed on GitHub") |
+| `FACTORY_DEV_FAKE_GITHUB` | `false` | Development only, requires `FACTORY_AUTH=dev`: in-memory fake GitHub (org with `demo-app` (branches `main` and `dev`, to try a base branch, §6 "Base branch"), `private-lab` and the workspace `demo-workspace` with its members `demo-ws-app` (base branch `dev`), `demo-ws-tools` and `demo-ws-lab` (only alice can read it); issues #1–#5 of `demo-workspace` carry one, no, several and an inaccessible member's label; the submodule workspace `demo-shop` whose `.gitmodules` declares `services/api` (`demo-shop-api`, SSH URL), `web` (`demo-shop-web`, relative URL, `branch = main`), `tools/cli` (`demo-ws-tools`, whose label no issue of `demo-shop` carries, so it is missing until Agern creates it) and `vendor/icons` (another organization, context only), with issues #1–#2 labelled `demo-shop-api` and `demo-shop-web` and #3 without a member label (a run of `demo-shop` itself); tokens `fake-<login>` = classic with `repo`, `read:org`; `fake-<login>~<scope>,…` = only those scopes), local `git init` instead of clones, pushes skipped (a sync run's fast-forward push moves the local release branch instead); `<dataDir>/fake-github-checks/<repo>/<branch>.json` sets the checks of a branch's head and, with `"conflict": true`, makes its pull requests conflict, and with `"pull": "merged"` (optionally `"mergedBy": "<login>"`) or `"pull": "closed"` merges or closes an open pull request of that head on its next read, as a person on GitHub would; `"jobs": {"<workflow run id>": [{"id", "name", "conclusion", "log"}]}` gives workflow runs jobs and logs, and `"rerun": {"statuses", "checkRuns", "workflowRuns"}` is what the branch reports once Agern re-ran one of the file's workflow runs (§6 "Releasing", "Fake-GitHub mode", "Pull requests merged or closed on GitHub", "Checks before a merge") |
 
 ## 4. Identity and secrets
 
@@ -1702,10 +1702,16 @@ alike. Decided by these rules alone, never by an agent.
      run") evaluates again from step 1 every 30 s, on the pull request's then-current head: a new head gets a fresh
      settle period and fresh checks. Nobody approves again; it merges as soon as they pass. The run is published when
      the checks' state, commit or detail changes.
-   - **`failed`**: no merge; `needs_human` with `failureKind` `checks` and `failedStep` `merge`. The reason names every
+   - **`failed`**: first the *automatic re-run* (below): failed GitHub Actions runs that look like a cancellation, a
+     timeout or an infrastructure problem are re-run once per head commit and the run waits as for `pending`. Otherwise
+     no merge; `needs_human` with `failureKind` `checks` and `failedStep` `merge`. The reason names every
      failed check (a Markdown link when GitHub gave an `https://` URL) and the short SHA; when a conclusion is
      `startup_failure`, `cancelled`, `timed_out` or `stale` it adds "Some checks did not run to completion (for example
-     a startup failure or a cancellation on GitHub's side). Re-run them on GitHub, then approve again." It goes on the
+     a startup failure or a cancellation on GitHub's side). Re-run them on GitHub, then approve again." Before that
+     sentence come "Agern re-ran <names> once on this commit; the checks failed again." (after a re-run) or "Agern could
+     not re-run them (<GitHub's message>)." (every re-run request refused); after it "Agern keeps watching `<sha7>`
+     until <UTC time>: if its checks pass there, the pull request is merged without a new approval." (*watching after a
+     failure*, below). It goes on the
      issue (the needs-human comment) and on the pull request ("**Agern: not merged.** …"). The pull request comment is
      posted before the run becomes `needs_human`, so a run seen as `needs_human` already has both comments.
    - **`unknown`**: a read GitHub refused (401/403/404) is `needs_human` at once (`failureKind` `checks`): "Could not
@@ -1716,7 +1722,53 @@ alike. Decided by these rules alone, never by an agent.
    (`failureKind` `checks`, `failedStep` `merge`): "Checks on `<sha7>` of <ref> did not finish within <n> minutes
    (<detail>). Approve again to wait again, or merge anyway on the run page."
 6. A later approval or merge retry of a `needs_human` run starts again at step 1 on the then-current head; nothing of
-   an earlier evaluation is reused. A `needs_human` run never starts merging by itself.
+   an earlier evaluation is reused. A `needs_human` run starts merging by itself only from a watch after failed checks
+   (below), on the watched commit.
+
+*Automatic re-run* (issue #172; `pipeline/ChecksRerun.kt`, shared by every merge gate). When the checks on head `sha`
+are `failed` without rule blockers, the project setting `rerunChecks` is on (default; `PUT /api/projects/{repo}/settings`)
+and the run has not re-run checks on `sha` yet (at most once per head commit), Agern decides from the same statuses,
+check runs and workflow runs the verdict was made of. It re-runs only when every failing item is covered: a failing
+workflow run (the latest per workflow and event) is re-runnable when it ended `cancelled`, `timed_out` or
+`startup_failure`, or `failure` with each job that did not pass (`GET …/actions/runs/{id}/jobs?filter=latest`) either
+cancelled / timed out or with a log whose last 256 KiB match an infrastructure marker (one list in `ChecksRerun.MARKERS`:
+apt/dpkg fetch and lock errors, snap install errors, DNS / connection / TLS errors, registry rate limits and 502–504
+answers, a lost or shut-down runner, a full disk); a failing check run is covered when it is a job of such a workflow
+run (same id). A failing commit status, a check run of another app, another conclusion, an unreadable job list or log,
+more than 10 failing workflow runs or 20 logs: no re-run, `needs_human` as before. Each re-runnable workflow run is
+re-run with the owner's token (`POST …/rerun-failed-jobs`; `…/rerun` for a startup failure, which has no jobs). The run
+records `checkReruns` (sha, time, per workflow run its name, the reason `cancelled` | `timed_out` | `startup_failure` |
+`infrastructure` and the marker's fixed label — never log text), its checks become `pending` "Re-running: <names>" and it
+waits in `waiting_for_checks` as usual (deadline, Merge anyway, restart). No comment is posted. For 2 minutes after the
+re-run a read that still says `failed` keeps waiting (GitHub may report the old conclusion for a moment); after that a
+`failed` read is `needs_human` with "Agern re-ran … once on this commit; the checks failed again.". A refused request
+(e.g. a fine-grained token without **Actions: read and write**, which reading jobs and logs and re-running need) falls
+back to `needs_human` with "Agern could not re-run them (…)". Job logs are fetched by following GitHub's redirect by
+hand, without the token, `https://` only, at most 20 MiB read and 30 s, and are only matched in memory. A new head
+commit may be re-run once of its own; a run keeps its newest 20 re-runs. A false positive costs one extra attempt.
+
+*Watching after a failure* (issue #172). Every merge that reaches failed checks was approved (by the owner or the
+approver agent; `merge_approved_by` keeps who), so `needs_human` for failed checks starts a **watch** of that head
+commit until the failure time plus `FACTORY_RUN_CHECKS_WAIT_MINUTES` (`runs.checks_watch_sha` / `checks_watch_until`;
+`checks.watchUntil` on the run while the recorded checks are for that commit). A server-wide watcher (every 30 s,
+reading the watched runs from the database, so a restart needs nothing resumed) reads each watched run's pull request
+with the owner's token: deadline passed → the watch ends; a new head commit → the watch ends and the new head's checks
+are recorded (an approval is needed); same head → its checks are recorded, and when they pass without rule blockers the
+run goes `needs_human` → `approving` through the approval's conversation gate (a refused gate waits for the next round)
+and merges through this gate as the original approver, without a new approval. Such a merge is **pinned**: the gate
+never merges or waits for another head; one that moved sends the run to `needs_human` with "Pull request <ref> has a
+new commit (`<old7>` → `<new7>`) since the approval for `<old7>`, so Agern did not merge it. Approve again to evaluate
+the new commit.", also when it waited for pending checks first or across a restart. The owner's approval, a merge
+retry, "Merge anyway" and an update round end the watch (they evaluate the then-current head, unpinned); so does any
+other `needs_human` reason. No watch follows a timed-out wait, rule blockers, a refused checks read or a merge refusal.
+
+*Refresh on view.* `GET /api/runs/{id}` of a `needs_human` run with `failureKind` `checks` and `failedStep` `merge`
+re-reads the pull request's head and its checks with the owner's token and records them before answering (at most once
+per 15 s per run; never merges; a GitHub problem is logged and the stored state answered), so the run page never shows
+checks of an earlier state as current.
+
+*Fake-GitHub mode* (development and e2e only): the checks file of a branch may give workflow runs jobs and logs
+(`"jobs"`) and the checks reported after a re-run (`"rerun"`), see `FACTORY_DEV_FAKE_GITHUB`.
 
 *The owner's approval* evaluates once before it answers: merged or `needs_human` as before, or the run is answered in
 `waiting_for_checks` and its job goes on; the advisor ends, and a release run settles, only when that job reaches
@@ -4168,7 +4220,8 @@ type ProjectSettings = { mergePolicy: MergePolicy;   // default 'automatic'
   baseBranch: string | null;   // §6 "Base branch": where new single runs start and merge; null = the default branch
   releaseTag: boolean;         // §6 "Tag and GitHub release": tag the merge commit (default true)
   releaseTagPattern: string;   // default 'v{name}'
-  githubRelease: 'off' | 'agern' | 'workflow' }; // default 'off'
+  githubRelease: 'off' | 'agern' | 'workflow';  // default 'off'
+  rerunChecks: boolean };      // §6 "Checks before a merge": re-run infrastructure failures once per commit (default true)
 
 type Workspace = { path: '.agern/workspace.yml' | '.gitmodules'; valid: boolean; // .gitmodules: members from the submodules
   errors: string[];            // every problem, with its path; [] when valid
@@ -4343,6 +4396,7 @@ type Run = { id: string; repo: string; issueNumber: number; issueTitle: string; 
   waiting: RunWait | null;  // while it sleeps before retrying an operation that lost the network; it keeps its status
   warnings: { round: number; roles: StageRole[]; text: string }[];  // the stages' warnings per round, oldest first
   checks: RunChecks | null;  // the checks last evaluated before a merge (§6 "Checks before a merge"); null until then
+  checkReruns: RunCheckRerun[];  // the failed checks Agern re-ran, oldest first (§6 "Checks before a merge", "Automatic re-run")
   kind: 'issue' | 'sync';         // sync: brings a release up to date; issueNumber 0, no issue (§6 "Releasing")
   syncPushedSha: string | null;    // a sync run: the commit it last pushed to its release branch
   updateRounds: number; maxUpdateRounds: number;  // update rounds started, and the run's limit (§6 "Retrying a run")
@@ -4389,7 +4443,13 @@ type RunChecks = { state: 'awaiting' | 'pending' | 'passed' | 'failed' | 'none' 
   waitingSince: string | null; deadline: string | null;   // set only while waiting_for_checks
   overriddenBy: string | null; overriddenAt: string | null;  // the owner merged anyway
   byRules: boolean;                           // GitHub's rules require checks that have not passed: no "Merge anyway"
-  base: string | null };                      // the base branch whose rules were read
+  base: string | null;                        // the base branch whose rules were read
+  watchUntil: string | null };                // needs_human: Agern watches `sha` until then (§6 "Checks before a merge")
+
+type RunCheckRerun = { sha: string; at: string;  // an automatic re-run of failed checks on `sha` (§6 "Automatic re-run")
+  items: { name: string;                      // the workflow run's name (from GitHub; plain text)
+    reason: 'cancelled' | 'timed_out' | 'startup_failure' | 'infrastructure';
+    marker: string | null }[] };              // infrastructure: the fixed label of the matched marker
 
 type RunCheckItem = { name: string; state: 'failed' | 'pending'; conclusion: string | null;
   url: string | null;                         // only https://
@@ -4739,7 +4799,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/projects/{repo}` | → `Project` | with `workspace` (read with the caller's token; members' `accessible` per caller) |
 | `PUT /api/projects/{repo}/icon` | raw image bytes (PNG, JPEG, WebP, GIF or SVG) → `Project` | admin (403 before the body is read; 404 when the admin cannot see the project). Sets or replaces the icon; 400 `empty_icon`, 413 `icon_too_large`, 415 `unsupported_icon_type`, 422 `invalid_icon` (also every refused SVG) / `icon_dimensions_too_large`; see "Project icons" below |
 | `POST /api/projects/{repo}/icon/from-repository` | `{path}` → `Project` | admin (403; 404 as above). Sets the icon from a file on the repository's default branch, read once with the admin's own GitHub token; 400 `bad_request` for an invalid path, 404 `icon_file_not_found`, then the upload's 400/413/415/422; see "Project icons" below |
-| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch?, releaseTag?, releaseTagPattern?, githubRelease? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty, an omitted, null or blank `baseBranch` clears it, and omitted release tag fields get their defaults (`true`, `v{name}`, `off`); 400 an invalid `releaseTagPattern` or `githubRelease`, or `githubRelease` other than `off` without `releaseTag` (rules in §6 "Tag and GitHub release"). 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
+| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch?, releaseTag?, releaseTagPattern?, githubRelease?, rerunChecks? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty, an omitted, null or blank `baseBranch` clears it, omitted release tag fields get their defaults (`true`, `v{name}`, `off`), and an omitted `rerunChecks` is `true` (§6 "Checks before a merge", "Automatic re-run"); 400 an invalid `releaseTagPattern` or `githubRelease`, or `githubRelease` other than `off` without `releaseTag` (rules in §6 "Tag and GitHub release"). 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
 | `DELETE /api/projects/{repo}/icon` | → `Project` | admin (403; 404 as above); removes the icon (also when there is none), `iconUrl: null` |
 | `GET /api/projects/{repo}/icon?v=<version>` | → image bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif` or `image/svg+xml`) | anyone who can see the project; 404 when not visible or no icon is set |
 | `GET /api/projects/{repo}/issues?state=open\|closed\|all` | → `Issue[]` | pull requests excluded; checks the project's runs for outside merges in the background, as `GET …/runs` |
@@ -4796,7 +4856,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/projects/{repo}/workspace/labels` | → `{ created: string[]; missing: string[] }` | creates the missing member labels with the caller's token (§5 "Member labels"); 403 `labels_forbidden`, 409 `not_a_workspace` / `workspace_invalid`, 404 when the caller cannot see the project |
 | `POST /api/projects/{repo}/runs` | `{ issueNumber }` → `Run` | needs Claude credential; 409 `active_run_exists` if the issue has an active run (after checking once whether that run's pull request was merged or closed on GitHub, which ends it); a workspace project: 409 `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible` (§6 "Workspace runs") |
 | `GET /api/runs?active=true&status=<s>` | → `Run[]` | across visible repos, newest first (max 200). `active=true`: not finished, i.e. `queued`, `spec`, `building`, `reviewing`, `approving`, `waiting_for_checks` or `needs_human`. `status`: only these statuses, repeatable and/or comma list (`?status=needs_human`); unknown status → 400. Both given: both apply |
-| `GET /api/runs/{id}` | → `Run` | reads the run's pull request first (throttled, owner's token) and ends a run whose pull request was merged or closed on GitHub before answering (§6 "Pull requests merged or closed on GitHub") |
+| `GET /api/runs/{id}` | → `Run` | reads the run's pull request first (throttled, owner's token) and ends a run whose pull request was merged or closed on GitHub before answering (§6 "Pull requests merged or closed on GitHub"); a `needs_human` run whose checks failed at the merge gets the checks of its pull request's current head re-read and recorded (throttled, never merges; §6 "Checks before a merge", "Refresh on view") |
 | `GET /api/runs/{id}/totals` | → `RunTotals` | time and cost of the run: all stages, rounds, retries and the advisor (§6 "Time and cost"); 404 like `GET /api/runs/{id}` |
 | `GET /api/runs/{id}/screenshots/{sid}` | → image bytes | anyone who may see the run (404 otherwise, and for a screenshot of another run). Served with the sniffed type, `nosniff`, a sandboxing CSP, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: private, max-age=31536000, immutable` and `Content-Disposition: inline` (`screenshot-<role>-<id8>.<ext>`). There is no upload or delete route |
 | `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
@@ -5822,6 +5882,17 @@ approver's reason when it escalated, and what merging does; errors (`checks_chan
 the page's `form-error` alert. After an overridden merge a muted line reads "Merged by <user> despite checks: <detail>".
 The diagram's merge node is `running` "waiting for checks", `failed` "checks not passed", or noted "despite checks";
 outcome nodes add their sub and note to their accessible label. The status pill reads "waiting for checks".
+When Agern re-ran failed checks (`checkReruns`, any status, also after the merge), a muted note (`role="note"`,
+"Checks re-run by Agern") below the waiting notice / error banner has one line per workflow run: "<name> was cancelled;
+re-ran it once", "… timed out; …", "… did not start (startup failure); …" or "… failed on infrastructure (<marker>); …",
+then " · `<sha7>` · <local time>". A `needs_human` run whose checks failed shows a status notice below the error banner:
+while watched (`checks.watchUntil`) "Agern keeps watching the checks on `<sha7>` until <time>. If they are re-run on GitHub
+and pass, the pull request is merged without a new approval." (failed or unknown), "Waiting: checks were re-run on
+GitHub. <detail>. The pull request is merged when they pass on `<sha7>`; Agern stops watching at <time>." with the
+pending checks (pending), or "The checks on `<sha7>` have passed; merging…"; not watched "The checks on `<sha7>` pass now.
+Approve to merge.", "Checks are running on `<sha7>` (<detail>). Approve to wait for them and merge." or "Current checks on
+`<sha7>`: <detail>.". The project page has a row "Failed checks: re-run infrastructure failures once" / "… not re-run
+automatically" with an admin-only "Change" dialog (one checkbox).
 
 **Keeping runs up to date** (§6 "Keeping runs up to date"). For the owner of a single run at `needs_human` (or `ready`
 under policy `github`) with `updateOnDemand` and without `updateAvailable`, the header shows a secondary button

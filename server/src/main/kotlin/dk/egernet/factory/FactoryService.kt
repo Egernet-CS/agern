@@ -427,6 +427,8 @@ class FactoryService(
     suspend fun getRun(user: UserRecord, runId: UUID): RunDto {
         val r = visibleRun(user, runId)
         if (orchestrator.outsideEligible(r)) orchestrator.checkOutside(runId)
+        // Failed checks at the merge: the page shows the checks of the pull request's current head, never stale ones.
+        runs.get(runId)?.let { if (orchestrator.checksRefreshEligible(it)) orchestrator.refreshChecks(runId) }
         return runs.toDto(runs.get(runId) ?: r)
     }
 
@@ -861,7 +863,7 @@ class FactoryService(
             if (mode != GitHubReleaseMode.OFF && !tag) throw badRequest("githubRelease needs releaseTag")
             return ProjectSettingsDto(
                 policy!!, list(req.reviewers, LOGIN_RE, "GitHub login", "reviewers"), list(req.teamReviewers, TEAM_RE, "team slug", "teamReviewers"),
-                validBaseBranch(req.baseBranch), tag, validTagPattern(req.releaseTagPattern), mode,
+                validBaseBranch(req.baseBranch), tag, validTagPattern(req.releaseTagPattern), mode, req.rerunChecks ?: true,
             )
         }
 

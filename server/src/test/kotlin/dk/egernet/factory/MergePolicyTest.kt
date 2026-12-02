@@ -206,6 +206,23 @@ class MergePolicyTest {
         assertEquals(listOf("true", "v{name}", "off"), listOf(omitted.str("releaseTag"), omitted.str("releaseTagPattern"), omitted.str("githubRelease")))
     }
 
+    @Test
+    fun `rerunChecks is on by default, admin only, stored and on again when omitted`() = testApplication {
+        application { agernModule(s) }
+        val admin = login("root", "pw-r")
+        val user = login("alice", "pw-a")
+        assertEquals("true", json(user.get("/api/projects/demo-app").bodyAsText()).settings().str("rerunChecks"))
+        assertEquals(403, user.putSettings("""{"mergePolicy":"automatic","rerunChecks":false}""").status.value)
+        assertEquals(true, s.projectSettings.get("demo-app").rerunChecks)
+        val off = json(admin.putSettings("""{"mergePolicy":"automatic","rerunChecks":false}""").bodyAsText()).settings()
+        assertEquals("false", off.str("rerunChecks"))
+        assertEquals(false, s.projectSettings.get("demo-app").rerunChecks)
+        assertEquals("false", json(user.get("/api/projects/demo-app").bodyAsText()).settings().str("rerunChecks"))
+        // A full replacement without it turns it on again (like releaseTag).
+        assertEquals("true", json(admin.putSettings("""{"mergePolicy":"automatic"}""").bodyAsText()).settings().str("rerunChecks"))
+        assertEquals(true, s.projectSettings.get("demo-app").rerunChecks)
+    }
+
     // ------------------------------------------------------------ owner approves
 
     @Test

@@ -191,8 +191,14 @@ class RunChecksTest {
 
     @Test
     fun `startup failures and cancellations fail with a re-run hint, an unstarted workflow waits`() {
+        s.orchestrator.checksRerunGraceMillis = 0
         onBuild = { gh.setWorkflowRun("demo-app", it, "CI", "completed", "startup_failure", url = "https://github.com/test-org/demo-app/actions/runs/7") }
-        val startup = ended(start(issue("Startup")).id)
+        val first = await(start(issue("Startup")).id, RunStatus.WAITING_FOR_CHECKS)
+        // A startup failure has no jobs: the whole workflow run is re-run, once.
+        assertEquals(1, gh.actions.count { it.startsWith("rerun demo-app ") }, gh.actions.toString())
+        gh.completeWorkflowRun("demo-app", first.branch!!, "CI", "startup_failure")
+        val startup = ended(first.id)
+        assertEquals(1, gh.actions.count { it.startsWith("rerun demo-app ") })
         assertEquals(RunStatus.NEEDS_HUMAN, startup.status)
         assertTrue(startup.error!!.contains("[CI](https://github.com/test-org/demo-app/actions/runs/7) (startup\\_failure)"), startup.error)
         assertTrue(startup.error!!.contains("Some checks did not run to completion"), startup.error)
@@ -554,5 +560,220 @@ class RunChecksTest {
         val expected = "GitHub's rules on `main` require an approving review of pull request #${run.prNumber}. Ask a reviewer to approve it on GitHub, then approve again."
         assertTrue(run.error!!.startsWith(expected), run.error)
         assertFalse(run.error!!.contains("\n"), run.error)
+    }
+
+    // ------------------------------------------------------------ automatic re-run (issue #172)
+
+    private fun reruns(id: UUID) = s.runs.toDto(s.runs.get(id)!!).checkReruns
+    private fun dto(id: UUID) = s.runs.toDto(s.runs.get(id)!!)
+
+    @Test
+    fun `a cancelled workflow run is re-run once and the run merges when it passes`() {
+        s.orchestrator.checksRerunGraceMillis = 0
+        onBuild = { gh.setWorkflowRun("demo-app", it, "Manual (screenshots and PDF)", "completed", "cancelled") }
+        val run = await(start(issue("Cancelled manual")).id, RunStatus.WAITING_FOR_CHECKS)
+        assertEquals(1, gh.actions.count { it.startsWith("rerun-failed-jobs demo-app ") }, gh.actions.toString())
+        val rerun = reruns(run.id).single()
+        assertEquals(headOf(run), rerun.sha)
+        assertEquals(listOf(RunCheckRerunItemDto("Manual (screenshots and PDF)", "cancelled")), rerun.items)
+        assertEquals("pending", dto(run.id).checks!!.state)
+        assertTrue(comments(run.prNumber!!).none { it.startsWith("**Agern: not merged.**") }, "no comment for a re-run")
+        gh.completeWorkflowRun("demo-app", run.branch!!, "Manual (screenshots and PDF)", "success")
+        val done = ended(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals(1, reruns(run.id).size, "the re-run stays on the run")
+        assertEquals(1, gh.actions.count { it.startsWith("rerun-failed-jobs demo-app ") })
+    }
+
+    @Test
+    fun `a re-run that fails again needs a human, and a failed read in the grace period keeps waiting`() {
+        s.orchestrator.checksRerunGraceMillis = 120_000
+        onBuild = { gh.setWorkflowRun("demo-app", it, "CI", "completed", "timed_out") }
+        val run = await(start(issue("Times out twice")).id, RunStatus.WAITING_FOR_CHECKS)
+        // GitHub still reports the old conclusion right after the request: within the grace period that waits.
+        gh.completeWorkflowRun("demo-app", run.branch!!, "CI", "timed_out")
+        Thread.sleep(300)
+        assertEquals(RunStatus.WAITING_FOR_CHECKS, s.runs.get(run.id)!!.status)
+        assertEquals("Re-running: CI", dto(run.id).checks!!.detail)
+        clock.advance(Duration.ofMinutes(3))
+        val done = ended(run.id)
+        assertEquals(RunStatus.NEEDS_HUMAN, done.status)
+        assertEquals(FailureKind.CHECKS, done.failureKind)
+        assertTrue(done.error!!.contains("Agern re-ran CI once on this commit; the checks failed again."), done.error)
+        assertTrue(done.error!!.contains("Re-run them on GitHub, then approve again."), done.error)
+        assertEquals(1, gh.actions.count { it.startsWith("rerun-failed-jobs demo-app ") })
+    }
+
+    @Test
+    fun `a failed job with an infrastructure marker is re-run, a plain test failure is not`() {
+        s.orchestrator.checksRerunGraceMillis = 0
+        onBuild = {
+            gh.setWorkflowRun("demo-app", it, "Debian install", "completed", "failure")
+            gh.setWorkflowJobs("demo-app", it, "Debian install", listOf(
+                dk.egernet.factory.github.FakeGitHub.FakeJob("install", "failure", "Get:1 ...\nE: Failed to fetch http://archive.ubuntu.com/x.deb\n"),
+                dk.egernet.factory.github.FakeGitHub.FakeJob("lint", "success"),
+            ))
+        }
+        val run = await(start(issue("Apt hiccup")).id, RunStatus.WAITING_FOR_CHECKS)
+        assertEquals(listOf(RunCheckRerunItemDto("Debian install", "infrastructure", "E: Failed to fetch")), reruns(run.id).single().items)
+        assertEquals("pending", dto(run.id).checks!!.state)
+        gh.completeWorkflowRun("demo-app", run.branch!!, "Debian install", "success")
+        assertEquals(RunStatus.MERGED, ended(run.id).status)
+
+        onBuild = {
+            gh.setWorkflowRun("demo-app", it, "Tests", "completed", "failure")
+            gh.setWorkflowJobs("demo-app", it, "Tests", listOf(dk.egernet.factory.github.FakeGitHub.FakeJob("unit", "failure", "3 tests failed")))
+        }
+        val red = ended(start(issue("Real failure")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, red.status)
+        assertTrue(reruns(red.id).isEmpty())
+        assertEquals(1, gh.actions.count { it.startsWith("rerun-failed-jobs demo-app ") })
+    }
+
+    @Test
+    fun `with rerunChecks off nothing is re-run`() {
+        s.projectSettings.put("demo-app", ProjectSettingsDto(rerunChecks = false), alice.id)
+        onBuild = { gh.setWorkflowRun("demo-app", it, "CI", "completed", "cancelled") }
+        val run = ended(start(issue("No re-run")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        assertTrue(gh.actions.none { it.startsWith("rerun") }, gh.actions.toString())
+        assertTrue(reruns(run.id).isEmpty())
+    }
+
+    @Test
+    fun `a refused re-run needs a human and says so`() {
+        gh.rerunFailure = 403
+        onBuild = { gh.setWorkflowRun("demo-app", it, "CI", "completed", "cancelled") }
+        val run = ended(start(issue("Refused re-run")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        assertTrue(run.error!!.contains("Agern could not re-run them (Resource not accessible by personal access token)."), run.error)
+        assertTrue(reruns(run.id).isEmpty())
+    }
+
+    // ------------------------------------------------------------ watching after failed checks (issue #172)
+
+    /** A run that needs a human because its check run `build` failed on its head. */
+    private fun failedRun(title: String): RunRecord {
+        onBuild = { gh.setCheckRun("demo-app", it, "build", "completed", "failure") }
+        val run = ended(start(issue(title)).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status, run.error)
+        assertEquals(FailureKind.CHECKS, run.failureKind)
+        return run
+    }
+
+    private fun watch() = runBlocking { s.orchestrator.watchChecksOnce() }
+
+    @Test
+    fun `checks that turn green on the watched head merge without a new approval`() {
+        val run = failedRun("Re-run on GitHub")
+        val checks = dto(run.id).checks!!
+        assertEquals(clock.now.plus(Duration.ofMinutes(60)).toString().take(16), checks.watchUntil!!.take(16))
+        assertTrue(run.error!!.contains("Agern keeps watching `${headOf(run).take(7)}` until"), run.error)
+        // Still failing: nothing happens.
+        watch()
+        assertEquals(RunStatus.NEEDS_HUMAN, s.runs.get(run.id)!!.status)
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        watch()
+        val done = ended(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertNull(done.failureKind)
+        assertEquals(headOf(run), gh.squashMergeShas[run.prNumber!!])
+        assertTrue(comments(run.issueNumber).any { it.contains("**Agern: merged**") && it.contains("approved by the approver agent") })
+        assertEquals(1, comments(run.issueNumber).count { it.startsWith("**Agern: needs a human.**") })
+        assertTrue(gh.actions.any { it == "unlabel demo-app#${run.issueNumber} needs-human" }, gh.actions.toString())
+    }
+
+    @Test
+    fun `while watched, re-run checks that are pending show as pending, then merge`() {
+        val run = failedRun("Watched pending")
+        gh.setCheckRun("demo-app", run.branch!!, "build", "in_progress")
+        watch()
+        val d = dto(run.id)
+        assertEquals(RunStatus.NEEDS_HUMAN, d.status)
+        assertEquals("pending", d.checks!!.state)
+        assertNotNull(d.checks!!.watchUntil)
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        watch()
+        assertEquals(RunStatus.MERGED, ended(run.id).status)
+    }
+
+    @Test
+    fun `a new commit ends the watch, nothing merges by itself, and an approval merges`() {
+        val run = failedRun("Watched moved")
+        gh.addCommit("demo-app", run.branch!!, "a fix")
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        watch()
+        val d = dto(run.id)
+        assertEquals(RunStatus.NEEDS_HUMAN, d.status)
+        assertNull(d.checks!!.watchUntil)
+        assertEquals(headOf(s.runs.get(run.id)!!), d.checks!!.sha)
+        assertEquals("passed", d.checks!!.state)
+        assertNull(s.orchestrator.job(run.id))
+        assertEquals(0, gh.mergeCallsOf(run.prNumber!!))
+        val merged = runBlocking { s.orchestrator.approve(alice, run.id) }
+        assertEquals(RunStatus.MERGED, merged.status, merged.error)
+    }
+
+    @Test
+    fun `after the deadline the watch ends and green checks do not merge`() {
+        val run = failedRun("Watched too long")
+        clock.advance(Duration.ofMinutes(61))
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        watch()
+        assertNull(s.runs.get(run.id)!!.checksWatchSha)
+        watch()
+        Thread.sleep(100)
+        assertEquals(RunStatus.NEEDS_HUMAN, s.runs.get(run.id)!!.status)
+        assertEquals(0, gh.mergeCallsOf(run.prNumber!!))
+    }
+
+    @Test
+    fun `the owner's approval during a watch clears it and evaluates the current head`() {
+        val run = failedRun("Approved while watched")
+        gh.setCheckRun("demo-app", run.branch!!, "build", "in_progress")
+        val approved = runBlocking { s.orchestrator.approve(alice, run.id) }
+        assertEquals(RunStatus.WAITING_FOR_CHECKS, approved.status)
+        assertNull(s.runs.get(run.id)!!.checksWatchSha)
+        // Unpinned: a new commit is followed as for any wait.
+        gh.addCommit("demo-app", run.branch!!, "another commit")
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        val done = ended(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals(headOf(done), gh.squashMergeShas[done.prNumber!!])
+    }
+
+    @Test
+    fun `a watch survives a restart`() {
+        val run = failedRun("Watched restart")
+        s.stop()
+        val s2 = Services(world.cfg, s.db, gh, world.git, world.launcher, clock = clock)
+        extraServices += s2
+        s2.recoverAfterRestart()
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        runBlocking { s2.orchestrator.watchChecksOnce() }
+        val done = runBlocking {
+            withTimeoutOrNull(10_000) { while (s2.runs.get(run.id)!!.status != RunStatus.MERGED) delay(20) }
+            s2.runs.get(run.id)!!
+        }
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+    }
+
+    @Test
+    fun `opening the run re-reads the checks of the current head and never merges`() {
+        s.orchestrator.outsideCheckMillis = 0
+        val run = failedRun("Refresh on view")
+        gh.setCheckRun("demo-app", run.branch!!, "build", "in_progress")
+        val pending = runBlocking { s.factory.getRun(alice, run.id) }
+        assertEquals(RunStatus.NEEDS_HUMAN, pending.status)
+        assertEquals("pending", pending.checks!!.state)
+        gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
+        val green = runBlocking { s.factory.getRun(alice, run.id) }
+        assertEquals("passed", green.checks!!.state)
+        Thread.sleep(100)
+        assertEquals(RunStatus.NEEDS_HUMAN, s.runs.get(run.id)!!.status)
+        assertEquals(0, gh.mergeCallsOf(run.prNumber!!))
+        // A GitHub problem answers the stored state.
+        gh.checksFailure = 502
+        assertEquals(RunStatus.NEEDS_HUMAN, runBlocking { s.factory.getRun(alice, run.id) }.status)
     }
 }
