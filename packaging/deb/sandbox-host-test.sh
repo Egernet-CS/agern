@@ -13,8 +13,12 @@
 # (NoNewPrivileges, empty capability bounding set), reaches the socket and removes leftover
 # sandboxes at startup; with --it REPO, the PodmanRuntime integration test
 # (server/src/test/.../PodmanIntegrationTest.kt) runs as the agern user INSIDE agern.service
-# (ExecStart replaced by a runtime drop-in), against the unit's socket; an upgrade keeps sandboxes
-# on without restarting the sandbox service; status and prune; 'agern sandbox disable'; purge.
+# (ExecStart replaced by a runtime drop-in), against the unit's socket; 'agern auto-upgrade on'
+# enables agern-upgrade.path, a request file written by the agern user starts agern-upgrade.service
+# (pointed at a local release directory, so it finds nothing to install), at most 3 times before the
+# path unit's trigger limit stops it, and a run like the timer's still starts and re-arms it; an
+# upgrade keeps sandboxes on without restarting the sandbox service and enables the path unit where
+# the timer is on (hosts upgraded from 0.1.1); status and prune; 'agern sandbox disable'; purge.
 #
 # Environment: AGERN_SANDBOX_TEST_IMAGE / AGERN_PODMAN_IT_IMAGE (default docker.io/library/busybox:1.36.1);
 # AGERN_IT_GRADLE_CACHE = a Gradle home in which ':server:test --tests dk.egernet.factory.PodmanIntegrationTest'
@@ -249,6 +253,94 @@ EOF
     agern start >/dev/null 2>&1 && pass "server back up after the integration test" || fail "server back up"
 fi
 
+section "automatic upgrades: agern-upgrade.path, started by the agern user, rate limited"
+# The runs started here must not replace the package under test: agern-upgrade.service gets a local
+# release directory (runtime drop-in) whose SHA256SUMS lists the installed version, so every run finds
+# nothing newer. It stays in place until the purge (the later upgrade is newer than what it lists).
+INST_SEMVER=$(cat /usr/share/agern/VERSION)
+REL="$WORK/releases"
+mkdir -p "$REL/latest/download"
+printf '%s  agern_%s_all.deb\n' "$(sha256sum "$WORK/a.deb" | cut -d' ' -f1)" "$INST_SEMVER" >"$REL/latest/download/SHA256SUMS"
+mkdir -p /run/systemd/system/agern-upgrade.service.d
+printf '[Service]\nEnvironment=AGERN_RELEASE_BASE_URL=file://%s\n' "$REL" >/run/systemd/system/agern-upgrade.service.d/zz-host-test.conf
+systemctl daemon-reload
+upg_state() { systemctl show -p ActiveState --value "$1"; }
+# The last start of agern-upgrade.service (empty or unchanged: not started since).
+upg_last() { systemctl show -p InvocationID -p ExecMainStartTimestampMonotonic --value agern-upgrade.service | tr '\n' ' '; }
+# Waits (at most 120 s) until agern-upgrade.service is not starting or running, and the path unit,
+# when it is active, watches again.
+upg_settle() {
+    local s p
+    for _ in $(seq 1 240); do
+        s=$(upg_state agern-upgrade.service)
+        p=$(systemctl show -p SubState --value agern-upgrade.path)
+        case $s in activating | active | deactivating | reloading) ;; *) [ "$p" != running ] && return 0 ;; esac
+        sleep 0.5
+    done
+    return 1
+}
+# What the server does to ask for an upgrade: overwrite the file, as the agern user.
+upg_request() { as_agern sh -c 'date +%s.%N >/var/lib/agern/upgrade-request'; }
+# upg_request_starts — true when a request starts agern-upgrade.service within 30 s (then waits for the run to end).
+upg_request_starts() {
+    local before
+    upg_settle || return 1
+    before=$(upg_last)
+    upg_request
+    for _ in $(seq 1 60); do
+        if [ "$(upg_last)" != "$before" ]; then upg_settle; return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+check "agern-upgrade.path not enabled by the install" bash -c '! systemctl is-enabled --quiet agern-upgrade.path'
+if agern auto-upgrade on >"$WORK/auto-on.log" 2>&1; then pass "agern auto-upgrade on"; else fail "agern auto-upgrade on"; cat "$WORK/auto-on.log"; fi
+# The timer may start a run of its own right away (OnBootSec has passed): stop it, so that every
+# start counted below comes from the path unit. It stays stopped (but enabled) for the rest of the
+# test: a run of its own could take the upgrade lock during the upgrade below.
+systemctl stop agern-upgrade.timer
+upg_settle || fail "agern-upgrade.service did not settle after 'auto-upgrade on'"
+check "agern-upgrade.timer enabled" systemctl is-enabled --quiet agern-upgrade.timer
+check "agern-upgrade.path enabled" systemctl is-enabled --quiet agern-upgrade.path
+eq "agern-upgrade.path active (waiting)" "active waiting" "$(upg_state agern-upgrade.path) $(systemctl show -p SubState --value agern-upgrade.path)"
+eq "path unit: TriggerLimitBurst" 3 "$(systemctl show -p TriggerLimitBurst --value agern-upgrade.path)"
+eq "path unit: TriggerLimitIntervalUSec" 10min "$(systemctl show -p TriggerLimitIntervalUSec --value agern-upgrade.path)"
+eq "service: StartLimitBurst above what the path unit and timer can start" 15 "$(systemctl show -p StartLimitBurst --value agern-upgrade.service)"
+out=$(agern auto-upgrade status 2>&1 || true)
+printf '%s' "$out" | grep -q '^server requests: *agern-upgrade.path waiting' && pass "auto-upgrade status shows the path unit" || fail "auto-upgrade status: $out"
+T_UPG=$(date +%s)
+started=0
+for i in 1 2 3; do
+    if upg_request_starts; then started=$((started + 1)); else fail "request $i as agern did not start agern-upgrade.service"; fi
+done
+eq "3 requests by the agern user start agern-upgrade.service 3 times" 3 "$started"
+eq "the started runs succeeded" success "$(systemctl show -p Result --value agern-upgrade.service)"
+journal_since agern-upgrade.service "$T_UPG" | grep -q "up to date: $INST_SEMVER installed" && pass "the started runs found nothing newer" || { fail "journal of the started runs"; journal_since agern-upgrade.service "$T_UPG" | tail -n 30; }
+eq "the package under test is still installed" "$INST_SEMVER" "$(cat /usr/share/agern/VERSION)"
+# The 4th within 10 minutes: refused, and the path unit stops watching (failed, trigger-limit-hit).
+before=$(upg_last)
+upg_request
+for _ in $(seq 1 60); do [ "$(upg_state agern-upgrade.path)" = failed ] && break; sleep 0.5; done
+eq "4th request: the path unit stops at its trigger limit" "failed trigger-limit-hit" "$(upg_state agern-upgrade.path) $(systemctl show -p Result --value agern-upgrade.path)"
+for _ in 1 2 3 4 5; do upg_request; done
+# A start would show within a second or two (the 3 accepted ones did); look for 10 s.
+for _ in $(seq 1 20); do [ "$(upg_last)" != "$before" ] && break; sleep 0.5; done
+eq "requests past the limit start nothing" "$before" "$(upg_last)"
+out=$(agern auto-upgrade status 2>&1 || true)
+printf '%s' "$out" | grep -q '^server requests: .*stopped after too many requests' && pass "auto-upgrade status says the path unit stopped" || fail "auto-upgrade status (limit hit): $out"
+# What the timer does: start the service. Not locked out by the agern user, and it re-arms the path unit.
+T_RE=$(date +%s)
+systemctl start agern-upgrade.service && pass "agern-upgrade.service starts (as from the timer) after the limit was hit" || fail "start agern-upgrade.service after the limit"
+eq "that run succeeded" success "$(systemctl show -p Result --value agern-upgrade.service)"
+journal_since agern-upgrade.service "$T_RE" | grep -q 're-armed agern-upgrade.path' && pass "the run re-armed the path unit" || { fail "re-arm message"; journal_since agern-upgrade.service "$T_RE" | tail -n 20; }
+for _ in $(seq 1 20); do [ "$(upg_state agern-upgrade.path)" = active ] && break; sleep 0.5; done
+eq "agern-upgrade.path active again" active "$(upg_state agern-upgrade.path)"
+# A host upgraded from 0.1.1 with automatic upgrades on has the timer enabled but no path unit:
+# the upgrade below must enable and start it.
+systemctl disable --now agern-upgrade.path >/dev/null 2>&1
+check "path unit disabled (as on 0.1.1) before the upgrade" bash -c '! systemctl is-enabled --quiet agern-upgrade.path'
+
 section "an upgrade keeps sandboxes on (and leaves the sandbox service running)"
 SPID=$(systemctl show -p MainPID --value agern-sandbox.service)
 ENV_SUM=$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)
@@ -292,6 +384,9 @@ eq "sandbox service not restarted by the upgrade" "$SPID" "$(systemctl show -p M
 if agern sandbox selftest >"$WORK/selftest.log" 2>&1; then pass "agern sandbox selftest after the upgrade"; else fail "selftest after upgrade"; fi
 cat "$WORK/selftest.log"
 [ "$(curl -fsS http://127.0.0.1:8080/api/health 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')" = "$B_SEMVER" ] && pass "server healthy on $B_SEMVER" || fail "server after upgrade"
+check "the upgrade enabled agern-upgrade.path (automatic upgrades were on)" systemctl is-enabled --quiet agern-upgrade.path
+eq "and started it" active "$(upg_state agern-upgrade.path)"
+check "agern-upgrade.timer still enabled" systemctl is-enabled --quiet agern-upgrade.timer
 
 section "status and prune"
 out=$(agern sandbox status 2>&1) || true
@@ -348,7 +443,12 @@ grep '^agern:\|^  - ' "$WORK/purge.log" || true
 check "sandbox storage removed" test ! -e /var/lib/agern/containers
 check "subuid range removed" bash -c '! grep -q "^agern:" /etc/subuid'
 check "units removed" test ! -e /usr/lib/systemd/system/agern-sandbox.service
-check "no agern unit left running" bash -c '! systemctl is-active --quiet agern.service agern-sandbox.service agern-sandbox.socket'
+check "no agern unit left running" bash -c '! systemctl is-active --quiet agern.service agern-sandbox.service agern-sandbox.socket agern-upgrade.timer agern-upgrade.path'
+check "upgrade units removed" test ! -e /usr/lib/systemd/system/agern-upgrade.path
+check "no enablement link left for the path unit" test ! -e /etc/systemd/system/paths.target.wants/agern-upgrade.path
+check "no enablement link left for the timer" test ! -e /etc/systemd/system/timers.target.wants/agern-upgrade.timer
+rm -rf /run/systemd/system/agern-upgrade.service.d
+systemctl daemon-reload
 
 printf '\n%s (sandbox host test): %d passed, %d failed\n' "$PRETTY_NAME" "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

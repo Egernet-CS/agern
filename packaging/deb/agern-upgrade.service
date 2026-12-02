@@ -1,16 +1,27 @@
-# Agern automatic upgrade. Started only by agern-upgrade.timer, which is disabled by default:
+# Agern automatic upgrade. Started by agern-upgrade.timer and agern-upgrade.path (when the server
+# asks for an upgrade between two issues of a release), both disabled by default:
 # `agern auto-upgrade on|off|status`. Settings (AGERN_UPGRADE_CHANNEL,
 # AGERN_UPGRADE_MAX_WAIT_HOURS) are read from /etc/agern/agern.env as data, never sourced.
 #
 # Runs as root because it installs a package. It executes only root-owned files (/usr/bin/agern,
 # apt, dpkg) and installs only an agern_*.deb from a GitHub release whose SHA-256 matches the
-# release's SHA256SUMS. It postpones the restart while runs or agents are active
-# (GET /api/internal/activity on loopback) and gives up after AGERN_UPGRADE_MAX_WAIT_HOURS.
+# release's SHA256SUMS. It tells the server on loopback what it found (POST /api/internal/upgrade),
+# asks it to accept the install right before the restart (refused while runs or agents are active;
+# an older server is asked GET /api/internal/activity instead), reports a failed install, and gives
+# up after AGERN_UPGRADE_MAX_WAIT_HOURS. Nothing the server answers or writes decides what is installed.
+#
+# The agern user's starts are limited where they come in, by TriggerLimitBurst= in
+# agern-upgrade.path (3 per 10 minutes); each run re-arms that unit.
 [Unit]
 Description=Agern automatic upgrade (installs a new release when no agent is working)
 Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 After=network-online.target
 Wants=network-online.target
+# Far above what agern-upgrade.path (3 per 10 minutes) and the timer can start together, and above
+# systemd's default (5 in 10 s): a start limit counts the timer's starts too, so the agern user must
+# never be able to reach it; when something keeps writing the trigger file, only the path unit fails.
+StartLimitIntervalSec=60s
+StartLimitBurst=15
 
 [Service]
 Type=oneshot

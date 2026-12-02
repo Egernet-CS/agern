@@ -1,0 +1,24 @@
+# Starts the Agern upgrade check as soon as the server asks for it: a building release that pauses
+# between two issues for a waiting upgrade overwrites /var/lib/agern/upgrade-request. Disabled by
+# default; enabled together with agern-upgrade.timer by `sudo agern auto-upgrade on`.
+#
+# The file is only a signal: nothing in it is read. It lets the agern user cause an extra run of the
+# same check the timer runs every 15 minutes, and nothing else; the timer keeps working on its own.
+#
+# Rate limit: at most 3 runs started through this unit per 10 minutes (the server asks once per
+# pause of a release). Past that, systemd puts this unit into the failed state (result
+# trigger-limit-hit) and it stops watching; the next run of the timer re-arms it
+# ('agern auto-upgrade run'), so an agent touching the file in a loop gets at most 3 extra checks
+# per timer interval and cannot hold back or block the timer's own runs. Needs systemd 250 or newer
+# (Debian 12: 252, Ubuntu 24.04: 255, Debian 13: 257); older versions ignore the two settings.
+[Unit]
+Description=Start the Agern upgrade check when the server asks for it
+
+[Path]
+PathChanged=/var/lib/agern/upgrade-request
+Unit=agern-upgrade.service
+TriggerLimitIntervalSec=10min
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=paths.target

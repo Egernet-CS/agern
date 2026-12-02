@@ -24,6 +24,7 @@ export function AdminPage() {
   return (
     <div className="page">
       <h1 className="page-title">Admin</h1>
+      <UpgradesCard />
       <div className="admin-grid">
         <SettingsCard />
         <RequestsCard />
@@ -165,6 +166,59 @@ function RequestsCard() {
 }
 
 /** Running sandboxes (with Stop), the runtime's limits and the projects whose definitions wait for an approval. */
+/** The automatic upgrade the server knows about and what it waits for (docs/ARCHITECTURE.md §9 "Automatic upgrades"). */
+function UpgradesCard() {
+  const q = useAsync(() => api.upgradeStatus(), [], { pollMs: 30_000 });
+  const now = useNow(30_000);
+  const u = q.data;
+  const channel = u?.channel ? ` (${u.channel} channel)` : '';
+  return (
+    <section className="card settings-card" aria-labelledby="upg-h">
+      <header className="sc-head">
+        <h2 id="upg-h">Upgrades</h2>
+      </header>
+      {q.loading && !u && <Loading />}
+      {q.error && !u && <ErrorBox error={q.error} retry={q.reload} />}
+      {u && (
+        <div className="upg-body">
+          <p className="muted small">Running version {u.runningVersion}</p>
+          {u.state === 'available' && (
+            <>
+              <p>Version {u.availableVersion} is available{channel}.</p>
+              {u.waitingFor && <p className="muted">Waiting for {u.waitingFor}.</p>}
+            </>
+          )}
+          {u.state === 'installing' && <p>Installing version {u.installingVersion}. Agern restarts in a moment.</p>}
+          {u.state === 'none' && <p>Up to date. Last checked {timeAgo(u.checkedAt, now)}.</p>}
+          {u.state === 'unknown' && (
+            <p>
+              No upgrade check has reported in the last 45 minutes. Automatic upgrades may be off: turn them on with{' '}
+              <code>sudo agern auto-upgrade on</code>.
+            </p>
+          )}
+          {u.failure && (
+            <Notice tone="error" title={`The upgrade to version ${u.failure.version} failed ${timeAgo(u.failure.at, now)}: ${u.failure.message}`}>
+              {u.pausedReleases.length > 0 && (
+                <>
+                  Paused:{' '}
+                  {u.pausedReleases.map((r, i) => (
+                    <span key={r.id}>
+                      {i > 0 && ', '}
+                      <Link to={`/p/${encodeURIComponent(r.repo)}/releases/${encodeURIComponent(r.id)}`}>
+                        release {r.name} of {r.repo}
+                      </Link>
+                    </span>
+                  ))}
+                </>
+              )}
+            </Notice>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function SandboxesCard() {
   const reconnects = useFeedReconnects();
   // Live: the server announces every sandbox container that comes or goes (admins only); the slow poll is a fallback.
