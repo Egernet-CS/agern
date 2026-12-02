@@ -42,6 +42,8 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   A workspace project (several repositories side by side) is `/p/shop-workspace`: its members are in
   the "agents & runs" pane, its issues show their member, and issue #5 has a merged workspace run.
   As `observer` (bob) the member `ios` is marked "no access".
+  Issue #6's run there (`needs_human`) merges into the long branch `release/2026.12-payments-hotfix`:
+  its merge node cuts the target line in the middle with "…".
 - Sandboxes: `web-shop` has an approved sandbox. Its merged run of issue #47 shows "review sandbox ✓"
   in the run page's sandbox line; the `ux` stage's transcript has a command block with the `review`
   chip (the app started in the read-only review sandbox). `/p/web-shop/sandbox` shows the build row

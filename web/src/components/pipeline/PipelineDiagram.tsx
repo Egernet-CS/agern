@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import type { Run } from '../../api/types';
 import { between } from '../../lib/format';
 import { useNow } from '../../lib/useNow';
-import { humanSelectable, isFollowUp, roundName, updateOf, type NodeId, type NodeView } from './model';
+import { fitChars, humanSelectable, isFollowUp, middle, roundName, updateOf, type NodeId, type NodeView } from './model';
 
 type Box = { x: number; y: number; w: number; h: number };
 type Layout = { w: number; h: number; boxes: Record<NodeId, Box>; orient: 'h' | 'v' };
@@ -21,15 +21,16 @@ const H: Layout = {
     code: { x: 674, y: 318, w: 172, h: 82 },
     gate: { x: 880, y: 176, w: 116, h: 80 },
     approver: { x: 1030, y: 168, w: 150, h: 96 },
-    merge: { x: 1246, y: 40, w: 146, h: 76 },
-    human: { x: 1246, y: 316, w: 146, h: 76 },
+    // The outcome boxes share one size; their extra height (the merge node's target line) keeps their centres.
+    merge: { x: 1246, y: 33, w: 146, h: 90 },
+    human: { x: 1246, y: 309, w: 146, h: 90 },
   },
 };
 
 const V: Layout = {
   orient: 'v',
   w: 380,
-  h: 900,
+  h: 914,
   boxes: {
     issue: { x: 90, y: 12, w: 200, h: 84 },
     'spec-writer': { x: 90, y: 126, w: 200, h: 84 },
@@ -40,8 +41,8 @@ const V: Layout = {
     code: { x: 198, y: 452, w: 156, h: 78 },
     gate: { x: 120, y: 568, w: 140, h: 64 },
     approver: { x: 90, y: 668, w: 200, h: 84 },
-    merge: { x: 30, y: 800, w: 156, h: 76 },
-    human: { x: 198, y: 800, w: 156, h: 76 },
+    merge: { x: 30, y: 800, w: 156, h: 90 },
+    human: { x: 198, y: 800, w: 156, h: 90 },
   },
 };
 
@@ -144,9 +145,14 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
   const timeText = n.state === 'running' && n.startedAt ? between(n.startedAt, null, now) : n.endedAt && n.startedAt ? between(n.startedAt, n.endedAt) : null;
   // Outcome nodes also say what they wait for or why (e.g. "waiting for checks", "checks not passed", "despite checks").
   const outcomeText = isOutcome ? [n.sub, n.note].filter(Boolean).map((t) => `, ${t}`).join('') : '';
-  const label = `${n.title}: ${STATE_TEXT[n.state]}${n.verdict ? `, verdict ${n.verdict}` : ''}${n.model ? `, model ${n.model}` : ''}${outcomeText}`;
+  // A sync run's first node shows only its branch (maybe truncated): the label carries it in full.
+  const syncBranch = n.id === 'issue' && n.title === 'sync' && n.note ? `, ${n.note}` : '';
+  const label = `${n.title}: ${STATE_TEXT[n.state]}${n.verdict ? `, verdict ${n.verdict}` : ''}${n.model ? `, model ${n.model}` : ''}${outcomeText}${syncBranch}`;
   const pad = 14;
   const maxChars = Math.floor((w - pad * 2) / 7.6);
+  // Character budgets of the monospace lines: the role line (11px, 0.12em spacing) and the merge target line (11.5px).
+  const roleChars = fitChars(w - pad * 2, 8);
+  const targetChars = fitChars(w - pad * 2, 7);
   return (
     <g
       className={cls}
@@ -183,7 +189,7 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
       ) : (
         <>
           <text className="pn-role" x={pad} y={22}>
-            {n.id === 'issue' ? (n.note ?? 'issue').toUpperCase() : n.title.toUpperCase()}
+            {n.id === 'issue' ? middle(n.note ?? 'issue', roleChars).toUpperCase() : (n.head ?? n.title).toUpperCase()}
           </text>
           {n.model && (
             <text className="pn-model" x={w - pad} y={22} textAnchor="end">
@@ -194,15 +200,17 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
             <>
               <text className="pn-main" x={pad} y={46}>{n.title}</text>
               {wrap2(n.sub ?? '', maxChars).map((line, i) => (
-                <text key={i} className="pn-sub" x={pad} y={68 + i * 15}>{line}</text>
+                // The vertical layout's issue box is lower (84): its two lines sit closer so the second stays inside.
+                <text key={i} className="pn-sub" x={pad} y={compact ? 64 + i * 14 : 68 + i * 15}>{line}</text>
               ))}
             </>
           ) : isOutcome ? (
             <>
-              <text className="pn-status" x={pad} y={48}>
+              {n.target && <text className="pn-target" x={pad} y={38}>{middle(n.target, targetChars)}</text>}
+              <text className="pn-status" x={pad} y={n.target ? 62 : 52}>
                 <tspan className="pn-icon">{STATE_ICON[n.state]}</tspan> {n.verdict ?? STATE_TEXT[n.state]}
               </text>
-              {n.sub && <text className="pn-sub" x={pad} y={67}>{trunc(n.sub, maxChars)}</text>}
+              {n.sub && <text className="pn-sub" x={pad} y={n.target ? 81 : 73}>{trunc(n.sub, maxChars)}</text>}
             </>
           ) : (
             <>

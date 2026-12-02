@@ -143,6 +143,11 @@
   font-size: 11.5px;
   fill: var(--text-3);
 }
+/* The merge node's target (a branch name): in its own case, without letter-spacing, so long names fit. */
+.pn-target {
+  font-size: 11.5px;
+  fill: var(--text-2);
+}
 .pn-status {
   font-size: 13px;
   fill: var(--text-2);
@@ -192,7 +197,9 @@
   stroke-dasharray: 4 4;
 }
 .pn--pending .pn-role,
-.pn--skipped .pn-role {
+.pn--skipped .pn-role,
+.pn--pending .pn-target,
+.pn--skipped .pn-target {
   fill: var(--text-3);
 }
 .pn--pending .pn-status,
