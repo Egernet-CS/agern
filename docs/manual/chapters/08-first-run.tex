@@ -89,7 +89,8 @@ under \ui{Show full text}. The same list is posted on the issue and on the pull 
 
 \begin{itemize}
   \item \ui{Run in sandbox} runs a blocker's commands, in order, in a fresh sandbox of the run
-    (only when the project has an approved sandbox). Each command's exit code and the end of its
+    (only when the project has an approved sandbox; in a workspace project the commands run in the
+    member repository, not in the workspace root). Each command's exit code and the end of its
     output appear next to the blocker; the run stops at the first command that fails, and the
     sandbox is removed afterwards. \ui{Stop} ends a check early. After a passing run you can choose
     \ui{Mark resolved} directly.

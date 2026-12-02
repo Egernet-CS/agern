@@ -1627,7 +1627,9 @@ update round clears it when it creates its stages. It is kept after the run ends
   `NonCancellable`) and ends `passed` (all exited 0), `failed` (a non-zero exit or a timeout), `error` (the decision
   is no longer `approved`, the sandbox could not be created, a tool error; `message` at most 2000 characters) or
   `stopped`. No request carries command text: the server runs only commands stored in the escalation, addressed by
-  blocker number.
+  blocker number. Each command runs as `sh -lc <command>` in `/workspace`, which is the run's worktree, or the target
+  member's worktree for a workspace run (§6 "Workspace runs"); git is not available there. `prompts/approver.md` and,
+  for a workspace run, the approval prompt tell the approver so.
 - **Other paths during a check.** Approve, merge anyway, update and cancel stop the check first (it ends `stopped`,
   "The run's sandbox was removed", its sandbox removed) and then behave as before; a message to the advisor is 409
   `check_running`. Server shutdown cancels the job; at start, every check still `running` becomes `stopped` ("The
@@ -2172,7 +2174,9 @@ base ref; screenshots and images (`.agern-run/`) stay relative to the agents' wo
 
 **Sandbox.** The definition is read from the target's base ref and approved per member repository; the target's
 worktree is mounted at `/workspace` (other members are not visible inside it). The sandbox's `repo` and the overview's
-visibility keep using the run's project.
+visibility keep using the run's project. This holds for **Run in sandbox** too (§6 "Escalation blockers"): a blocker's
+commands run in the target member's root, not in the workspace root the approver works in, so the approval prompt
+tells the approver to write them that way (below).
 
 **Prompts.** Every task prompt (spec, build, continue, fix, review, approval) and the advisor's `<run_context>` carry:
 
@@ -2191,6 +2195,16 @@ The issue is <org>/<workspace>#<n>; the pull request is opened in <org>/<reposit
 and write every git command as `git -C <directory>` (e.g. ``git -C app diff origin/dev...HEAD``); the UI reviewers are
 pointed to `<directory>/.agern/preview.md`. `fake-claude`'s builder commits in `<cwd>/<directory>` when its prompt has
 the "Target member directory" line, and its advisor diffs there.
+
+The approval prompt of a workspace run (`RunContext.memberDir` set; both the pipeline's approver and the update
+round's) adds, directly after its "Inspect the change with …" line (`Orchestrator.blockerCommandsLine`):
+
+```
+Blocker `commands` do not run here: the run owner runs them in the run's sandbox, where only the target member is mounted. `/workspace` there is the root of `<directory>`; the workspace root and the other members do not exist. Write every command relative to the root of `<directory>`: no `cd <directory>`, no `git -C <directory>`, no `<directory>/` path prefix. git does not work in the sandbox: never put a git command in `commands`; name it in `resolve` instead (e.g. `git -C <directory> diff <base ref>...HEAD -- <path>`, which the person runs in their own checkout).
+```
+
+Every other approval prompt (single repository, sync run, a run of the workspace repository itself) is unchanged.
+Agern never rewrites stored commands: a member repository may contain a directory of the member's name.
 
 The builder's role prompt adds: in a workspace run change only the target member; for a submodule target commit
 inside that submodule only, never commit the gitlink in the workspace repository and never run `git submodule update`
