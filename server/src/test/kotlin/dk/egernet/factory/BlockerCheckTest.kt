@@ -117,6 +117,10 @@ class BlockerCheckTest {
         assertTrue(c.results.all { it.exitCode == 0 && !it.timedOut })
         assertEquals("ran: echo build ok\n", c.results[0].output)
         assertEquals(listOf("echo build ok", "echo e2e ok"), sandboxEvents(run).map { (it["command"] as JsonPrimitive).content })
+        // Only a workspace run's approver gets the paragraph about the member's sandbox.
+        val prompt = world.launcher.byRole("approver").single().spec.prompt!!
+        assertTrue(!prompt.contains("only the target member is mounted"), prompt)
+        assertTrue(prompt.contains("`git diff origin/main...HEAD`. You cannot edit files.\n\n"), prompt)
         assertEquals(0, s.sandboxes.inUse())
         assertTrue(rt.containers.keys.none { it.contains(run.id.toString()) }, rt.containers.toString())
         // A check never changes the blocker's state; the commands count on the run's sandbox.
