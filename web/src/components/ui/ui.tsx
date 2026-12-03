@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { checkStateWords } from '../../lib/releaseGate';
 import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunCheckItem, RunStatus, SessionKind, SessionStatus } from '../../api/types';
@@ -126,6 +126,78 @@ export function IssueStateBadge({ state }: { state: ReleaseIssueState }) {
 
 export function KindBadge({ kind }: { kind: IssueKind }) {
   return <span className={`kind kind--${kind}`}>{kind}</span>;
+}
+
+/**
+ * A segmented single choice (WAI-ARIA radio group): one tab stop (the checked radio), arrow keys move to the
+ * previous/next radio and select it (wrapping), Home/End go to the first/last one; Space/Enter stay native.
+ */
+export function Segmented<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+  small = false,
+  render,
+}: {
+  label: string;
+  options: readonly T[];
+  value: T;
+  onChange: (v: T) => void;
+  small?: boolean;
+  render?: (v: T) => ReactNode;
+}) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || !options.length) return;
+    const focused = refs.current.findIndex((b) => b === e.target);
+    const from = focused >= 0 ? focused : Math.max(0, options.indexOf(value));
+    const n = options.length;
+    let to: number;
+    switch (e.key) {
+      case 'ArrowRight':
+      case 'ArrowDown':
+        to = (from + 1) % n;
+        break;
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        to = (from - 1 + n) % n;
+        break;
+      case 'Home':
+        to = 0;
+        break;
+      case 'End':
+        to = n - 1;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    refs.current[to]?.focus();
+    if (options[to] !== value) onChange(options[to]);
+  };
+  // With no option checked the first one is the group's tab stop.
+  const stop = options.includes(value) ? value : options[0];
+  return (
+    <div className={small ? 'seg seg--small' : 'seg'} role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>
+      {options.map((o, i) => (
+        <button
+          key={o}
+          ref={(el) => {
+            refs.current[i] = el;
+          }}
+          type="button"
+          role="radio"
+          aria-checked={value === o}
+          tabIndex={o === stop ? 0 : -1}
+          className={value === o ? 'is-on' : ''}
+          onClick={() => onChange(o)}
+        >
+          {render ? render(o) : o}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 export function RoleBadge({ kind }: { kind: SessionKind }) {
