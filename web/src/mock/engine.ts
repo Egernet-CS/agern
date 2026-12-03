@@ -1682,6 +1682,26 @@ export function startRun(repo: string, issueNumber: number, owner: User, started
   return r;
 }
 
+/**
+ * Test hook of the manual's screenshot tour (web/scripts/screenshots.mjs, via `window.__agernMock.addRuns`): seeds
+ * [count] finished runs of [repo], each on a new issue and each newer than every run the project had before. They push
+ * older runs out of the project page's list of the 12 newest, which the tour's self-check needs.
+ */
+export function addExtraRuns(repo: string, count: number): void {
+  const issues = db.issues[repo];
+  if (!issues) throw new MockError(404, 'not_found', `Project ${repo} not found.`);
+  const now = Date.now();
+  const newest = Math.max(now - 3600_000, ...[...db.runs.values()].filter((r) => r.repo === repo).map((r) => Date.parse(r.createdAt)));
+  // Between the newest run and a few seconds ago, so that startRun plays the pipeline at once.
+  const step = Math.max(1, Math.floor((now - 5000 - newest) / (count + 1)));
+  let number = Math.max(0, ...issues.map((i) => i.number));
+  for (let k = 0; k < count; k++) {
+    number += 1;
+    issues.push(issue(repo, number, 'task', `Extra run ${k + 1}`, 'alice', 0));
+    startRun(repo, number, alice, null, { changes: {}, liveFrom: () => false }, newest + (k + 1) * step);
+  }
+}
+
 // ---------------------------------------------------------------- escalation blockers (docs/ARCHITECTURE.md §6 "Escalation blockers")
 
 /** A structured escalation as the server stores it: every blocker open, no check yet. */
@@ -3192,7 +3212,6 @@ function seed() {
       ],
     },
   }, Date.now() - 5 * 86400_000);
-  // Recent enough to stay among the 12 runs the project page lists: the manual's retry screenshot clicks it there.
   // Keep it newer than the seeded release runs (the newsletter release's merged runs are about 3 hours old).
   const failed = startRun('web-shop', 44, bob, null, { changes: {}, liveFrom: never }, Date.now() - 1 * 3600_000);
   for (const st of failed.stages.slice(2)) {
