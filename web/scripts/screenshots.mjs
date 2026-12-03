@@ -6,8 +6,9 @@
 // plus logo.png (the Agern logo at 512 px, transparent) for the manual's title page. ONLY=<substring>
 // runs only the shots whose name contains it. CHROMIUM_PATH=<binary> uses a specific Chromium build.
 //
-// Exit status: 0 when every shot succeeded, 1 when any failed (a navigation or selector error or a
-// timeout); the failed names are listed at the end and each failure leaves NN-name-size-error.png.
+// Exit status: 0 when every shot succeeded, 1 when any failed (a navigation or selector error, a timeout, a
+// target missing from the mock data, or a failed self-check such as 35-run-retry-unlisted); the failed names are
+// listed at the end and each failure leaves NN-name-size-error.png.
 // Console errors of the page are only reported, never a failure.
 //
 // The getting-started manual (docs/manual/) includes these files: scripts/manual.sh runs this tour into
@@ -39,9 +40,10 @@ const HIDE_MOCK_FLAG = () => {
 /**
  * One screenshot. Options: `full` (the whole page), `element` (a selector: only that element, via
  * locator.screenshot()), `clip` ({ x, y, width, height } in CSS pixels of the viewport), `height` (a taller
- * viewport, so that a tall element fits without the sticky top bar covering part of it).
+ * viewport, so that a tall element fits without the sticky top bar covering part of it), `check` (a self-check:
+ * fn asserts what it needs and nothing is captured on success; a failure is reported like a failed shot).
  */
-async function shot(name, size, fn, { full = false, element = null, clip = null, height = null } = {}) {
+async function shot(name, size, fn, { full = false, element = null, clip = null, height = null, check = false } = {}) {
   if (only && !name.includes(only)) return;
   const viewport = height ? { ...sizes[size], height } : sizes[size];
   const ctx = await browser.newContext({ viewport, deviceScaleFactor: 2, reducedMotion: 'no-preference' });
@@ -53,9 +55,11 @@ async function shot(name, size, fn, { full = false, element = null, clip = null,
   const path = `${out}/${name}-${size}.png`;
   try {
     await fn(page);
-    await page.waitForTimeout(400);
-    if (element) await page.locator(element).first().screenshot({ path, timeout: 15000 });
-    else await page.screenshot({ path, fullPage: full, clip: clip ?? undefined });
+    if (!check) {
+      await page.waitForTimeout(400);
+      if (element) await page.locator(element).first().screenshot({ path, timeout: 15000 });
+      else await page.screenshot({ path, fullPage: full, clip: clip ?? undefined });
+    }
     console.log(`ok  ${name}-${size}${errors.length ? `  (console: ${errors.join(' | ').slice(0, 200)})` : ''}`);
   } catch (e) {
     failed.push(`${name}-${size}`);
@@ -82,25 +86,76 @@ const typeCode = async (page, code) => {
   await page.keyboard.type(code, { delay: 30 });
   await page.waitForTimeout(700);
 };
-const firstRunLink = async (page, text) => {
-  await page.goto(`${base}/agents`);
-  await page.waitForTimeout(1200);
-  await page.click(`.band-run:has-text("${text}")`);
-  await page.waitForTimeout(1500);
+
+// Run and release ids are random per page load (the mock creates them anew), so no URL of a run or release page
+// is stable. The tour loads the project page, looks the id up in the mock data through `window.__agernMock` (a
+// hook that only exists in mock mode, see web/src/mock/index.ts), and navigates inside the loaded page with
+// pushState + popstate, which React Router follows. It never picks a run or release by its position in a list:
+// the project page shows only the 12 newest runs, so newly seeded runs would push older targets out of it.
+const mock = async (page) => {
+  try {
+    await page.waitForFunction(() => !!window.__agernMock, null, { timeout: 10000 });
+  } catch {
+    throw new Error('window.__agernMock is missing: is the app running in mock mode (npm run dev:mock)?');
+  }
 };
-// Run and release ids are random per page load: they are reached by clicking, never by URL.
-const projectRun = async (page, path, status, title) => {
-  await go(path)(page);
-  await page.click(`.run-row--${status}:has-text("${title}")`);
-  await page.waitForSelector('[aria-label="Pipeline diagram"]');
-  await page.waitForTimeout(800);
+/** Client-side navigation inside the loaded app (a page load would create new ids). */
+const spa = (page, path) =>
+  page.evaluate((to) => {
+    history.pushState({}, '', to);
+    dispatchEvent(new PopStateEvent('popstate'));
+  }, path);
+/** Loads the project page of [repo] and waits for the mock hook; returns the time the page had loaded. */
+const loadProject = async (page, repo, scenario, settled) => {
+  const path = `/p/${repo}${scenario ? `?mock=${scenario}` : ''}`;
+  if (settled) await go(path)(page);
+  else await page.goto(base + path);
+  const loaded = Date.now();
+  await mock(page);
+  return loaded;
 };
-const release = async (page, name) => {
-  await go('/p/web-shop')(page);
-  await page.click(`.release-row:has(.rr-title:text-is("${name}"))`);
-  await page.waitForSelector('.release-issues');
+/**
+ * Opens the run page of the newest run of issue [issue] in [repo] (with [status], any status when omitted); [title]
+ * must occur in the run's issue title. Without `at`, the project page settles first (networkidle) and the run page
+ * gets 800 ms; with `at`, the run page is ready `at` ms after the page load, so a live run shows a known state.
+ * `prepare(page)` runs on the loaded project page before the lookup (the self-check seeds runs there).
+ */
+const openRun = async (page, { repo, issue, status = null, title = null, scenario = null, at = null }, prepare = null) => {
+  const loaded = await loadProject(page, repo, scenario, at == null);
+  if (prepare) await prepare(page);
+  const runs = await page.evaluate((r) => window.__agernMock.runs(r), repo);
+  const what = `run #${issue}${status ? ` (${status})` : ''}`;
+  const run = runs.find((r) => r.issueNumber === issue && (!status || r.status === status));
+  if (!run) throw new Error(`${what} not found in mock data (${repo})`);
+  if (title && !run.issueTitle.includes(title)) throw new Error(`${what} of ${repo} is "${run.issueTitle}", expected "${title}"`);
+  await spa(page, `/p/${repo}/runs/${run.id}`);
+  await page.waitForSelector('[aria-label="Pipeline diagram"]', { timeout: 10000 });
+  await page.waitForTimeout(at == null ? 800 : Math.max(0, loaded + at - Date.now()));
+};
+/** Opens the page of the release named [name] (exactly) in [repo]. */
+const openRelease = async (page, repo, name) => {
+  await loadProject(page, repo, null, true);
+  const releases = await page.evaluate((r) => window.__agernMock.releases(r), repo);
+  const rel = releases.find((r) => r.name === name);
+  if (!rel) throw new Error(`release ${name} not found in mock data (${repo})`);
+  await spa(page, `/p/${repo}/releases/${rel.id}`);
+  await page.waitForSelector('.release-issues', { timeout: 10000 });
   await page.waitForTimeout(600);
 };
+/** The first element matching [selector], once visible; fails with "<what> not found on <path>" within 10 s. */
+const need = async (page, selector, what) => {
+  const loc = page.locator(selector).first();
+  try {
+    await loc.waitFor({ state: 'visible', timeout: 10000 });
+  } catch {
+    throw new Error(`${what} not found on ${new URL(page.url()).pathname}`);
+  }
+  return loc;
+};
+// The live runs as the agents page used to open them: about 2.7 s after the page load (1.2 s there, 1.5 s on the run).
+const LIVE = 2700;
+const savedCarts = (p) => openRun(p, { repo: 'web-shop', issue: 42, title: 'Saved carts', at: LIVE });
+const newProvider = (p) => openRun(p, { repo: 'billing-service', issue: 17, status: 'needs_human', title: 'new provider', at: LIVE });
 const stageNode = (page, role) => page.locator(`[aria-label="Pipeline diagram"] [role="button"][aria-label^="${role}:" i]`).first();
 
 for (const size of ['desktop', 'phone']) {
@@ -143,18 +198,18 @@ for (const size of ['desktop', 'phone']) {
   await shot('14-observing', size, async (p) => {
     await go('/p/billing-service')(p);
     if (size === 'phone') await p.click('.project-tabs button:has-text("agents")');
-    await p.click('.agent-btn:has-text("bob")');
+    await (await need(p, '.agent-btn:has-text("bob")', 'agent of bob')).click();
     await p.waitForTimeout(2500);
   });
   await shot('15-run-live', size, async (p) => {
-    await firstRunLink(p, 'Saved carts');
+    await savedCarts(p);
   }, { full: true });
   await shot('16-run-live-later', size, async (p) => {
-    await firstRunLink(p, 'Saved carts');
+    await savedCarts(p);
     await p.waitForTimeout(16000);
   }, { full: true });
   await shot('17-run-needs-human', size, async (p) => {
-    await firstRunLink(p, 'new provider');
+    await newProvider(p);
   }, { full: true });
   await shot('18-agents', size, go('/agents'), { full: true });
   await shot('19-settings', size, go('/settings'), { full: true });
@@ -166,7 +221,7 @@ for (const size of ['desktop', 'phone']) {
   await shot('21-admin', size, go('/admin'), { full: true });
   await shot('22-admin-reset-2fa', size, async (p) => {
     await go('/admin')(p);
-    await p.click('tr:has-text("Bob") button:has-text("Reset 2FA")');
+    await (await need(p, 'tr:has-text("Bob")', 'user Bob')).locator('button:has-text("Reset 2FA")').click();
   });
   await shot('23-new-issue', size, async (p) => {
     await go('/p/web-shop')(p);
@@ -207,15 +262,15 @@ await shot('30-chat-attachment', D, async (p) => {
 }, { element: '.panel--chat' });
 
 // Runs.
-await shot('31-run-merged', D, async (p) => projectRun(p, '/p/design-system', 'merged', 'Dark theme tokens'));
+await shot('31-run-merged', D, async (p) => openRun(p, { repo: 'design-system', issue: 12, status: 'merged', title: 'Dark theme tokens' }));
 await shot('32-run-reviewer-screenshots', D, async (p) => {
-  await projectRun(p, '/p/web-shop', 'merged', 'Upgrade Ktor');
+  await openRun(p, { repo: 'web-shop', issue: 53, status: 'merged', title: 'Upgrade Ktor' });
   await stageNode(p, 'ux').click();
   await p.waitForSelector('.stage-detail .shots');
 }, { element: '.stage-detail' });
 const startRun57 = async (p) => {
   await go('/p/web-shop')(p);
-  await p.locator('.panel--issues li:has-text("#57")').locator('button:has-text("Start run")').click();
+  await (await need(p, '.panel--issues li:has-text("#57")', 'issue #57')).locator('button:has-text("Start run")').click();
   await p.waitForSelector('[aria-label="Pipeline diagram"]');
   await p.waitForSelector('.chat-steer-note', { timeout: 20000 });
   await p.waitForTimeout(2500);
@@ -223,34 +278,46 @@ const startRun57 = async (p) => {
 await shot('33-run-started', D, startRun57);
 await shot('49-run-steer', D, startRun57, { element: '.stage-detail' });
 await shot('34-run-talk', D, async (p) => {
-  await firstRunLink(p, 'new provider');
+  await newProvider(p);
   await p.click('button:has-text("Talk to the agent")');
   await p.locator('.conv-panel textarea').fill('Why did the approver escalate, and is the new provider covered by tests?');
   await p.keyboard.press('Enter');
   await p.waitForTimeout(6000);
 }, { element: '.conv-panel' });
-await shot('35-run-retry', D, async (p) => {
-  // bob's failed run: only its owner may retry it.
-  await projectRun(p, '/p/web-shop?mock=observer', 'failed', 'Move product images');
-  await p.click('button:has-text("Retry…")');
-  await p.waitForSelector('dialog[open], [role="dialog"]');
+// bob's failed run: only its owner may retry it.
+const RETRY_RUN = { repo: 'web-shop', issue: 44, status: 'failed', title: 'Move product images', scenario: 'observer' };
+const openRetry = async (p, prepare = null) => {
+  await openRun(p, RETRY_RUN, prepare);
+  await p.click('button:has-text("Retry…")', { timeout: 10000 });
+  await p.waitForSelector('dialog[open], [role="dialog"]', { timeout: 10000 });
   await p.waitForTimeout(600);
-});
+};
+await shot('35-run-retry', D, (p) => openRetry(p));
+// Self-check: 35-run-retry still works when #44 is no longer among the 12 runs the project page lists.
+// The extra runs live in the loaded page's mock, so they are seeded inside openRun, before the lookup.
+await shot('35-run-retry-unlisted', D, (p) =>
+  openRetry(p, async () => {
+    const index = await p.evaluate(() => {
+      window.__agernMock.addRuns('web-shop', 15);
+      return window.__agernMock.runs('web-shop').findIndex((r) => r.issueNumber === 44 && r.status === 'failed');
+    });
+    if (index < 12) throw new Error('self-check is void: run #44 is still among the 12 newest runs');
+  }), { check: true });
 
 // Run pages without their long transcripts: the head and the diagram fill the viewport.
-await shot('50-run-reviewing', D, async (p) => firstRunLink(p, 'Saved carts'));
-await shot('51-run-needs-human', D, async (p) => firstRunLink(p, 'new provider'));
-await shot('52-run', 'phone', async (p) => firstRunLink(p, 'Saved carts'));
+await shot('50-run-reviewing', D, savedCarts);
+await shot('51-run-needs-human', D, newProvider);
+await shot('52-run', 'phone', savedCarts);
 
 // Releases.
 await shot('36-project-releases', D, async (p) => {
   await go('/p/web-shop')(p);
   await p.locator('.release-list').first().scrollIntoViewIfNeeded();
 }, { element: '.panel--activity' });
-await shot('37-release-planning', D, async (p) => release(p, '1.4'), { full: true });
-await shot('38-release-building', D, async (p) => release(p, '1.3'), { full: true });
-await shot('39-release-ready', D, async (p) => release(p, '1.2'), { full: true });
-await shot('40-release-mode', D, async (p) => release(p, '1.4'), { element: '.release-mode' });
+await shot('37-release-planning', D, async (p) => openRelease(p, 'web-shop', '1.4'), { full: true });
+await shot('38-release-building', D, async (p) => openRelease(p, 'web-shop', '1.3'), { full: true });
+await shot('39-release-ready', D, async (p) => openRelease(p, 'web-shop', '1.2'), { full: true });
+await shot('40-release-mode', D, async (p) => openRelease(p, 'web-shop', '1.4'), { element: '.release-mode' });
 await shot('41-new-release', D, async (p) => {
   await go('/p/web-shop')(p);
   await p.click('[aria-label="New release"]');
