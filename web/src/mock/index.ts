@@ -8,6 +8,8 @@
 // repo_create_forbidden, `noscope` → 403 github_scope_missing, `novisibility` → 403 visibility_not_allowed,
 // `unavailable` → 502 github_error; `internal-tools` (a repository alice cannot see, so not in existingNames) and any
 // existing mock project → 409 repo_name_taken; an invalid name → 422 invalid_repo_name. Scenario `fresh`: 403 forbidden.
+// Test hook: `window.__agernMock` (end of this file) lets the manual's screenshot tour (web/scripts/screenshots.mjs) look up
+// run and release ids, which are random per page load. This module is only bundled in mock mode.
 import { ApiError, type Api, type Channel } from '../api/api';
 import * as deploy from './deploy';
 import * as projectFiles from './files';
@@ -45,6 +47,7 @@ const SCREENSHOT_BEFORE_SVG =
   );
 import { isRunActive, isSessionActive, type AgentSession, type CreateProjectBody, type NewProjectOptions, type Project, type Attachment, type ClientConfig, type Issue, type LoginStep, type McpToken, type Preferences, type Release, type Run, type StageRole, type User } from '../api/types';
 import {
+  addExtraRuns,
   announceIssue,
   announceProject,
   assignIssues,
@@ -936,3 +939,31 @@ export const mockApi: Api = {
   },
 };
 
+
+/** A run as the screenshot tour's hook lists it. */
+type MockRunRef = { id: string; issueNumber: number; issueTitle: string; status: Run['status']; createdAt: string };
+/** A release as the screenshot tour's hook lists it. */
+type MockReleaseRef = { id: string; name: string; status: Release['status'] };
+
+declare global {
+  interface Window {
+    /** Mock mode only: lookups for web/scripts/screenshots.mjs (read-only apart from `addRuns`, which its self-check uses). */
+    __agernMock?: {
+      /** The project's runs, newest first (like `projectRuns`). */
+      runs(repo: string): MockRunRef[];
+      releases(repo: string): MockReleaseRef[];
+      /** Seeds [count] finished runs on new issues, newer than every run the project had before. */
+      addRuns(repo: string, count: number): void;
+    };
+  }
+}
+
+window.__agernMock = {
+  runs: (repo) =>
+    [...db.runs.values()]
+      .filter((r) => r.repo === repo)
+      .sort(byNewest)
+      .map((r) => ({ id: r.id, issueNumber: r.issueNumber, issueTitle: r.issueTitle, status: r.status, createdAt: r.createdAt })),
+  releases: (repo) => releasesOf(repo).map((r) => ({ id: r.id, name: r.name, status: r.status })),
+  addRuns: (repo, count) => addExtraRuns(repo, count),
+};

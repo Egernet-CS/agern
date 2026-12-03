@@ -65,4 +65,4 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
 - The app is a single-page app: with Chromium's `--screenshot`, pass `--virtual-time-budget=8000`,
   or the page is captured before it renders. With Playwright, wait for `networkidle` and a selector.
 - There is one (dark) theme. Check narrow layouts at 390 px width.
-- `web/scripts/screenshots.mjs` is a Playwright tour of the mock app that shows how to reach most screens.
+- `web/scripts/screenshots.mjs` is a Playwright tour of the mock app that shows how to reach most screens. It finds run and release ids through `window.__agernMock` (mock mode only), because they are random per page load.
