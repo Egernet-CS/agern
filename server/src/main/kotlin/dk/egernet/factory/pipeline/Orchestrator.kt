@@ -190,6 +190,12 @@ class Orchestrator(
     /** How long a run waits for its checks before it needs a human (FACTORY_RUN_CHECKS_WAIT_MINUTES; tests shorten it). */
     @Volatile var checksWaitLimit: java.time.Duration = java.time.Duration.ofMinutes(cfg.runChecksWaitMinutes)
 
+    /**
+     * After Agern re-ran failed checks of a head commit, how long a read that still says "failed" counts as the re-run not
+     * having shown up yet (docs/ARCHITECTURE.md §6 "Automatic re-run"; tests shorten it).
+     */
+    @Volatile var checksRerunGraceMillis = 120_000L
+
     /** The database keeps microseconds: compare at that precision, or a rounded-up "seen" lies after "now". */
     private fun now(): java.time.Instant = clock.instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
 
@@ -832,6 +838,7 @@ class Orchestrator(
             if (after.status == RunStatus.WAITING_FOR_CHECKS) {
                 runs.setStatus(runId, RunStatus.APPROVING, clearError = true)
                 runs.clearChecksWait(runId)
+                runs.clearChecksWatch(runId)
             } else {
                 startMerging(runId)
             }
@@ -872,7 +879,7 @@ class Orchestrator(
      * Changes made in the conversation are reviewed before the run can be merged (docs/ARCHITECTURE.md §6 "Conversation at
      * needs human"): enforced here, from server state, for every way to merge a run that needs a human.
      */
-    private suspend fun startMerging(runId: UUID) {
+    private suspend fun startMerging(runId: UUID, keepWatch: Boolean = false) {
         talkLocks.computeIfAbsent(runId) { Mutex() }.withLock {
             val r = runs.get(runId)!!
             if (r.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${r.status}, not needs_human")
@@ -893,6 +900,8 @@ class Orchestrator(
             try {
                 r.advisorSessionId?.let { agents.stopAdvisor(it, ended = false) }
                 runs.setStatus(runId, RunStatus.APPROVING, clearError = true)
+                // A person (or a retry) takes over: the merge evaluates the then-current head, not the watched one.
+                if (!keepWatch) runs.clearChecksWatch(runId)
             } finally {
                 ending -= runId
             }
@@ -3685,7 +3694,11 @@ class Orchestrator(
      * The run waits for a human: label, issue comment, status. With a structured [escalation] the comment carries its
      * Markdown block, and the pull request gets the same first line and block (docs/ARCHITECTURE.md §6 "Escalation blockers").
      */
-    private fun needsHuman(run: RunRecord, owner: UserRecord, reason: String, escalation: dk.egernet.factory.RunEscalationDto? = null) {
+    private fun needsHuman(
+        run: RunRecord, owner: UserRecord, reason: String, escalation: dk.egernet.factory.RunEscalationDto? = null, keepWatch: Boolean = false,
+    ) {
+        // Only failed checks are watched afterwards ([checksFailed]); any other reason ends a watch.
+        if (!keepWatch) runs.clearChecksWatch(run.id)
         val client = gh(owner)
         val block = escalation?.let { Verdicts.escalationMarkdown(it) }?.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty()
         bestEffort { client.addLabels(org, run.repo, run.issueNumber, listOf("needs-human")) }
@@ -3818,6 +3831,7 @@ class Orchestrator(
         val run = runs.get(runId) ?: return
         // Still waiting (the job goes on, e.g. a merge anyway stopped it): a release must never see this as settled.
         if (run.status == RunStatus.WAITING_FOR_CHECKS) return
+        if (run.status != RunStatus.NEEDS_HUMAN && run.checksWatchSha != null) runs.clearChecksWatch(runId)
         // Merged, or cancelled because the gate found the pull request closed on GitHub: the conversation is over.
         if (run.status == RunStatus.MERGED || run.status == RunStatus.CANCELLED) run.advisorSessionId?.let { agents.endAdvisor(it) }
         publish(runId)
@@ -3838,6 +3852,138 @@ class Orchestrator(
         }
         if (waiting.isNotEmpty()) log.info("Resumed waiting for checks of {} run(s) after restart", waiting.size)
         return waiting.map { it.id }
+    }
+
+    // ------------------------------------------------------------ watching after failed checks (docs/ARCHITECTURE.md §6)
+
+    /** Per run: serialises the watch of its checks and the refresh on view ([watchChecksOnce], [refreshChecks]). */
+    private val checksWatchLocks = ConcurrentHashMap<UUID, Mutex>()
+    private val checksRefreshAt = ConcurrentHashMap<UUID, Long>()
+
+    /**
+     * The watcher of runs that need a human for failed checks (docs/ARCHITECTURE.md §6 "Watching after a failure"): one
+     * [watchChecksOnce] every [checksPollMillis]. The watched runs are read from the database each round, so a restart
+     * needs nothing resumed.
+     */
+    fun startChecksWatcher(): Job = scope.launch {
+        while (true) {
+            kotlinx.coroutines.delay(checksPollMillis)
+            try {
+                watchChecksOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("Watching the checks of runs failed: {}", Transient.describe(e))
+            }
+        }
+    }
+
+    /**
+     * One round over the watched runs: each one's pull request and the checks on its head are read; a watch past its
+     * deadline or whose head moved ends; green checks on the watched head start the merge without a new approval.
+     */
+    suspend fun watchChecksOnce() {
+        val watched = withContext(Dispatchers.IO) { runs.watchedForChecks() }
+        for (r in watched) {
+            try {
+                checksWatchLocks.computeIfAbsent(r.id) { Mutex() }.withLock { watchStep(r.id, mayMerge = true) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("Run {}: watching its checks failed: {}", r.id, Transient.describe(e))
+            }
+        }
+    }
+
+    /** Whether opening run [run] re-reads its checks ([refreshChecks]): it needs a human for failed checks at the merge. */
+    fun checksRefreshEligible(run: RunRecord): Boolean =
+        run.status == RunStatus.NEEDS_HUMAN && run.failureKind == FailureKind.CHECKS && run.failedStep == FailedStep.MERGE && run.prNumber != null
+
+    /**
+     * Re-reads the head of the pull request of [runId] and the checks on it with the owner's token and records them, so the
+     * run page never shows checks of an earlier state as current (docs/ARCHITECTURE.md §6 "Checks before a merge"). Only
+     * for [checksRefreshEligible] runs; at most once per [outsideCheckMillis] per run; never merges; never throws for a
+     * GitHub problem (logged).
+     */
+    suspend fun refreshChecks(runId: UUID) {
+        checksWatchLocks.computeIfAbsent(runId) { Mutex() }.withLock {
+            val run = runs.get(runId) ?: return
+            if (!checksRefreshEligible(run)) return
+            val now = System.nanoTime()
+            val last = checksRefreshAt[runId]
+            if (last != null && (now - last) / 1_000_000 < outsideCheckMillis) return
+            checksRefreshAt[runId] = now
+            try {
+                watchStep(runId, mayMerge = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("Run {}: refreshing its checks failed: {}", runId, Transient.describe(e))
+            }
+        }
+    }
+
+    /**
+     * One look at a run that needs a human for failed checks: reads its pull request's head and the checks on it and
+     * records them. Ends a watch whose deadline passed or whose head moved. With [mayMerge], green checks on the watched
+     * head (no rule blockers) start the merge as the original approver. Called under the run's [checksWatchLocks].
+     */
+    private suspend fun watchStep(runId: UUID, mayMerge: Boolean) {
+        var run = runs.get(runId) ?: return
+        if (!checksRefreshEligible(run)) return
+        val pr = run.prNumber ?: return
+        val until = run.checksWatchUntil
+        if (run.checksWatchSha != null && (until == null || !now().isBefore(until))) {
+            log.info("Run {}: stopped watching the checks on {} (deadline passed)", runId, run.checksWatchSha?.take(7))
+            withContext(Dispatchers.IO) { runs.clearChecksWatch(runId) }
+            publish(runId)
+            if (mayMerge) return
+            run = runs.get(runId) ?: return
+        }
+        val watched = run.checksWatchSha
+        if (mayMerge && watched == null) return
+        val owner = users.byId(run.ownerId) ?: return
+        val client = access.client(owner) ?: return
+        val info = try {
+            withContext(Dispatchers.IO) { client.getPull(org, prRepo(run), pr) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.info("Run {}: reading pull request {} for its checks failed: {}", runId, prRef(run, pr), Transient.describe(e))
+            return
+        } ?: return
+        // Merged or closed: left to checkOutside.
+        if (info.state != "open" || info.merged) return
+        val sha = info.head.sha
+        val base = info.base.ref.takeIf { it.isNotEmpty() } ?: run.baseBranch ?: "main"
+        val ev = withContext(Dispatchers.IO) { evaluateChecks(run, client, sha, base, pr) }
+        if (watched != null && sha != watched) {
+            // A new commit: the approval was for the watched one, so nothing merges by itself any more.
+            log.info("Run {}: pull request {} has a new head {} (watched {}); stopped watching", runId, prRef(run, pr), sha.take(7), watched.take(7))
+            withContext(Dispatchers.IO) {
+                runs.clearChecksWatch(runId)
+                recordChecks(runId, ev.summary, sha, base)
+            }
+            publish(runId)
+            return
+        }
+        withContext(Dispatchers.IO) { recordChecks(runId, ev.summary, sha, base) }
+        if (!mayMerge || watched == null) return
+        if (ev.refusal != null || ev.summary.ruleBlockers.isNotEmpty() || ev.summary.state !in ReleaseChecksState.GREEN) return
+        if (jobs[runId]?.isActive == true) return
+        try {
+            startMerging(runId, keepWatch = true)
+        } catch (e: ApiException) {
+            log.info("Run {}: the checks on {} passed, but the merge cannot start yet: {}", runId, sha.take(7), e.message)
+            return
+        }
+        val approvedBy = runs.get(runId)?.mergeApprovedBy
+        log.info("Run {}: the checks on the watched head {} passed; merging as approved by {}", runId, sha.take(7), approvedBy ?: "the approver agent")
+        publish(runId)
+        launchJob(runId) {
+            mergeWithChecks(runId, approvedBy = approvedBy)?.let { updateAfterGate(runId, it) }
+            finishMerge(runId)
+        }
     }
 
     /**
@@ -3896,6 +4042,18 @@ class Orchestrator(
             }
             read = null
             val sha = info.head.sha
+            // A merge started by the watch is pinned to the watched head (docs/ARCHITECTURE.md §6 "Watching after a failure").
+            val pinned = runs.get(run.id)?.checksWatchSha
+            if (pinned != null && pinned != sha) {
+                runs.clearChecksWatch(run.id)
+                runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
+                needsHuman(
+                    run, owner,
+                    "Pull request ${prRef(run, pr)} has a new commit (`${pinned.take(7)}` → `${sha.take(7)}`) since the approval for " +
+                        "`${pinned.take(7)}`, so Agern did not merge it. Approve again to evaluate the new commit.",
+                )
+                return MergeStep.Done
+            }
             // The rules of the pull request's base branch (docs/ARCHITECTURE.md §6 "Checks").
             val base = info.base.ref.takeIf { it.isNotEmpty() } ?: run.baseBranch
                 ?: runCatching { client.getRepo(org, prRepo(run))?.defaultBranch }.getOrNull() ?: "main"
@@ -3906,6 +4064,11 @@ class Orchestrator(
                 recordChecks(runId, ev.summary.copy(state = ReleaseChecksState.PENDING, detail = refusedAt.third), sha, base, byRules = true)
                 return MergeStep.Wait
             }
+            // Failed checks that are re-run (or whose re-run has not shown up yet) are recorded as pending, never as failed first.
+            val rerun = if (ev.summary.state == ReleaseChecksState.FAILED && ev.summary.ruleBlockers.isEmpty()) {
+                rerunOrGrace(run, client, sha, base, ev.summary)
+            } else null
+            if (rerun?.waiting == true) return MergeStep.Wait
             val checks = recordChecks(runId, ev.summary, sha, base)
             when {
                 ev.summary.ruleBlockers.isNotEmpty() -> {
@@ -3941,7 +4104,7 @@ class Orchestrator(
                     return MergeStep.Done
                 }
                 ev.summary.state == ReleaseChecksState.FAILED -> {
-                    checksFailed(run, owner, client, pr, ev.summary, checks)
+                    checksFailed(run, owner, client, pr, ev.summary, checks, rerun?.note.orEmpty())
                     return MergeStep.Done
                 }
                 ev.refusal != null -> {
@@ -4117,9 +4280,12 @@ class Orchestrator(
      * Failed checks: no merge; needs a human, with the checks named on the issue and on the pull request. The status is
      * set last, so a run seen as `needs_human` already has its comments. Blocking.
      */
-    private fun checksFailed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int, summary: ChecksSummary, checks: RunChecksDto) {
+    private fun checksFailed(
+        run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int, summary: ChecksSummary, checks: RunChecksDto, note: String = "",
+    ) {
         val incomplete = summary.failing.any { it.conclusion in ChecksSummary.INCOMPLETE_CONCLUSIONS }
-        val reason = "Checks failed on `${checks.sha.take(7)}` of ${prRef(run, pr)}, so Agern did not merge it: ${failedList(summary)}. " +
+        val until = now().plus(checksWaitLimit)
+        val reason = "Checks failed on `${checks.sha.take(7)}` of ${prRef(run, pr)}, so Agern did not merge it: ${failedList(summary)}. " + note +
             if (summary.byRules) {
                 "They are required by the repository's rules on `${checks.base ?: "the base branch"}`: push a fix to the branch or re-run " +
                     "them, then approve again."
@@ -4128,10 +4294,78 @@ class Orchestrator(
                     "Re-run them on GitHub, then approve again."
             } else {
                 "Push a fix to the branch or re-run the checks, then approve again; the run owner can also merge anyway on the run page."
-            }
+            } +
+            " Agern keeps watching `${checks.sha.take(7)}` until ${until.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)}: if its checks " +
+            "pass there, the pull request is merged without a new approval."
         runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
         bestEffort { client.comment(org, prRepo(run), pr, "**Agern: not merged.** $reason") }
-        needsHuman(run, owner, reason)
+        // Every merge that reaches failed checks was approved: the same commit merges when its checks pass before [until].
+        runs.startChecksWatch(run.id, checks.sha, until)
+        needsHuman(run, owner, reason, keepWatch = true)
+    }
+
+    /** What [rerunOrGrace] decided: the run [waiting] for a re-run, or not, with a [note] for the failure's reason. */
+    private data class RerunDecision(val waiting: Boolean, val note: String = "")
+
+    /**
+     * Failed checks on [sha] (no rule blockers): re-run them once per head commit when they look like a cancellation, a
+     * timeout or an infrastructure problem ([ChecksRerun]), and wait; within [checksRerunGraceMillis] after that re-run a
+     * failed read still waits; after it the failure stands with a note (docs/ARCHITECTURE.md §6 "Automatic re-run").
+     * Blocking.
+     */
+    private fun rerunOrGrace(run: RunRecord, client: GitHubClient, sha: String, base: String, summary: ChecksSummary): RerunDecision {
+        val earlier = (runs.get(run.id) ?: run).checkReruns.filter { it.sha == sha }
+        val last = earlier.lastOrNull()
+        if (last != null) {
+            val names = last.items.map { it.name }
+            val at = runCatching { java.time.Instant.parse(last.at) }.getOrNull()
+            if (at != null && now().isBefore(at.plusMillis(checksRerunGraceMillis))) {
+                // GitHub may report the old conclusion for a moment after the re-run was requested.
+                recordRerunning(run.id, sha, base, summary, names, last.items.associate { it.name to null })
+                return RerunDecision(waiting = true)
+            }
+        }
+        if (earlier.size >= ChecksRerun.MAX_PER_COMMIT) {
+            val names = earlier.flatMap { it.items }.map { mdText(it.name) }.distinct().joinToString(", ")
+            return RerunDecision(false, "Agern re-ran $names once on this commit; the checks failed again. ")
+        }
+        if (!settingsOf(run.repo).rerunChecks) return RerunDecision(false)
+        val repo = prRepo(run)
+        val targets = ChecksRerun.plan(client, org, repo, summary) { e ->
+            log.info("Run {}: the jobs or logs of {} could not be read, not re-running its checks: {}", run.id, sha.take(7), e.message)
+        }
+        if (targets.isEmpty()) return RerunDecision(false)
+        val done = mutableListOf<ChecksRerun.Target>()
+        var refusal: String? = null
+        for (t in targets) {
+            try {
+                client.rerunWorkflowRun(org, repo, t.runId, t.failedOnly)
+                done += t
+            } catch (e: Exception) {
+                log.info("Run {}: re-running workflow run {} failed: {}", run.id, t.runId, e.message)
+                refusal = refusal ?: MergeRefusal.clean(e.message ?: Transient.describe(e))
+            }
+        }
+        if (done.isEmpty()) return RerunDecision(false, "Agern could not re-run them (${mdText((refusal ?: "unknown error").take(200))}). ")
+        runs.addCheckRerun(
+            run.id,
+            dk.egernet.factory.RunCheckRerunDto(sha, now().toString(), done.map { dk.egernet.factory.RunCheckRerunItemDto(it.name, it.reason, it.marker) }),
+        )
+        log.info("Run {}: re-ran {} on {} once ({})", run.id, done.joinToString(", ") { it.name }, sha.take(7), done.joinToString(", ") { it.reason })
+        recordRerunning(run.id, sha, base, summary, done.map { it.name }, done.associate { it.name to it.url })
+        publish(run.id)
+        return RerunDecision(waiting = true)
+    }
+
+    /** Records the checks on [sha] as pending while the workflow runs [names] are re-run ([urls] by name, when known). */
+    private fun recordRerunning(runId: UUID, sha: String, base: String, summary: ChecksSummary, names: List<String>, urls: Map<String, String?>) {
+        val known = summary.source?.workflowRuns.orEmpty().associate { (it.name ?: "") to it.htmlUrl }
+        val items = names.distinct().map { dk.egernet.factory.github.CheckItem(it, urls[it] ?: known[it]) }
+        recordChecks(
+            runId,
+            ChecksSummary(ReleaseChecksState.PENDING, "Re-running: ${names.distinct().joinToString(", ")}".take(500), pending = items, rules = summary.rules),
+            sha, base,
+        )
     }
 
     /** The wait limit passed while the checks were still pending (or awaited). Blocking. */

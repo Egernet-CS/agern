@@ -281,7 +281,7 @@ function createProject(body: CreateProjectBody): Project {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off' },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true },
   };
   db.projects.unshift(p);
   db.issues[name] = [];
