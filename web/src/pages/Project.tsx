@@ -13,7 +13,7 @@ import { MergePolicyControl } from '../components/ui/MergePolicyControl';
 import { BaseBranchControl } from '../components/ui/BaseBranchControl';
 import { ReleaseTagControl } from '../components/ui/ReleaseTagControl';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
-import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, SessionStatusPill } from '../components/ui/ui';
+import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, Segmented, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { inlinePlain } from '../lib/inlineMarkdown';
 import { projectCrumbs } from '../lib/breadcrumbs';
@@ -451,6 +451,7 @@ function CloseChatDialog({ chat, onClose, closedByMe, onClosed }: { chat: AgentS
 // ---------------------------------------------------------------- issues
 
 const KINDS: ('all' | IssueKind)[] = ['all', 'feature', 'bug', 'task'];
+const STATES = ['open', 'closed'] as const;
 
 /** Prepends `i` unless an issue with that number is already listed (dialog insert and feed frame race). */
 const addIssue = (list: Issue[], i: Issue) => (list.some((x) => x.number === i.number) ? list : [i, ...list]);
@@ -521,8 +522,11 @@ function IssuesPanel({ repo, releases, workspace }: { repo: string; releases: Re
   const reconnects = useFeedReconnects();
   const issues = useAsync(() => api.issues(repo, state), [repo, state, reconnects]);
   const setState = (s: 'open' | 'closed') => {
+    if (s === state) return;
     setStateRaw(s);
     setSelected(new Set());
+    // Drop the other state's list: until the new one has loaded the panel shows the loading bar, not stale rows.
+    issues.setData(() => undefined);
   };
 
   // Issues created through Agern arrive on the feed. Frames that arrive mid-load are held back and merged once the
@@ -623,18 +627,18 @@ function IssuesPanel({ repo, releases, workspace }: { repo: string; releases: Re
         <button className="btn btn--sm" onClick={() => setCreating(true)}>+ New</button>
       </div>
       <div className="filters">
-        <div className="seg" role="radiogroup" aria-label="Issue kind">
-          {KINDS.map((k) => (
-            <button key={k} role="radio" aria-checked={kind === k} className={kind === k ? 'is-on' : ''} onClick={() => setKind(k)}>
+        <Segmented
+          label="Issue kind"
+          options={KINDS}
+          value={kind}
+          onChange={setKind}
+          render={(k) => (
+            <>
               {k} <span className="seg-n">{counts[k]}</span>
-            </button>
-          ))}
-        </div>
-        <div className="seg seg--small" role="radiogroup" aria-label="Issue state">
-          {(['open', 'closed'] as const).map((s) => (
-            <button key={s} role="radio" aria-checked={state === s} className={state === s ? 'is-on' : ''} onClick={() => setState(s)}>{s}</button>
-          ))}
-        </div>
+            </>
+          )}
+        />
+        <Segmented label="Issue state" options={STATES} value={state} onChange={setState} small />
         {hasReleases && (
           <span className="release-filter">
             <select aria-label="Release" value={filter} onChange={(e) => setReleaseFilter(e.target.value)}>
@@ -673,7 +677,7 @@ function IssuesPanel({ repo, releases, workspace }: { repo: string; releases: Re
         </div>
       )}
       {err && <p className="form-error" role="alert">{err}</p>}
-      {issues.loading && !issues.data && <Loading />}
+      {!issues.data && (issues.loading || !issues.error) && <Loading />}
       {issues.error && <ErrorBox error={issues.error} retry={issues.reload} />}
       {issues.data && list.length === 0 && (
         <p className="muted pad">
