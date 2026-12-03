@@ -32,6 +32,10 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      # The flaky test report used by the e2e and server jobs (scripts/flaky-report.mjs); plain Node, no npm.
+      - name: Flaky report script (tests)
+        working-directory: .
+        run: node --test scripts/flaky-report.test.mjs
 
   e2e:
     name: Web (e2e)
@@ -87,8 +91,22 @@ jobs:
       - name: Install Chromium (headless shell)
         run: npx playwright install --with-deps --only-shell chromium
       # One worker: the specs share one server and build on each other's state (playwright.config.ts).
+      # In CI a failed test is retried once (playwright.config.ts); a retry-pass leaves the job green.
       - name: Run the e2e suite
         run: npm run e2e
+      # Tests that passed only on retry: "Flaky tests" in the job summary, a notice each, and the list as an
+      # artifact for the flaky-issues job (on main). Never fails the job.
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: node scripts/flaky-report.mjs report --suite e2e --playwright web/e2e-results.json --json build/flaky/e2e.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: flaky-e2e
+          path: build/flaky/e2e.json
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -109,9 +127,26 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      # Node only for the flaky test report below (no npm packages).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       # The tests start their own embedded PostgreSQL (io.zonky embedded-postgres) and use fakes
-      # for GitHub, git and the Claude CLI, so no database service is needed.
+      # for GitHub, git and the Claude CLI, so no database service is needed. In CI a failed test is retried
+      # once (org.gradle.test-retry in server/build.gradle.kts); a retry-pass leaves the job green.
       - run: ./gradlew --no-daemon build
+      # Tests that passed only on retry: "Flaky tests" in the job summary, a notice each, and the list as an
+      # artifact for the flaky-issues job (on main). Never fails the job.
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: node scripts/flaky-report.mjs report --suite server --junit server/build/test-results/test --json build/flaky/server.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: flaky-server
+          path: build/flaky/server.json
+          if-no-files-found: ignore
+          retention-days: 7
       # The test report and XML results hold the suppressed exceptions and stderr that the log omits.
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -122,6 +157,30 @@ jobs:
             server/build/test-results
           if-no-files-found: ignore
           retention-days: 7
+
+  flaky-issues:
+    name: Flaky tests (issues)
+    # On main only: one open issue per test that passed only on retry, labelled flaky (a comment on it for
+    # each later occurrence), so that flakes keep being fixed. Pull requests only get the job summary. The only
+    # job with issues: write; not needed by publish-main, so a failure here never holds back the main channel.
+    needs: [e2e, server]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      # A job that never got to its report has no artifact: nothing to file for it.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flaky-*
+          path: flaky
+      - name: Open or update the flaky issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/flaky-report.mjs issues flaky
 
   packaging:
     name: Packaging scripts (shellcheck)
