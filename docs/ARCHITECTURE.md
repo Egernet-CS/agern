@@ -5287,7 +5287,21 @@ uploaded as the artifact `playwright-report`. A coroutine of `Services.scope` th
 ERROR (it never reaches the thread's default handler); in the server tests `TestWorld.close()` then fails the test
 that owns those services, so the failure is reported by its culprit instead of poisoning a later test. When the
 server job fails, its Gradle test report and XML results are uploaded as the artifact `server-test-report`.
-`publish-main` needs every job.
+`publish-main` needs every job except `manual-image`.
+
+Package downloads are kept off the critical path, because mirrors fail often enough to turn a run red. The
+manual's PDF is built in a TeX image, `ghcr.io/egernet-cs/agern/manual-tex:<tag>`, the tag being a hash of
+`docs/manual/Dockerfile` and `docs/manual/apt-packages.txt` (the one list of the TeX packages, Ubuntu 24.04's,
+on a digest-pinned base). `scripts/manual-tex-image.sh` uses the image when present, else pulls it, else builds
+it locally (so a pull request that changes it needs no bootstrap, and a registry outage only costs time);
+`scripts/manual.sh --tex-container` runs the PDF step in it with no network, as the calling user. Only the job
+`manual-image` (`Manual (TeX image)`), on pushes to `main`, has `packages: write` and pushes it. The smoke test
+gives apt 5 retries and 30 s timeouts and, in the `ubuntu:24.04` container, prefers the runner's Azure mirror
+(`AGERN_TEST_UBUNTU_MIRROR`, a `mirror+file` list with `archive.ubuntu.com` and `security.ubuntu.com` as
+fallbacks). The sandbox host test does the same retries, runs its large apt steps under `timeout 900` and pins
+`chromium-browser` away, so that apt does not install Ubuntu's chromium snap launcher for `Recommends:
+chromium`. Install steps carry their own `timeout-minutes`. The release workflow uses the same scripts and
+TeX image.
 
 **Release artifact.** One self-contained `agern.jar` (server with the built frontend embedded on
 the classpath) — the host needs only Java 17 and PostgreSQL. `FACTORY_WEB_DIR` overrides the

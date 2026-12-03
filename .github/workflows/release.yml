@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub Release and upload its assets
+      packages: read # pull the manual's TeX image from GHCR
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,6 +64,7 @@ jobs:
         run: scripts/package.sh --deb "$VERSION"
 
       - name: Smoke-test the .deb (Debian 12)
+        timeout-minutes: 20
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -70,20 +72,35 @@ jobs:
             bash /src/packaging/deb/smoke-test.sh "/src/build/release/agern_${VERSION}_all.deb"
 
       # The getting-started manual with this version (scripts/manual.sh): screenshots of the mock app
-      # and the PDF. A failure here stops the release before anything is published. TeX Live is
-      # installed on the runner only (same package list as ci.yml and README.md).
+      # and the PDF. A failure here stops the release before anything is published. As in ci.yml, the
+      # PDF is built in the TeX image (docs/manual/Dockerfile, packages in docs/manual/apt-packages.txt),
+      # pulled from GHCR or built here when the registry does not have it; this job never pushes it.
+      - name: Playwright version
+        id: playwright
+        working-directory: web
+        run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ steps.playwright.outputs.version }}
       - name: Install Chromium (headless shell)
+        timeout-minutes: 10
         working-directory: web
         run: npx playwright install --with-deps --only-shell chromium
-      - name: Install TeX Live
+      - name: TeX image (pull, or build when the registry does not have it)
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends latexmk texlive-latex-base texlive-latex-recommended \
-            texlive-latex-extra texlive-fonts-recommended texlive-pictures lmodern
+          if ! printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin; then
+            echo "::warning::could not log in to ghcr.io; the TeX image is built locally unless it is public"
+          fi
+          scripts/manual-tex-image.sh
       - name: Build the manual
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: scripts/manual.sh "$VERSION"
+        run: scripts/manual.sh --tex-container "$VERSION"
 
       - name: Publish GitHub Release
         env:
