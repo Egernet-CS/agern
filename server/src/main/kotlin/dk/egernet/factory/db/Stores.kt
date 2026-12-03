@@ -445,6 +445,14 @@ data class RunRecord(
     val escalationJson: String? = null,
     /** The id of the run's "Agern: before/after screenshots" pull request comment (docs/ARCHITECTURE.md §6 "Screenshots"). */
     val screenshotsCommentId: Long? = null,
+    /** JSON list of [dk.egernet.factory.RunCheckRerunDto]: the automatic re-runs of failed checks; null: none. */
+    val checkRerunsJson: String? = null,
+    /**
+     * While a `needs_human` run is watched after its checks failed (docs/ARCHITECTURE.md §6 "Watching after a failure"):
+     * the head commit it is watched and pinned for, and until when.
+     */
+    val checksWatchSha: String? = null,
+    val checksWatchUntil: Instant? = null,
 ) {
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
 
@@ -459,6 +467,18 @@ data class RunRecord(
     /** [checksJson] decoded; null when there is none (or it cannot be read). */
     val checks: dk.egernet.factory.RunChecksDto?
         get() = checksJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunChecksDto.serializer(), it) }.getOrNull() }
+
+    /** [checkRerunsJson] decoded, oldest first; empty when there is none (or it cannot be read). */
+    val checkReruns: List<dk.egernet.factory.RunCheckRerunDto>
+        get() = checkRerunsJson?.let { runCatching { AppJson.decodeFromString(checkRerunListSer, it) }.getOrNull() }.orEmpty()
+
+    /**
+     * Whether Agern watches this run's checks at [now] (docs/ARCHITECTURE.md §6 "Watching after a failure"): it needs a
+     * human because the checks failed at the merge, a head is watched, and the deadline has not passed.
+     */
+    fun checksWatched(now: Instant): Boolean =
+        status == dk.egernet.factory.RunStatus.NEEDS_HUMAN && failureKind == dk.egernet.factory.FailureKind.CHECKS &&
+            failedStep == dk.egernet.factory.FailedStep.MERGE && checksWatchSha != null && checksWatchUntil?.isAfter(now) == true
 
     /** Whether the owner can start an update round now ([updatable]). */
     val updateAvailable: Boolean get() = updatable(status, failureKind, branch, prNumber, updateRounds, maxUpdateRounds)
@@ -558,6 +578,8 @@ private fun jsonList(list: List<String>) = JsonbParam(AppJson.encodeToString(str
 private fun ResultSet.stringList(col: String): List<String> =
     getString(col)?.let { runCatching { AppJson.decodeFromString(stringListSer, it) }.getOrNull() }.orEmpty()
 
+internal val checkRerunListSer = ListSerializer(dk.egernet.factory.RunCheckRerunDto.serializer())
+
 /** A `run_updates` row selected with [RUN_UPDATE_COLUMNS]. */
 internal fun mapRunUpdate(rs: ResultSet) = RunUpdateRecord(
     rs.uuid("id"), rs.uuid("run_id"), rs.getInt("number"), rs.getInt("round"), rs.getInt("max_rounds"), rs.getString("trigger"),
@@ -588,10 +610,14 @@ internal val WAITABLE_STATUSES = setOf(RunStatus.QUEUED, RunStatus.SPEC, RunStat
 
 internal fun RunWait.toDto() = dk.egernet.factory.RunWaitDto(reason, since.iso(), nextAt.iso(), attempts, detail.ifBlank { "The network could not be reached" })
 
-class RunStore(private val db: Db) {
+/** [clock]: the time source of the checks watch shown on a run ([RunRecord.checksWatched]); tests use a controllable one. */
+class RunStore(private val db: Db, private val clock: java.time.Clock = java.time.Clock.systemUTC()) {
     companion object {
         /** The error of a sync run a restart interrupted. */
         const val SYNC_RESTART_ERROR = "Server restarted while the release branch was being brought up to date; use \"Bring up to date\" again."
+
+        /** How many automatic re-runs of failed checks a run keeps (the newest). */
+        const val MAX_CHECK_RERUNS = 20
     }
 
     private val screenshots = ScreenshotStore(db)
@@ -618,6 +644,9 @@ class RunStore(private val db: Db) {
         projectFilesJson = rs.getString("project_files"),
         escalationJson = rs.getString("escalation_text"),
         screenshotsCommentId = rs.getLong("screenshots_comment_id").takeUnless { rs.wasNull() },
+        checkRerunsJson = rs.getString("check_reruns"),
+        checksWatchSha = rs.getString("checks_watch_sha"),
+        checksWatchUntil = rs.instantOrNull("checks_watch_until"),
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -740,7 +769,7 @@ class RunStore(private val db: Db) {
         val kind = if (updatableKindRequired) " AND failure_kind IN ('migration_conflict', 'merge_conflict')" else ""
         return db.update(
             """UPDATE runs SET status = 'building', round = ?, update_rounds = update_rounds + 1, error = NULL, failure_kind = NULL,
-                 failed_step = NULL, updated_at = now()
+                 failed_step = NULL, checks_watch_sha = NULL, checks_watch_until = NULL, updated_at = now()
                WHERE id = ? AND status IN (${from.joinToString(",") { "?" }})$kind
                  AND branch IS NOT NULL AND pr_number IS NOT NULL AND update_rounds < max_update_rounds""",
             round, id, *from.toTypedArray(),
@@ -1032,7 +1061,7 @@ class RunStore(private val db: Db) {
     /** Records the checks last evaluated before a merge (the waiting times live in their own columns). */
     fun setChecks(id: UUID, checks: dk.egernet.factory.RunChecksDto) = db.update(
         "UPDATE runs SET checks = ?, updated_at = now() WHERE id = ?",
-        JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunChecksDto.serializer(), checks.copy(waitingSince = null, deadline = null))), id,
+        JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunChecksDto.serializer(), checks.copy(waitingSince = null, deadline = null, watchUntil = null))), id,
     )
 
     /**
@@ -1065,6 +1094,26 @@ class RunStore(private val db: Db) {
     /** The waiting times are cleared once the run stops waiting. */
     fun clearChecksWait(id: UUID) =
         db.update("UPDATE runs SET checks_waiting_since = NULL, checks_deadline = NULL WHERE id = ?", id)
+
+    /** Appends [rerun] to the run's automatic re-runs of failed checks, keeping the newest [MAX_CHECK_RERUNS]. */
+    fun addCheckRerun(id: UUID, rerun: dk.egernet.factory.RunCheckRerunDto) {
+        val list = (get(id)?.checkReruns.orEmpty() + rerun).takeLast(MAX_CHECK_RERUNS)
+        db.update("UPDATE runs SET check_reruns = ?, updated_at = now() WHERE id = ?", JsonbParam(AppJson.encodeToString(checkRerunListSer, list)), id)
+    }
+
+    /** Agern watches head [sha] of the run until [until] (docs/ARCHITECTURE.md §6 "Watching after a failure"). */
+    fun startChecksWatch(id: UUID, sha: String, until: Instant) =
+        db.update("UPDATE runs SET checks_watch_sha = ?, checks_watch_until = ? WHERE id = ?", sha, until, id)
+
+    /** Agern no longer watches the run's checks (and no longer pins its merge to a head). True when one was cleared. */
+    fun clearChecksWatch(id: UUID): Boolean =
+        db.update("UPDATE runs SET checks_watch_sha = NULL, checks_watch_until = NULL WHERE id = ? AND checks_watch_sha IS NOT NULL", id) == 1
+
+    /** `needs_human` runs whose failed checks are watched (deadline not checked: the watcher clears passed ones). */
+    fun watchedForChecks(): List<RunRecord> = db.query(
+        "$select WHERE r.status = 'needs_human' AND r.failure_kind = 'checks' AND r.checks_watch_sha IS NOT NULL ORDER BY r.created_at",
+        map = ::map,
+    )
 
     /** Runs in `waiting_for_checks` (resumed after a restart). */
     fun waitingForChecks(): List<RunRecord> = db.query("$select WHERE r.status = 'waiting_for_checks' ORDER BY r.created_at", map = ::map)
@@ -1191,8 +1240,10 @@ class RunStore(private val db: Db) {
             targetRepo = r.targetRepo, targetDirectory = r.targetDir,
             mergePolicy = r.mergePolicy, mergedOnGitHub = r.mergedOnGitHub, mergedBy = r.mergedBy,
             checks = r.checks?.let { c ->
-                if (r.status == RunStatus.WAITING_FOR_CHECKS) c.copy(waitingSince = r.checksWaitingSince?.iso(), deadline = r.checksDeadline?.iso())
-                else c.copy(waitingSince = null, deadline = null)
+                // The watch belongs to the head it was started for: checks recorded for another head are not watched.
+                val watch = r.checksWatchUntil?.takeIf { r.checksWatched(clock.instant()) && c.sha == r.checksWatchSha }?.iso()
+                if (r.status == RunStatus.WAITING_FOR_CHECKS) c.copy(waitingSince = r.checksWaitingSince?.iso(), deadline = r.checksDeadline?.iso(), watchUntil = null)
+                else c.copy(waitingSince = null, deadline = null, watchUntil = watch)
             },
             waiting = r.wait?.takeIf { r.status in WAITABLE_STATUSES }?.toDto(),
             warnings = stageRows.filter { it.warning != null }.groupBy { it.round }.toSortedMap()
@@ -1202,7 +1253,7 @@ class RunStore(private val db: Db) {
             updates = updates(r.id).map { it.toDto() },
             updateOnDemand = r.updateOnDemand, overlaps = r.overlaps,
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
-            projectFiles = r.projectFiles, escalation = r.escalation,
+            projectFiles = r.projectFiles, escalation = r.escalation, checkReruns = r.checkReruns,
         )
     }
 

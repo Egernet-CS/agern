@@ -43,6 +43,11 @@ where the run goes next. The row of chips under the diagram lists the stages of 
     request and closes the issue.
 \end{enumerate}
 
+Before it merges, Agern waits for the checks on GitHub. A check that was cancelled, timed out or failed
+on infrastructure (a package mirror or the network, for example) is re-run once, and the run page notes
+it. If the checks still fail, the run needs a human, but Agern keeps watching the same commit for a
+while: if someone re-runs them on GitHub and they pass, it merges without a new approval.
+
 \screenshot{50-run-reviewing-desktop}{A run in review: the four reviewers work in parallel.}{run-live}
 
 On a phone the run page is one column, with the diagram on top (figure~\ref{fig:run-phone}).

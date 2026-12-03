@@ -1397,7 +1397,8 @@ export function setProjectSettings(repo: string, body: Partial<ProjectSettings>)
   if (githubRelease !== 'off' && !releaseTag) throw new MockError(400, 'bad_request', 'githubRelease needs releaseTag');
   const pattern = validTagPattern(body.releaseTagPattern);
   if ('error' in pattern) throw new MockError(400, 'bad_request', pattern.error);
-  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch, releaseTag, releaseTagPattern: pattern.pattern, githubRelease };
+  const rerunChecks = body.rerunChecks ?? true;
+  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch, releaseTag, releaseTagPattern: pattern.pattern, githubRelease, rerunChecks };
   for (const r of db.releases.values()) if (r.repo === repo) touchRelease(r);
 }
 
@@ -1575,6 +1576,7 @@ function makeRun(repo: string, issue: Issue, owner: User, createdMs: number, sta
     mergePolicy: release ? 'automatic' : policyOf(repo),
     mergedOnGitHub: false,
     mergedBy: null,
+    checkReruns: [],
   };
   for (const role of ['spec-writer', 'builder', ...reviewers, 'approver'] as StageRole[]) pendingStage(r, role, 0);
   db.runs.set(r.id, r);
@@ -1881,7 +1883,7 @@ export function mergeAnywayRun(r: Run, by: User, headSha: string) {
   if (c.sha !== headSha) throw new MockError(409, 'checks_changed', 'The checks changed since you looked. Look at them again before merging.');
   const now = iso(Date.now());
   stopBlockerChecks(r, "The run's sandbox was removed");
-  r.checks = { ...c, waitingSince: null, deadline: null, overriddenBy: by.username, overriddenAt: now };
+  r.checks = { ...c, waitingSince: null, deadline: null, overriddenBy: by.username, overriddenAt: now, watchUntil: null };
   r.error = null;
   setRunStatus(r, 'merged', now);
 }
@@ -2005,7 +2007,7 @@ const RELEASE_NAME_RULE =
 function settingsOf(repo: string): ProjectSettings {
   return (
     db.projects.find((x) => x.name === repo)?.settings ?? {
-      mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off',
+      mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true,
     }
   );
 }
@@ -2922,7 +2924,7 @@ function seed() {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off' },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true },
   });
   db.projects = [
     proj('web-shop', 'Storefront and checkout for egernet.dk', 'Kotlin', 9, 4),
@@ -3063,6 +3065,10 @@ function seed() {
     // Its run waits for a check the rules on main require.
     issue('web-shop', 74, 'task', 'Cache product images for a day', 'alice', 1),
     issue('web-shop', 75, 'bug', 'Order confirmation shows the wrong delivery date', 'carl', 12),
+    // Checks Agern re-ran at the merge gate (docs/ARCHITECTURE.md §6 "Checks before a merge").
+    issue('web-shop', 80, 'feature', 'Print-friendly order confirmation', 'alice', 1),
+    issue('web-shop', 81, 'bug', 'Discount code field ignores lower case', 'alice', 2),
+    issue('web-shop', 82, 'task', 'Lazy-load the product gallery', 'alice', 2),
     // Its run needs a human: checks failed, one named with parentheses (the reason escapes them as Markdown).
     issue('web-shop', 76, 'bug', 'Invoice PDF cuts off long product names', 'carl', 2),
   ];
@@ -3281,6 +3287,85 @@ function seed() {
   });
   db.issues['web-shop'].find((i) => i.number === 74)!.state = 'open';
   db.issues['web-shop'].find((i) => i.number === 74)!.activeRunId = waitingRun.id;
+  // Checks Agern re-ran once (docs/ARCHITECTURE.md §6 "Checks before a merge"): one run waits for the re-run, one needs a
+  // human but Agern keeps watching its head commit (failed), one is watched while the checks run again on GitHub.
+  // Started before bob's failed run #44 (1 hour ago), so they do not push it out of the 12 runs the project page lists.
+  const keepActive = (r: Run, extra: Partial<Run>) => {
+    Object.assign(r, { endedAt: null, ...extra });
+    const i = db.issues[r.repo].find((x) => x.number === r.issueNumber)!;
+    i.state = 'open';
+    i.activeRunId = r.id;
+  };
+  const rerun80 = startRun('web-shop', 80, alice, null, { changes: {}, liveFrom: never }, Date.now() - 80 * 60_000);
+  const sha80 = '8e1d4c7a2b9f0e3d6c5a4b7e8f9d0c1b2a3e4f50';
+  keepActive(rerun80, {
+    status: 'waiting_for_checks',
+    error: null,
+    checks: {
+      state: 'pending',
+      sha: sha80,
+      detail: 'Re-running: Manual (screenshots and PDF)',
+      items: [{ name: 'Manual (screenshots and PDF)', state: 'pending', conclusion: null, url: `https://github.com/${ORG}/web-shop/actions/runs/8101`, required: false, expected: false }],
+      waitingSince: ago(4),
+      deadline: iso(Date.now() + 56 * 60_000),
+      overriddenBy: null,
+      overriddenAt: null,
+      base: 'main',
+    },
+    checkReruns: [{ sha: sha80, at: ago(2), items: [{ name: 'Manual (screenshots and PDF)', reason: 'cancelled', marker: null }] }],
+  });
+  const rerun81 = startRun('web-shop', 81, alice, null, { changes: {}, liveFrom: never }, Date.now() - 75 * 60_000);
+  const sha81 = 'abc1234f5e6d7c8b9a0f1e2d3c4b5a6978877665';
+  const watch81 = Date.now() + 40 * 60_000;
+  keepActive(rerun81, {
+    status: 'needs_human',
+    failureKind: 'checks',
+    failedStep: 'merge',
+    error:
+      `Checks failed on \`${sha81.slice(0, 7)}\` of #${rerun81.prNumber}, so Agern did not merge it: e2e (failure). Push a fix to the branch or ` +
+      're-run the checks, then approve again; the run owner can also merge anyway on the run page. ' +
+      `Agern keeps watching \`${sha81.slice(0, 7)}\` until ${new Date(watch81).toISOString().slice(0, 19)}Z: ` +
+      'if its checks pass there, the pull request is merged without a new approval.',
+    checks: {
+      state: 'failed',
+      sha: sha81,
+      detail: 'Failed: e2e',
+      items: [{ name: 'e2e', state: 'failed', conclusion: 'failure', url: `https://github.com/${ORG}/web-shop/actions/runs/8112`, required: false, expected: false }],
+      waitingSince: null,
+      deadline: null,
+      overriddenBy: null,
+      overriddenAt: null,
+      base: 'main',
+      watchUntil: iso(watch81),
+    },
+    checkReruns: [{ sha: sha81, at: ago(12), items: [{ name: 'e2e', reason: 'infrastructure', marker: 'E: Failed to fetch' }] }],
+  });
+  const rerun82 = startRun('web-shop', 82, alice, null, { changes: {}, liveFrom: never }, Date.now() - 70 * 60_000);
+  const sha82 = '5f0e7d2c9b4a1e8d3c6b5a2f9e0d7c4b1a8e5f23';
+  const watch82 = Date.now() + 25 * 60_000;
+  keepActive(rerun82, {
+    status: 'needs_human',
+    failureKind: 'checks',
+    failedStep: 'merge',
+    error:
+      `Checks failed on \`${sha82.slice(0, 7)}\` of #${rerun82.prNumber}, so Agern did not merge it: e2e (failure). Push a fix to the branch or ` +
+      're-run the checks, then approve again; the run owner can also merge anyway on the run page. ' +
+      `Agern keeps watching \`${sha82.slice(0, 7)}\` until ${new Date(watch82).toISOString().slice(0, 19)}Z: ` +
+      'if its checks pass there, the pull request is merged without a new approval.',
+    checks: {
+      state: 'pending',
+      sha: sha82,
+      detail: 'Pending: e2e',
+      items: [{ name: 'e2e', state: 'pending', conclusion: null, url: `https://github.com/${ORG}/web-shop/actions/runs/8120`, required: false, expected: false }],
+      waitingSince: null,
+      deadline: null,
+      overriddenBy: null,
+      overriddenAt: null,
+      base: 'main',
+      watchUntil: iso(watch82),
+    },
+    checkReruns: [],
+  });
   // Approved, but checks failed: the reason is built like the server's (check names escaped as Markdown text, as links).
   const checksRun = startRun('web-shop', 76, alice, null, { changes: {}, liveFrom: never }, Date.now() - 35 * 60_000);
   const manualUrl = `https://github.com/${ORG}/web-shop/actions/runs/7801`;

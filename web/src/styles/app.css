@@ -1498,12 +1498,13 @@ html.app-locked #root {
   color: var(--amber-hi);
 }
 /*
- * The project's merge policy, base branch and release tag (ARCHITECTURE §6 "Merge policy", "Base branch", "Tag and
- * GitHub release"): lines under the meta row.
+ * The project's merge policy, base branch, release tag and failed checks (ARCHITECTURE §6 "Merge policy", "Base
+ * branch", "Tag and GitHub release", "Checks before a merge"): lines under the meta row.
  */
 .ph-policy,
 .ph-base,
-.ph-release-tag {
+.ph-release-tag,
+.ph-rerun-checks {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 12px;
@@ -1514,16 +1515,19 @@ html.app-locked #root {
 }
 .ph-policy-label,
 .ph-base-label,
-.ph-release-tag-label {
+.ph-release-tag-label,
+.ph-rerun-checks-label {
   color: var(--text-3);
 }
 .ph-policy .btn,
 .ph-base .btn,
-.ph-release-tag .btn {
+.ph-release-tag .btn,
+.ph-rerun-checks .btn {
   padding-block: 0;
 }
 .ph-policy + .ph-base,
-.ph-base + .ph-release-tag {
+.ph-base + .ph-release-tag,
+.ph-release-tag + .ph-rerun-checks {
   margin-top: 4px;
 }
 .project-tabs {
@@ -4623,6 +4627,24 @@ html.app-locked #root {
 .run-checks .notice-text,
 .escalation-reason .notice-text {
   overflow-wrap: anywhere;
+}
+/* The checks Agern re-ran once: a muted note that stays after the run ends. */
+.run-check-reruns {
+  padding: 8px 14px;
+  margin-bottom: 14px;
+  background: transparent;
+}
+.run-check-reruns-list {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.84rem;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.run-check-reruns-list li + li {
+  margin-top: 2px;
 }
 .checks-list {
   margin: 6px 0 0;

@@ -47,6 +47,11 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   Failed checks: in `/p/web-shop`, issue #76 "Invoice PDF cuts off long product names" has a `needs_human`
   run whose merge was blocked by failed checks; its "Needs a human" banner names the check
   "Manual (screenshots and PDF)" as a link, without the backslashes of the Markdown escapes.
+  Checks Agern re-ran (cancelled, infrastructure) are in `/p/web-shop`: issue #80 "Print-friendly order
+  confirmation" waits for a re-run check (the "Checks re-run by Agern" note), issue #81 "Discount code field
+  ignores lower case" needs a human for failed checks while Agern keeps watching its commit, and issue #82
+  "Lazy-load the product gallery" needs a human while its checks run again on GitHub ("Waiting: checks were
+  re-run on GitHub").
 - Sandboxes: `web-shop` has an approved sandbox. Its merged run of issue #47 shows "review sandbox ✓"
   in the run page's sandbox line; the `ux` stage's transcript has a command block with the `review`
   chip (the app started in the read-only review sandbox). `/p/web-shop/sandbox` shows the build row
