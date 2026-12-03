@@ -175,6 +175,7 @@ export const httpApi: Api = {
   approveSandbox: (repo, sha256) => post(`/api/projects/${enc(repo)}/sandbox/approval`, { sha256 }),
   revokeSandboxApproval: (repo) => del(`/api/projects/${enc(repo)}/sandbox/approval`),
   sandboxes: () => get('/api/admin/sandboxes'),
+  upgradeStatus: () => get('/api/admin/upgrade'),
   pendingSandboxes: () => get('/api/admin/sandboxes/pending'),
   stopSandbox: (runId) => del(`/api/admin/sandboxes/${enc(runId)}`),
   removePreparedImages: () => del('/api/admin/sandboxes/prepared'),

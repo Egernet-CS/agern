@@ -20,7 +20,12 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   `default`, `fresh` (new user, nothing set up), `noclaude`, `observer` (logged in as `bob`),
   `loggedout` (the login page: a known user such as `alice`, any password, any six-digit code but
   `000000`), `nosandbox`,
-  `usage-none`, `usage-high`, `usage-limit`.
+  `usage-none`, `usage-high`, `usage-limit`, `upgrade-failed`, `upgrade-none`.
+- Automatic upgrades: `/admin` has the "Upgrades" card first. `default`: version 0.1.1 is available
+  and waits for one run and two agents; `upgrade-failed`: the upgrade to 0.1.1 failed (error notice)
+  and release `1.3` of `web-shop` is paused for it (the notice links to it; its release page shows the
+  `upgrade` pause line with Resume and Cancel); `upgrade-none`: up to date; `fresh`: no check has
+  reported (state unknown, with `sudo agern auto-upgrade on`).
 - Useful pages: `/` (projects), `/p/web-shop` (a project with issues and runs), `/agents`
   (live agents; click a run to open its run page), `/settings`, `/admin`. A merged run with the
   warning "UI change reviewed without screenshots" is in `/p/design-system` (issue #12).
@@ -37,6 +42,11 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   A workspace project (several repositories side by side) is `/p/shop-workspace`: its members are in
   the "agents & runs" pane, its issues show their member, and issue #5 has a merged workspace run.
   As `observer` (bob) the member `ios` is marked "no access".
+  Issue #6's run there (`needs_human`) merges into the long branch `release/2026.12-payments-hotfix`:
+  its merge node cuts the target line in the middle with "…".
+  Failed checks: in `/p/web-shop`, issue #76 "Invoice PDF cuts off long product names" has a `needs_human`
+  run whose merge was blocked by failed checks; its "Needs a human" banner names the check
+  "Manual (screenshots and PDF)" as a link, without the backslashes of the Markdown escapes.
   Checks Agern re-ran (cancelled, infrastructure) are in `/p/web-shop`: issue #80 "Print-friendly order
   confirmation" waits for a re-run check (the "Checks re-run by Agern" note), issue #81 "Discount code field
   ignores lower case" needs a human for failed checks while Agern keeps watching its commit, and issue #82

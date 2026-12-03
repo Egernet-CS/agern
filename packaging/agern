@@ -8,7 +8,8 @@
 #   agern rollback [--force]            switch back to the previous version
 #   agern doctor                        check the host
 #   agern setup-db [--db N] [--user N]  create the PostgreSQL role and database (local, root)
-#   agern auto-upgrade on|off|status    automatic upgrades when idle (.deb installs, root)
+#   agern auto-upgrade on|off|status    automatic upgrades when idle or between the issues of a
+#                                       release (.deb installs, root; status needs no root)
 #   agern sandbox enable|disable|status|prune|selftest   build/test sandboxes in rootless Podman (.deb)
 #   agern run                           run the server in the foreground (used by the service)
 #
@@ -108,6 +109,7 @@ fi
 LOG_FILE="${AGERN_LOG_DIR:-/var/log/agern}/agern.log"
 SYSTEMD_UNIT=agern.service
 UPGRADE_TIMER=agern-upgrade.timer
+UPGRADE_PATH=agern-upgrade.path
 LAUNCHD_PLIST="/Library/LaunchDaemons/$LAUNCHD_LABEL.plist"
 
 # Keys read from the env file by everything except 'agern run'. They are set as plain shell
@@ -374,6 +376,39 @@ server_activity() {
     esac
 }
 
+# The upgrade protocol endpoint (docs/ARCHITECTURE.md §9 "Automatic upgrades"), next to the
+# activity endpoint and loopback-only like it.
+upgrade_url() {
+    local u
+    u=$(activity_url)
+    printf '%s/upgrade\n' "${u%/activity}"
+}
+
+UPGRADE_FAILED_MESSAGE="the package did not install or the new version did not start (see 'journalctl -u agern-upgrade.service')."
+
+# upgrade_report EVENT [VERSION] [CHANNEL] — tells the running server what this upgrade check found
+# (available | none | installing | failed). Best effort: one short POST; sets UPG_ANSWER to the
+# answer, empty when there is none (server stopped, too old or not answering). The JSON is built
+# only from checked values and a fixed message. Advisory: the server never decides what is installed.
+upgrade_report() {
+    local event=$1 version=${2:-} channel=${3:-} body
+    UPG_ANSWER=""
+    case $event in available | none | installing | failed) ;; *) return 0 ;; esac
+    command -v curl >/dev/null 2>&1 || return 0
+    svc_is_running || return 0
+    body="{\"event\":\"$event\""
+    if [ -n "$version" ]; then
+        [[ $version =~ ^[0-9A-Za-z.+~-]+$ ]] || return 0
+        body+=",\"version\":\"$version\""
+    fi
+    case $channel in stable | main) body+=",\"channel\":\"$channel\"" ;; esac
+    [ "$event" = failed ] && body+=",\"message\":\"$UPGRADE_FAILED_MESSAGE\""
+    body+="}"
+    UPG_ANSWER=$(curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' -H 'X-Factory-Request: 1' \
+        --data-binary "$body" "$(upgrade_url)" 2>/dev/null) || UPG_ANSWER=""
+    return 0
+}
+
 describe_activity() {
     case $ACT_STATE in
         idle) say "idle" ;;
@@ -596,6 +631,15 @@ resolve_release() {
 # Downloads the resolved release and verifies it; prints the path of the verified package.
 fetch_release() {
     local part out actual ver
+    out="$CACHE_DIR/$REL_FILE"
+    # Kept from an earlier run that postponed the install (root-only directory): no second download
+    # when it still matches the release's checksum and version.
+    if root_owned_file "$out" && [ "$(sha256_of "$out")" = "$REL_SHA" ] &&
+        [ "$(deb_check_file "$out" 2>/dev/null || true)" = "$REL_DEB" ]; then
+        info "using the already downloaded $out (checksum OK)" >&2
+        printf '%s\n' "$out"
+        return 0
+    fi
     part=$(deb_partial)
     rm -f "$part/$REL_FILE"
     info "downloading $REL_DIR_URL/$REL_FILE" >&2
@@ -608,7 +652,6 @@ fetch_release() {
     ver=$(deb_check_file "$part/$REL_FILE")
     [ "$ver" = "$REL_DEB" ] || die "$REL_FILE contains version $ver, expected $REL_DEB"
     info "checksum OK ($actual)" >&2
-    out="$CACHE_DIR/$REL_FILE"
     chmod 0644 "$part/$REL_FILE"
     mv -f "$part/$REL_FILE" "$out"
     printf '%s\n' "$out"
@@ -906,9 +949,25 @@ state_write() {
     mv -f "$f.tmp" "$f"
 }
 
+# agern-upgrade.path stops watching (failed, result trigger-limit-hit) once its trigger limit is hit
+# (TriggerLimitBurst= in the unit: agents touching /var/lib/agern/upgrade-request in a loop). Every
+# run re-arms it while automatic upgrades are on, so it is off for at most one timer interval.
+rearm_upgrade_path() {
+    [ "$AGERN_SERVICE" = systemd ] || return 0
+    systemctl is-enabled --quiet "$UPGRADE_PATH" 2>/dev/null || return 0
+    systemctl is-failed --quiet "$UPGRADE_PATH" 2>/dev/null || return 0
+    if systemctl reset-failed "$UPGRADE_PATH" 2>/dev/null && systemctl start --no-block "$UPGRADE_PATH" 2>/dev/null; then
+        info "re-armed $UPGRADE_PATH (it had stopped after too many upgrade requests)"
+    else
+        warn "could not re-arm $UPGRADE_PATH ('systemctl status $UPGRADE_PATH')"
+    fi
+    return 0
+}
+
 auto_upgrade_run() {
     need_root auto-upgrade run
     need_deb auto-upgrade
+    rearm_upgrade_path
     command -v curl >/dev/null 2>&1 || die "curl is required"
     deb_lock quiet
     ensure_env
@@ -922,16 +981,20 @@ auto_upgrade_run() {
         info "up to date: $(deb_to_semver "$inst") installed, latest on the $channel channel is $REL_SEMVER"
         st_pending_target="" st_pending_since=""
         state_write
+        upgrade_report none "" "$channel"
         return 0
     fi
     if [ "$st_gave_up" = "$REL_DEB" ]; then
         info "not upgrading to $REL_SEMVER: gave up waiting for an idle moment earlier; run 'agern upgrade' when it suits you"
+        upgrade_report none "" "$channel"
         return 0
     fi
     now=$(date +%s)
     if [ "$st_pending_target" != "$REL_DEB" ] || [ -z "$st_pending_since" ]; then
         st_pending_target=$REL_DEB st_pending_since=$now
     fi
+    # The server learns what is waiting: a building release then stops between two issues for it.
+    upgrade_report available "$REL_SEMVER" "$channel"
     server_activity
     case $ACT_STATE in
         idle | stopped) ;;
@@ -941,6 +1004,7 @@ auto_upgrade_run() {
                 warn "giving up on the automatic upgrade to $REL_SEMVER: the server has not been idle for ${waited}h (AGERN_UPGRADE_MAX_WAIT_HOURS=$max); it is $(describe_activity). Run 'agern upgrade' when it suits you; a newer release is tried again automatically."
                 st_gave_up=$REL_DEB st_pending_target="" st_pending_since=""
                 state_write
+                upgrade_report none "" "$channel"
                 return 0
             fi
             info "postponing the upgrade to $REL_SEMVER: the server is $(describe_activity); next try on the next timer tick (waiting ${waited}h of at most ${max}h)"
@@ -950,20 +1014,51 @@ auto_upgrade_run() {
     esac
     local f
     f=$(fetch_release)
-    # The download took a while: look again right before the restart.
-    server_activity
-    case $ACT_STATE in
-        idle | stopped) ;;
-        *)
-            info "postponing the upgrade to $REL_SEMVER: work started during the download ($(describe_activity))"
-            state_write
-            return 0
-            ;;
-    esac
+    # The download took a while: look again right before the restart. A running server is asked to
+    # accept the install (it then starts no new work); one that does not answer the upgrade endpoint
+    # (too old) is asked whether it is idle, as before.
+    local announced=0
+    if svc_is_running; then
+        upgrade_report installing "$REL_SEMVER" "$channel"
+        case $UPG_ANSWER in
+            *'"accepted":true'*) announced=1 ;;
+            *'"accepted":false'*)
+                ACT_STATE=busy
+                ACT_RUNS=$(printf '%s' "$UPG_ANSWER" | sed -n 's/.*"activeRuns":\([0-9]*\).*/\1/p')
+                ACT_AGENTS=$(printf '%s' "$UPG_ANSWER" | sed -n 's/.*"busyAgents":\([0-9]*\).*/\1/p')
+                ;;
+            *) server_activity ;;
+        esac
+    else
+        server_activity
+    fi
+    if [ "$announced" = 0 ]; then
+        case $ACT_STATE in
+            idle | stopped) ;;
+            *)
+                info "postponing the upgrade to $REL_SEMVER: work started during the download ($(describe_activity))"
+                state_write
+                return 0
+                ;;
+        esac
+    fi
     st_pending_target="" st_pending_since=""
     state_write
     info "upgrading automatically from ${inst:-none} to $REL_DEB ($channel channel)"
-    deb_install "$f"
+    # In a subshell, so that its 'die' still lets the server hear about the failure (the releases that
+    # paused for the upgrade then wait for a person instead of resuming).
+    local rc
+    set +e
+    (
+        set -e
+        deb_install "$f"
+    )
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        [ "$announced" = 1 ] && upgrade_report failed "$REL_SEMVER" "$channel"
+        exit "$rc"
+    fi
 }
 
 # set_env_key KEY VALUE — rewrites /etc/agern/agern.env with KEY=VALUE (replacing the first
@@ -984,6 +1079,48 @@ set_env_key() {
     ' "$f" >"$tmp"
     mv -f "$tmp" "$f"
     printf -v "$key" '%s' "$val"
+}
+
+# json_str BODY KEY — the string value of KEY in a flat JSON answer of the server (no escapes:
+# the server keeps these values to plain characters), or nothing.
+json_str() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+
+# local_time ISO — an instant of the server's in this host's local time (as given when 'date' cannot read it).
+local_time() { date -d "$1" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || printf '%s\n' "$1"; }
+
+# The server's view of the waiting upgrade, for 'agern auto-upgrade status' (no root needed).
+upgrade_status_lines() {
+    command -v curl >/dev/null 2>&1 || return 0
+    local url body state v ch at fv fm
+    url=$(upgrade_url)
+    if ! body=$(curl -fsS --max-time 5 "$url" 2>/dev/null) || [ -z "$body" ]; then
+        say "server:             not answering at $url"
+        return 0
+    fi
+    say "server:             running $(json_str "$body" runningVersion)"
+    state=$(json_str "$body" state)
+    v=$(json_str "$body" availableVersion)
+    ch=$(json_str "$body" channel)
+    at=$(json_str "$body" checkedAt)
+    case $state in
+        available)
+            say "available:          $v (${ch:-?} channel), reported $(local_time "$at")"
+            say "waiting for:        $(json_str "$body" waitingFor)"
+            ;;
+        installing)
+            say "installing:         $(json_str "$body" installingVersion) since $(local_time "$(json_str "$body" installingSince)")"
+            ;;
+        none) say "available:          nothing newer, checked $(local_time "$at")" ;;
+        *) say "available:          unknown (no check has reported to the server in the last 45 minutes)" ;;
+    esac
+    case $body in
+        *'"failure":{'*)
+            local failure=${body#*\"failure\":}
+            fv=$(json_str "$failure" version)
+            fm=$(json_str "$failure" message)
+            say "last failure:       upgrade to $fv failed: $fm"
+            ;;
+    esac
 }
 
 cmd_auto_upgrade() {
@@ -1007,14 +1144,15 @@ cmd_auto_upgrade() {
                 valid_channel "$channel"
                 set_env_key AGERN_UPGRADE_CHANNEL "$channel"
             fi
-            systemctl enable --now "$UPGRADE_TIMER"
+            systemctl reset-failed "$UPGRADE_PATH" >/dev/null 2>&1 || true
+            systemctl enable --now "$UPGRADE_TIMER" "$UPGRADE_PATH"
             ensure_env
-            info "automatic upgrades on (channel ${AGERN_UPGRADE_CHANNEL:-stable}; checked every 15 minutes, installed when no agent is working)"
+            info "automatic upgrades on (channel ${AGERN_UPGRADE_CHANNEL:-stable}; checked every 15 minutes, installed when no agent is working or between the issues of a release)"
             ;;
         off)
             need_root auto-upgrade off
             [ "$AGERN_SERVICE" = systemd ] || die "automatic upgrades need systemd"
-            systemctl disable --now "$UPGRADE_TIMER"
+            systemctl disable --now "$UPGRADE_TIMER" "$UPGRADE_PATH"
             info "automatic upgrades off"
             ;;
         status)
@@ -1031,12 +1169,20 @@ cmd_auto_upgrade() {
             if [ "$enabled" = yes ]; then
                 say "timer:"
                 systemctl list-timers --all "$UPGRADE_TIMER" --no-pager 2>/dev/null | sed -n '1,2s/^/  /p' || true
+                local pstate
+                pstate=$(systemctl show -p ActiveState --value "$UPGRADE_PATH" 2>/dev/null || true)
+                case $pstate in
+                    active) say "server requests:    $UPGRADE_PATH waiting (at most 3 runs per 10 minutes)" ;;
+                    failed) say "server requests:    $UPGRADE_PATH stopped after too many requests; the next timer run re-arms it" ;;
+                    *) say "server requests:    $UPGRADE_PATH ${pstate:-unknown} (sudo agern auto-upgrade on starts it)" ;;
+                esac
             fi
             if is_root; then
                 state_read
                 [ -n "$st_pending_target" ] && say "waiting to install: $(deb_to_semver "$st_pending_target") since $(date -d "@$st_pending_since" 2>/dev/null || echo "$st_pending_since")"
                 [ -n "$st_gave_up" ] && say "gave up on:         $(deb_to_semver "$st_gave_up") (install it with 'agern upgrade')"
             fi
+            upgrade_status_lines
             if [ "$AGERN_SERVICE" = systemd ]; then
                 say "recent runs (journalctl -u agern-upgrade.service):"
                 journalctl -u agern-upgrade.service -n 8 --no-pager -o short-iso 2>/dev/null | sed 's/^/  /' || true

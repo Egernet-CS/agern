@@ -3069,6 +3069,8 @@ function seed() {
     issue('web-shop', 80, 'feature', 'Print-friendly order confirmation', 'alice', 1),
     issue('web-shop', 81, 'bug', 'Discount code field ignores lower case', 'alice', 2),
     issue('web-shop', 82, 'task', 'Lazy-load the product gallery', 'alice', 2),
+    // Its run needs a human: checks failed, one named with parentheses (the reason escapes them as Markdown).
+    issue('web-shop', 76, 'bug', 'Invoice PDF cuts off long product names', 'carl', 2),
   ];
   db.issues['billing-service'] = [
     issue('billing-service', 17, 'feature', 'Switch card payments to the new provider', 'alice', 5),
@@ -3087,6 +3089,7 @@ function seed() {
     issue('shop-workspace', 3, 'feature', 'Share the price formatter between shop and design system', 'carl', 3, { labels: [LABEL.feature, lbl('shop'), lbl('design')] }),
     issue('shop-workspace', 4, 'bug', 'Scanner crashes on damaged labels', 'alice', 4, { labels: [LABEL.bug, lbl('ios')] }),
     issue('shop-workspace', 5, 'feature', 'Bigger buttons on the product page', 'alice', 9, { labels: [LABEL.feature, lbl('design')] }),
+    issue('shop-workspace', 6, 'feature', 'Scanner: remember the last camera', 'alice', 2, { labels: [LABEL.feature, lbl('ios')] }),
   ];
   db.issues['design-system'] = [
     issue('design-system', 12, 'feature', 'Dark theme tokens', 'alice', 20, { state: 'closed' }),
@@ -3362,6 +3365,36 @@ function seed() {
     },
     checkReruns: [],
   });
+  // Approved, but checks failed: the reason is built like the server's (check names escaped as Markdown text, as links).
+  const checksRun = startRun('web-shop', 76, alice, null, { changes: {}, liveFrom: never }, Date.now() - 35 * 60_000);
+  const manualUrl = `https://github.com/${ORG}/web-shop/actions/runs/7801`;
+  const ciUrl = `https://github.com/${ORG}/web-shop/actions/runs/7802`;
+  const checksPr = checksRun.prNumber ?? 93;
+  Object.assign(checksRun, {
+    status: 'needs_human',
+    failureKind: 'checks',
+    failedStep: 'merge',
+    prNumber: checksPr,
+    prUrl: `https://github.com/${ORG}/web-shop/pull/${checksPr}`,
+    error:
+      `Checks failed on \`1d8870c\` of #${checksPr}, so Agern did not merge it: [Manual \\(screenshots and PDF\\)](${manualUrl}) (failure), ` +
+      `[CI](${ciUrl}) (failure). Push a fix to the branch or re-run the checks, then approve again; the run owner can also merge anyway on the run page.`,
+    checks: {
+      state: 'failed',
+      sha: '1d8870c4b2e6a9f3d5c7e1b0a8f6d4c2e0b9a7f5',
+      detail: 'Failed: Manual (screenshots and PDF), CI',
+      items: [
+        { name: 'Manual (screenshots and PDF)', state: 'failed', conclusion: 'failure', url: manualUrl, required: false, expected: false },
+        { name: 'CI', state: 'failed', conclusion: 'failure', url: ciUrl, required: false, expected: false },
+      ],
+      waitingSince: null,
+      deadline: null,
+      overriddenBy: null,
+      overriddenAt: null,
+      byRules: false,
+      base: 'main',
+    },
+  });
   // Finished, but its migration clashes with one that landed on main meanwhile: "Update and merge" is offered.
   startRun('data-pipeline', 3, alice, null, { changes: {}, liveFrom: never, refuseMerge: 'migration' }, Date.now() - 30 * 60_000);
   // Updated once after a merge conflict, then merged (history).
@@ -3369,6 +3402,9 @@ function seed() {
   // History from two days ago, when alice had a Claude credential: seeded the same in every scenario (in 'fresh'
   // and 'noclaude' she has none today, and updateRun would refuse and break loading the mock).
   updateRun(updated, { ...alice, claudeCredentialKind: alice.claudeCredentialKind ?? 'oauth_token' }, 'owner', Date.now() - 2 * 86400_000 + 3_600_000);
+  // A workspace run into a long release branch: the merge node's target line is cut in the middle (stops before the merge).
+  const longBase = startRun('shop-workspace', 6, alice, null, { changes: {}, approver: 'ESCALATE', liveFrom: never }, Date.now() - 40 * 60_000);
+  longBase.baseBranch = 'release/2026.12-payments-hotfix';
 
   // Chats.
   const chat = createChat('web-shop', alice, Date.now() - 50 * 60_000);
@@ -3443,7 +3479,20 @@ function seed() {
   const held60 = building.issues.find((i) => i.number === 60)!;
   const run60 = db.runs.get(held60.runId!)!;
   Object.assign(held60, { prNumber: run60.prNumber, prUrl: run60.prUrl, updateAvailable: updatable(run60), updateRounds: 0, maxUpdateRounds: 2 });
-  seededRun(58, { liveFrom: (role) => role !== 'spec-writer' && role !== 'builder' }, 3);
+  if (scenario === 'upgrade-failed') {
+    // Paused between #58 and #44 for an upgrade that failed (docs/ARCHITECTURE.md §9 "Automatic upgrades").
+    seededRun(58, { liveFrom: never }, 30);
+    Object.assign(building, {
+      status: 'paused',
+      pause: {
+        reason: 'upgrade',
+        note: "The upgrade to version 0.1.1 failed: the package did not install or the new version did not start (see 'journalctl -u agern-upgrade.service'). Agern still runs version 0.1.0-mock. Resume the release when you are ready.",
+        resumeAt: null,
+      },
+    });
+  } else {
+    seededRun(58, { liveFrom: (role) => role !== 'spec-writer' && role !== 'builder' }, 3);
+  }
 
   // Releasing (step 3): finished releases with their runs, in every state of the release pull request.
   const finished = (name: string, description: string, owner: User, issues: [number, Partial<Plan>][], startedMin: number) => {

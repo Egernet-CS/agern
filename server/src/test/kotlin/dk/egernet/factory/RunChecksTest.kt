@@ -1,6 +1,7 @@
 package dk.egernet.factory
 
 import dk.egernet.factory.db.ReleaseRecord
+import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.db.RunRecord
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.mcp.McpRegistry
@@ -268,12 +269,76 @@ class RunChecksTest {
         assertEquals(RunStatus.NEEDS_HUMAN, run.status)
         assertEquals(FailureKind.CHECKS, run.failureKind)
         assertTrue(run.error!!.contains("Could not read the checks of #${run.prNumber}"), run.error)
-        assertTrue(run.error!!.contains("needs read access to commit statuses, checks and Actions"), run.error)
+        assertTrue(run.error!!.contains(PERMISSION_SENTENCE), run.error)
+        assertFalse(run.error!!.contains("checks and Actions"), run.error)
 
         val transient = waitingRun("Transient") { gh.checksFailure = 502 }
         assertEquals("unknown", s.runs.toDto(transient).checks!!.state)
         gh.checksFailure = null
         assertEquals(RunStatus.MERGED, ended(transient.id).status)
+    }
+
+    // ------------------------------------------------------------ check runs refused: the Actions API
+
+    /** Sets a green workflow run `CI` with a green job `build` on [branch], and refuses the check runs. */
+    private fun actionsOnly(branch: String, jobStatus: String = "completed", jobConclusion: String? = "success") {
+        gh.checkRunsFailure = 403
+        val done = jobStatus == "completed"
+        gh.setWorkflowRun("demo-app", branch, "CI", if (done) "completed" else "in_progress", if (done) jobConclusion else null)
+        gh.setWorkflowJob("demo-app", branch, "CI", "build", jobStatus, jobConclusion, url = "https://github.com/test-org/demo-app/actions/runs/1/job/2")
+        gh.setStatus("demo-app", branch, "ci/lint", "success")
+    }
+
+    @Test
+    fun `with check runs refused, green jobs merge without a human`() {
+        onBuild = { actionsOnly(it) }
+        val run = ended(start(issue("Actions green")).id)
+        assertEquals(RunStatus.MERGED, run.status, run.error)
+        val checks = s.runs.toDto(run).checks!!
+        assertEquals("passed", checks.state)
+        assertTrue(checks.detail.endsWith(ChecksSummary.VIA_ACTIONS_NOTE), checks.detail)
+        assertEquals(1, gh.checkRunReads.get())
+    }
+
+    @Test
+    fun `with check runs refused, a job in progress waits and merges when it passes`() {
+        val run = waitingRun("Actions pending") { actionsOnly(it, "in_progress", null) }
+        val checks = s.runs.toDto(run).checks!!
+        assertEquals("pending", checks.state)
+        assertTrue(checks.detail.startsWith("Pending: "), checks.detail)
+        assertTrue(checks.detail.contains("build"), checks.detail)
+        assertTrue(checks.detail.endsWith(ChecksSummary.VIA_ACTIONS_NOTE), checks.detail)
+        assertTrue(checks.items.any { it.name == "build" && it.state == "pending" }, checks.items.toString())
+
+        gh.setWorkflowJob("demo-app", run.branch!!, "CI", "build", "completed", "success")
+        gh.workflowRunsByBranch["demo-app:${run.branch}"]!!.computeIfPresent("CI") { _, wr -> wr.copy(status = "completed", conclusion = "success") }
+        val merged = ended(run.id)
+        assertEquals(RunStatus.MERGED, merged.status, merged.error)
+        assertEquals(1, gh.checkRunReads.get())
+    }
+
+    @Test
+    fun `with check runs refused, a failed job needs a human naming the job`() {
+        onBuild = { actionsOnly(it, "completed", "failure") }
+        val run = ended(start(issue("Actions red")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        assertEquals(FailureKind.CHECKS, run.failureKind)
+        assertTrue(run.error!!.contains("[build](https://github.com/test-org/demo-app/actions/runs/1/job/2) (failure)"), run.error)
+        assertTrue(gh.actions.none { it.startsWith("merge demo-app") })
+    }
+
+    @Test
+    fun `with check runs and workflow runs refused, the run needs a human and is not merged`() {
+        onBuild = {
+            actionsOnly(it)
+            gh.workflowRunsFailure = 403
+        }
+        val run = ended(start(issue("Nothing readable")).id)
+        assertEquals(RunStatus.NEEDS_HUMAN, run.status)
+        assertEquals(FailureKind.CHECKS, run.failureKind)
+        assertTrue(run.error!!.contains("Could not read the checks of #${run.prNumber}"), run.error)
+        assertTrue(run.error!!.contains(PERMISSION_SENTENCE), run.error)
+        assertTrue(gh.actions.none { it.startsWith("merge demo-app") })
     }
 
     @Test
@@ -775,5 +840,10 @@ class RunChecksTest {
         // A GitHub problem answers the stored state.
         gh.checksFailure = 502
         assertEquals(RunStatus.NEEDS_HUMAN, runBlocking { s.factory.getRun(alice, run.id) }.status)
+    }
+
+    private companion object {
+        const val PERMISSION_SENTENCE = "The run owner's GitHub token needs read access to commit statuses and Actions (fine-grained token: " +
+            "the repository permissions \"Commit statuses\" and \"Actions\", read-only; classic token: the `repo` scope)."
     }
 }

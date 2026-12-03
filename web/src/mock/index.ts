@@ -1,6 +1,7 @@
 // Mock implementation of the Api interface. Enabled with VITE_MOCK=1 (npm run dev:mock).
-// Scenarios via ?mock=default|fresh|noclaude|observer|loggedout|nosandbox|usage-none|usage-high|usage-limit (remembered per tab;
-// nosandbox: FACTORY_SANDBOX=off; usage-*: alice's Claude usage without data, at 86 % or at a reached limit).
+// Scenarios via ?mock=default|fresh|noclaude|observer|loggedout|nosandbox|usage-none|usage-high|usage-limit|upgrade-failed|upgrade-none
+// (remembered per tab; nosandbox: FACTORY_SANDBOX=off; usage-*: alice's Claude usage without data, at 86 % or at a reached
+// limit; upgrade-*: the admin page's Upgrades card, see ./upgrade.ts).
 // GitHub status: ?mock=github-degraded (several 5xx on issues and releases while GitHub's own page says all is well) and
 // ?mock=github-down (only network errors, githubstatus.com unreachable); any other scenario: GitHub is working.
 // New project (createProject), with the server's codes and messages: a name starting with `forbidden` → 403
@@ -14,6 +15,7 @@ import { githubStatus } from './githubStatus';
 import * as images from './images';
 import * as sandboxVm from './sandboxVm';
 import { releaseTotalsOf, runTotalsOf } from './totals';
+import { upgradeStatus } from './upgrade';
 
 /**
  * A light-theme sketch of a shop page with an open cart drawer (demo content, 320×200), used for every mock
@@ -576,6 +578,7 @@ export const mockApi: Api = {
   approveSandbox: (repo, sha256) => ok(() => (project(repo), projectFiles.withSandboxFiles(approveSandbox(repo, sha256, me())))),
   revokeSandboxApproval: (repo) => ok(() => (project(repo), projectFiles.withSandboxFiles(revokeSandboxApproval(repo, me())))),
   sandboxes: () => ok(() => (needAdmin(), sandboxOverview())),
+  upgradeStatus: () => ok(() => (needAdmin(), upgradeStatus())),
   pendingSandboxes: () => ok(() => (needAdmin(), pendingSandboxes())),
   stopSandbox: (runId) => ok(() => (needAdmin(), stopSandbox(runId, me()))),
   removePreparedImages: () => ok(() => (needAdmin(), removePreparedImages())),

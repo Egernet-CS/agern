@@ -193,6 +193,17 @@ class FakeGitHub(private val org: String) : GitHub {
         checksFailure?.takeIf { val prefix = checksFailureBranchPrefix; prefix == null || branchOfSha(sha).startsWith(prefix) }
     /** How often the checks were read (combined status reads). */
     val checkReads = java.util.concurrent.atomic.AtomicInteger()
+    /**
+     * Lets tests make reading the check runs alone fail with this HTTP status (403: a fine-grained token, which has no
+     * Checks permission). [checksFailure] makes both the statuses and the check runs fail.
+     */
+    @Volatile var checkRunsFailure: Int? = null
+    /** Lets tests replace the text of a [checkRunsFailure] (e.g. a rate-limit message). */
+    @Volatile var checkRunsFailureMessage: String? = null
+    /** How often [Client.checkRuns] was called, refused calls included. */
+    val checkRunReads = java.util.concurrent.atomic.AtomicInteger()
+    /** The remembered check-runs refusals, keyed by the client's login instead of a token fingerprint. */
+    val checkRunsRefusals = CheckRunsRefusals()
 
     /** Sets (or with null removes) the commit status [context] on [branch]'s head. */
     fun setStatus(repo: String, branch: String, context: String, state: String?) {
@@ -214,6 +225,25 @@ class FakeGitHub(private val org: String) : GitHub {
     /** Lets tests make reading workflow runs alone fail with this HTTP status (e.g. 403 for a token without Actions access). */
     @Volatile var workflowRunsFailure: Int? = null
 
+    /** GitHub Actions jobs per workflow run id, by job name ([setWorkflowJob]). */
+    val workflowJobsByRun = java.util.concurrent.ConcurrentHashMap<Long, MutableMap<String, GhCheckRun>>()
+    /** Lets tests make reading workflow run jobs fail with this HTTP status. */
+    @Volatile var workflowJobsFailure: Int? = null
+    /** Which workflow run ids had their jobs read, in order. */
+    val workflowJobReads = CopyOnWriteArrayList<Long>()
+
+    /**
+     * Sets (or with null [status] removes) the job [name] of the current workflow run of [workflow] on [branch]'s head
+     * (set it with [setWorkflowRun] first; a newer run starts without jobs).
+     */
+    fun setWorkflowJob(
+        repo: String, branch: String, workflow: String, name: String, status: String?, conclusion: String? = null, url: String? = null,
+    ) {
+        val run = workflowRunsByBranch["$repo:$branch"]?.get(workflow) ?: error("no workflow run $workflow on $repo:$branch")
+        val m = workflowJobsByRun.getOrPut(run.id) { java.util.concurrent.ConcurrentHashMap() }
+        if (status == null) m.remove(name) else m[name] = GhCheckRun(name, status, conclusion, url, m[name]?.id?.takeIf { it != 0L } ?: checkRunIds.incrementAndGet())
+    }
+
     /** Sets (or with null [status] removes) the workflow run of workflow [name] on [branch]'s head; each call is a newer run. */
     fun setWorkflowRun(repo: String, branch: String, name: String, status: String?, conclusion: String? = null, url: String? = null) {
         val m = workflowRunsByBranch.getOrPut("$repo:$branch") { java.util.concurrent.ConcurrentHashMap() }
@@ -221,28 +251,26 @@ class FakeGitHub(private val org: String) : GitHub {
         else m[name] = GhWorkflowRun(workflowRunIds.incrementAndGet(), name, name.hashCode().toLong(), "pull_request", status, conclusion, url)
     }
 
-    /** A job of a fake workflow run: its check run has the same id; [log] is what [Client.jobLogTail] serves. */
+    /** A job of a fake workflow run ([setWorkflowJobs]); [log] is what [Client.jobLogTail] serves. */
     data class FakeJob(val name: String, val conclusion: String?, val log: String? = null)
 
-    /** Jobs by workflow run id ([setWorkflowJobs]), with their check runs' ids. */
-    private val jobsByRun = java.util.concurrent.ConcurrentHashMap<Long, List<Pair<GhWorkflowJob, String?>>>()
-    /** Lets tests make reading jobs or logs fail with this HTTP status. */
-    @Volatile var jobsFailure: Int? = null
+    /** Job logs by job id ([setWorkflowJobs]). */
+    private val jobLogs = java.util.concurrent.ConcurrentHashMap<Long, String>()
     /** Lets tests make re-running a workflow run fail with this HTTP status (e.g. 403 for a token without Actions write). */
     @Volatile var rerunFailure: Int? = null
 
     /**
-     * Gives the workflow run of workflow [workflow] on [branch] (set with [setWorkflowRun]) [jobs]: each becomes a completed
-     * job and a check run of the same name and id on the branch (status `completed` with its conclusion).
+     * Gives the workflow run of workflow [workflow] on [branch] (set with [setWorkflowRun]) completed [jobs] with their logs
+     * (in [workflowJobsByRun]); each also becomes a check run of the same name and id on the branch.
      */
-    fun setWorkflowJobs(repo: String, branch: String, workflow: String, jobs: List<FakeJob>) {
-        val wr = workflowRunsByBranch["$repo:$branch"]?.get(workflow) ?: error("no workflow run $workflow on $branch")
-        val list = jobs.map { j ->
-            setCheckRun(repo, branch, j.name, "completed", j.conclusion)
-            val id = checkRunsByBranch["$repo:$branch"]!![j.name]!!.id
-            GhWorkflowJob(id, j.name, "completed", j.conclusion) to j.log
+    fun setWorkflowJobs(repo: String, branch: String, workflow: String, jobs: List<FakeJob>) = synchronized(this) {
+        for (j in jobs) {
+            setWorkflowJob(repo, branch, workflow, j.name, "completed", j.conclusion)
+            val run = workflowRunsByBranch["$repo:$branch"]!![workflow]!!
+            val job = workflowJobsByRun[run.id]!![j.name]!!
+            checkRunsByBranch.getOrPut("$repo:$branch") { java.util.concurrent.ConcurrentHashMap() }[j.name] = job
+            if (j.log != null) jobLogs[job.id] = j.log else jobLogs.remove(job.id)
         }
-        jobsByRun[wr.id] = list
     }
 
     /**
@@ -253,13 +281,11 @@ class FakeGitHub(private val org: String) : GitHub {
         val m = workflowRunsByBranch["$repo:$branch"] ?: error("no workflow runs on $branch")
         val wr = m[workflow] ?: error("no workflow run $workflow on $branch")
         m[workflow] = wr.copy(status = "completed", conclusion = conclusion)
-        jobsByRun[wr.id]?.let { jobs ->
-            jobsByRun[wr.id] = jobs.map { (j, log) ->
-                if (j.status == "completed") j to log
-                else {
-                    setCheckRun(repo, branch, j.name, "completed", conclusion)
-                    j.copy(status = "completed", conclusion = conclusion) to log
-                }
+        workflowJobsByRun[wr.id]?.let { jobs ->
+            for ((name, j) in jobs) if (j.status != "completed") {
+                val done = j.copy(status = "completed", conclusion = conclusion)
+                jobs[name] = done
+                checkRunsByBranch["$repo:$branch"]?.let { if (name in it) it[name] = done }
             }
         }
         Unit
@@ -548,7 +574,8 @@ class FakeGitHub(private val org: String) : GitHub {
             // Also a template repository, to create new projects from (docs/ARCHITECTURE.md §8 "New project").
             addRepo("demo-app", "A small demo web app used to try Agern without GitHub", private = false, isTemplate = true)
             // A second branch to choose as the project's base branch (docs/ARCHITECTURE.md §6 "Base branch").
-            synchronized(this) { branches.getOrPut("demo-app") { mutableSetOf() } += "dev" }
+            // A long one for the pipeline graph's title check (web/e2e/37-pipeline-titles.spec.ts).
+            synchronized(this) { branches.getOrPut("demo-app") { mutableSetOf() } += setOf("dev", "release/2026.12-payments-hotfix") }
             addRepo("private-lab", "Only visible to alice", private = true, visibleTo = setOf("alice"))
             addIssue("demo-app", "Add a dark mode toggle", "Users want a dark mode. Add a toggle in the header that remembers the choice.", listOf("enhancement"))
             addIssue("demo-app", "Crash when the list is empty", "Opening the list view with no items throws a TypeError.", listOf("bug"))
@@ -1060,7 +1087,11 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun checkRuns(org: String, repo: String, sha: String): List<GhCheckRun> = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            checkRunReads.incrementAndGet()
             checksFailureFor(sha)?.let { throw failure(it, "GET check runs", "GitHub GET check runs failed: $it Resource not accessible by personal access token") }
+            checkRunsFailure?.let {
+                throw failure(it, "GET check runs", "GitHub GET check runs failed: $it " + (checkRunsFailureMessage ?: "Resource not accessible by personal access token"))
+            }
             val branch = branchOfSha(sha)
             (checkRunsByBranch["$repo:$branch"]?.values?.takeIf { it.isNotEmpty() } ?: fileChecks(repo, branch)?.checkRuns.orEmpty())
                 .sortedBy { it.name }
@@ -1075,21 +1106,25 @@ class FakeGitHub(private val org: String) : GitHub {
                 .sortedByDescending { it.id }
         }
 
-        override fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhWorkflowJob> = synchronized(this@FakeGitHub) {
+        override fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhCheckRun> = synchronized(this@FakeGitHub) {
             repo(org, repo)
-            jobsFailure?.let { throw GitHubException(it, "GitHub GET workflow jobs failed: $it Resource not accessible by personal access token") }
-            jobsByRun[runId]?.let { return@synchronized it.map { (j, _) -> j } }
+            workflowJobReads += runId
+            workflowJobsFailure?.let { throw failure(it, "GET workflow run jobs", "GitHub GET workflow run jobs failed: $it Resource not accessible by personal access token") }
+            workflowJobsByRun[runId]?.let { return@synchronized it.values.sortedBy { j -> j.name } }
             val branch = fileRunBranch["$repo:$runId"] ?: return@synchronized emptyList()
             checksFile(repo, branch)?.jobs?.get(runId.toString()).orEmpty().map { j ->
                 fileJobBranch["$repo:${j.id}"] = branch
-                GhWorkflowJob(j.id, j.name, j.status, j.conclusion)
+                GhCheckRun(j.name, j.status, j.conclusion, null, j.id)
             }
         }
 
+        override fun checkRunsRefused(org: String, repo: String) = checkRunsRefusals.refused(login, org, repo)
+        override fun rememberCheckRunsRefused(org: String, repo: String) = checkRunsRefusals.remember(login, org, repo)
+
         override fun jobLogTail(org: String, repo: String, jobId: Long, maxBytes: Int): String? = synchronized(this@FakeGitHub) {
             repo(org, repo)
-            jobsFailure?.let { throw GitHubException(it, "GitHub GET job log failed: $it Resource not accessible by personal access token") }
-            val log = jobsByRun.values.flatten().firstOrNull { it.first.id == jobId }?.second
+            workflowJobsFailure?.let { throw GitHubException(it, "GitHub GET job log failed: $it Resource not accessible by personal access token") }
+            val log = jobLogs[jobId]
                 ?: fileJobBranch["$repo:$jobId"]?.let { b -> checksFile(repo, b)?.jobs?.values?.flatten()?.firstOrNull { it.id == jobId }?.log }
             log?.takeLast(maxBytes)
         }
@@ -1103,13 +1138,11 @@ class FakeGitHub(private val org: String) : GitHub {
                 val branch = key.removePrefix("$repo:")
                 val (name, wr) = m.entries.firstOrNull { it.value.id == runId }?.toPair() ?: continue
                 m[name] = wr.copy(status = "queued", conclusion = null)
-                jobsByRun[runId]?.let { jobs ->
-                    jobsByRun[runId] = jobs.map { (j, log) ->
-                        if (j.conclusion in setOf("success", "neutral", "skipped")) j to log
-                        else {
-                            setCheckRun(repo, branch, j.name, "queued")
-                            j.copy(status = "queued", conclusion = null) to log
-                        }
+                workflowJobsByRun[runId]?.let { jobs ->
+                    for ((jobName, j) in jobs) if (j.conclusion !in setOf("success", "neutral", "skipped")) {
+                        val queued = j.copy(status = "queued", conclusion = null)
+                        jobs[jobName] = queued
+                        checkRunsByBranch["$repo:$branch"]?.let { if (jobName in it) it[jobName] = queued }
                     }
                 }
                 return@synchronized

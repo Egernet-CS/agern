@@ -306,7 +306,32 @@ export type ReleaseRepo = {
   accessible: boolean;
 };
 
-export type ReleasePauseReason = 'manual' | 'usage_limit' | 'credentials' | 'network';
+export type ReleasePauseReason = 'manual' | 'usage_limit' | 'credentials' | 'network' | 'upgrade';
+
+/**
+ * The automatic upgrade the server knows about (`GET /api/admin/upgrade`, docs/ARCHITECTURE.md §9 "Automatic upgrades").
+ * `installing`: an install is under way; `available`: a newer version waits (fresh report); `none`: the last check found
+ * nothing newer; `unknown`: no check reported in the last 45 minutes. Instants are ISO.
+ */
+export type UpgradeState = 'installing' | 'available' | 'none' | 'unknown';
+
+export type UpgradeStatus = {
+  runningVersion: string;
+  state: UpgradeState;
+  availableVersion?: string | null;
+  channel?: string | null;
+  checkedAt?: string | null;
+  /** Only in `available`: what the upgrade waits for, as a sentence fragment. */
+  waitingFor?: string | null;
+  activeRuns: number;
+  busyAgents: number;
+  /** Releases paused with reason `upgrade`. */
+  pausedReleases: { id: string; repo: string; name: string }[];
+  installingVersion?: string | null;
+  installingSince?: string | null;
+  /** The last failed upgrade, in any state. */
+  failure?: { version: string; message: string; at: string } | null;
+};
 
 /** A named plan of issues for one project (docs/ARCHITECTURE.md §6 "Releases"). */
 export type Release = {

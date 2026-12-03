@@ -206,6 +206,12 @@ class Orchestrator(
     @Volatile var onReleaseRunSettled: ((RunOutcome) -> Unit)? = null
 
     /**
+     * Called before any new run is created; throws to refuse it (409 `upgrade_in_progress` while Agern installs an
+     * upgrade, docs/ARCHITECTURE.md §9 "Automatic upgrades"). Blocking.
+     */
+    @Volatile var startGuard: (() -> Unit)? = null
+
+    /**
      * Called with the release id after a sync run pushed to its release branch, so the release is re-evaluated
      * (docs/ARCHITECTURE.md §6 "Bringing a release up to date"). The receiver must not block or call back inline.
      */
@@ -467,6 +473,7 @@ class Orchestrator(
         owner: UserRecord, repo: String, issueNumber: Int, startedBySession: UUID?, releaseId: UUID?, baseBranch: String?,
         continuesFrom: RunRecord? = null, expectedTarget: ExpectedTarget? = null,
     ): RunRecord {
+        startGuard?.let { guard -> withContext(Dispatchers.IO) { guard() } }
         if (owner.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
         val repoInfo = access.requireVisible(owner, repo)
         val client = access.requireClient(owner)
@@ -4105,7 +4112,8 @@ class Orchestrator(
                     needsHuman(
                         run, owner,
                         "Could not read the checks of ${prRef(run, pr)}: ${ev.refusal}. The run owner's GitHub token needs read " +
-                            "access to commit statuses, checks and Actions.",
+                            "access to commit statuses and Actions (fine-grained token: the repository permissions " +
+                            "\"Commit statuses\" and \"Actions\", read-only; classic token: the `repo` scope).",
                     )
                     return MergeStep.Done
                 }
@@ -5497,6 +5505,19 @@ class Orchestrator(
             "`${dk.egernet.factory.sandbox.SandboxManager.REVIEW_OUTPUT}/$role/` (create it with `mkdir -p`), which is " +
             "`${dk.egernet.factory.agent.Screenshots.reviewDir(role)}/` on the host.\n"
 
+    /**
+     * Where a workspace run's blocker `commands` run (docs/ARCHITECTURE.md §6 "Workspace runs"): in the run's sandbox, whose
+     * `/workspace` is the target member's root, not the approver's working directory, and without git. Empty for other runs.
+     */
+    private fun blockerCommandsLine(c: RunContext): String {
+        val dir = c.memberDir ?: return ""
+        return "Blocker `commands` do not run here: the run owner runs them in the run's sandbox, where only the target member " +
+            "is mounted. `/workspace` there is the root of `$dir`; the workspace root and the other members do not exist. " +
+            "Write every command relative to the root of `$dir`: no `cd $dir`, no `git -C $dir`, no `$dir/` path prefix. " +
+            "git does not work in the sandbox: never put a git command in `commands`; name it in `resolve` instead " +
+            "(e.g. `${c.git} diff ${c.baseRef}...HEAD -- <path>`, which the person runs in their own checkout).\n"
+    }
+
     /** [extra]: one more line after the fix rounds (an update round's). */
     private fun approvalPrompt(
         c: RunContext, spec: String, reviews: Map<String, Verdict>, round: Int, maxRounds: Int, prUrl: String?, policy: String,
@@ -5510,7 +5531,8 @@ class Orchestrator(
         append("Branch `${c.branch}`; pull request ${prUrl ?: "(none)"}; fix rounds used: $round of $maxRounds.\n")
         extra?.let { append(it).append('\n') }
         append(c.workspaceBlock)
-        append("Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`. You cannot edit files.\n\n")
+        append("Inspect the change with `${c.git} diff ${c.baseRef}...HEAD`. You cannot edit files.\n")
+        append(blockerCommandsLine(c)).append('\n')
         append(c.issueText).append("<spec>\n").append(spec).append("\n</spec>\n\n<reviews>\n")
         for ((role, v) in reviews) {
             append(Verdicts.reviewBlock("### $role — ${v.verdict}", v.headline, v.summary, v.findings))

@@ -167,22 +167,9 @@ data class GhCombinedStatus(
 data class GhCheckRun(
     val name: String = "", val status: String = "queued", val conclusion: String? = null,
     @SerialName("html_url") val htmlUrl: String? = null,
-    /** For a GitHub Actions job: equal to the job's [GhWorkflowJob.id]; 0 when unknown. */
+    /** The check run's id; for a GitHub Actions job ([GitHubClient.workflowRunJobs]) the job's id, which is the same. 0 when unknown. */
     val id: Long = 0,
 )
-
-/**
- * One job of a GitHub Actions workflow run (`GET /repos/{o}/{r}/actions/runs/{id}/jobs`). Its [id] is the id of the check
- * run it reports as; [status] and [conclusion] as for [GhCheckRun].
- */
-@Serializable
-data class GhWorkflowJob(
-    val id: Long = 0, val name: String = "", val status: String = "queued", val conclusion: String? = null,
-    @SerialName("html_url") val htmlUrl: String? = null,
-)
-
-@Serializable
-private data class GhWorkflowJobPage(@SerialName("total_count") val totalCount: Int = 0, val jobs: List<GhWorkflowJob> = emptyList())
 
 /**
  * One GitHub Actions workflow run (`GET /repos/{o}/{r}/actions/runs?head_sha=`). A run that is queued but not started,
@@ -200,6 +187,10 @@ data class GhWorkflowRun(
 private data class GhWorkflowRunPage(
     @SerialName("total_count") val totalCount: Int = 0, @SerialName("workflow_runs") val workflowRuns: List<GhWorkflowRun> = emptyList(),
 )
+
+/** One page of `GET /repos/{o}/{r}/actions/runs/{id}/jobs`: a job carries the same fields as its check run. */
+@Serializable
+private data class GhWorkflowJobPage(@SerialName("total_count") val totalCount: Int = 0, val jobs: List<GhCheckRun> = emptyList())
 
 @Serializable
 private data class GhCheckRunPage(@SerialName("total_count") val totalCount: Int = 0, @SerialName("check_runs") val checkRuns: List<GhCheckRun> = emptyList())
@@ -277,12 +268,13 @@ data class GhBranchRules(
  * behind a `failed` or `pending` state. [passed] and [total] count the checks (total: passed plus the distinct failing and
  * pending ones, required checks that have not reported included). [ruleBlockers]: other rules of the target branch the
  * merge would violate, one sentence each. [rules]: the rules the summary was made with (null: none could be read).
+ * [viaActions]: the check runs could not be read, so GitHub Actions jobs stood in for them ([read]).
  */
 data class ChecksSummary(
     val state: String, val detail: String,
     val failing: List<CheckItem> = emptyList(), val pending: List<CheckItem> = emptyList(),
     val passed: Int = 0, val total: Int = 0, val ruleBlockers: List<String> = emptyList(),
-    val rules: GhBranchRules? = null,
+    val rules: GhBranchRules? = null, val viaActions: Boolean = false,
     /** What [read] fetched to judge the checks (null when made otherwise): an automatic re-run decides on the same data. */
     val source: ChecksSource? = null,
 ) {
@@ -295,6 +287,19 @@ data class ChecksSummary(
 
         /** Conclusions of checks that did not run to completion: re-running them on GitHub may be all it takes. */
         val INCOMPLETE_CONCLUSIONS = setOf("startup_failure", "cancelled", "timed_out", "stale")
+
+        /** What the [detail] of a summary read through the Actions API ends with. */
+        const val VIA_ACTIONS_NOTE = " (read through the Actions API; checks from other apps are not seen)"
+
+        /** How many workflow runs' jobs a read through the Actions API reads at most (the newest). */
+        private const val MAX_JOB_READS = 30
+
+        /** The workflow runs that count: the latest (highest id) per workflow and event, oldest first. */
+        private fun latestPerWorkflow(workflowRuns: List<GhWorkflowRun>): List<GhWorkflowRun> =
+            workflowRuns.groupBy { it.workflowId to it.event }.values.map { l -> l.maxBy { it.id } }.sortedBy { it.id }
+
+        /** A check-runs refusal that means "this token cannot read check runs", not a rate limit. */
+        private fun isCheckRunsRefusal(e: GitHubException) = e.status == 403 && !(e.message ?: "").contains("rate limit", ignoreCase = true)
 
         /**
          * `failed` if any status is `failure`/`error`, any completed check run did not pass or any completed workflow run
@@ -320,8 +325,7 @@ data class ChecksSummary(
                 run.conclusion in PASSING_CONCLUSIONS -> passed++
                 else -> failing += CheckItem(run.name, run.htmlUrl, run.conclusion ?: "unknown", required = run.name in required)
             }
-            val latest = workflowRuns.groupBy { it.workflowId to it.event }.values.map { l -> l.maxBy { it.id } }.sortedBy { it.id }
-            for (wr in latest) {
+            for (wr in latestPerWorkflow(workflowRuns)) {
                 val name = wr.name?.takeIf { it.isNotBlank() } ?: "workflow ${wr.workflowId}"
                 when {
                     wr.status != "completed" -> pending += CheckItem(name, wr.htmlUrl)
@@ -357,9 +361,15 @@ data class ChecksSummary(
          * rules are read too ([GitHubClient.branchRules]); a failed read of them is passed to [onRulesError] and the
          * checks are judged without rules (GitHub's own refusal of the merge covers that case). With [pr] and rules that
          * require approving reviews, its reviews are counted, and a merge queue is a blocker too ([ruleBlockers]).
-         * A refused or failed read of the statuses or check runs throws; a refused or failed read of the workflow runs
-         * alone is passed to [onWorkflowRunsError] and ignored (a token without Actions access still sees statuses and
-         * check runs). Blocking.
+         * A refused or failed read of the statuses throws. When GitHub refuses the check runs with 403 (not a rate limit;
+         * fine-grained tokens have no Checks permission), the refusal is remembered for the token and repository
+         * ([GitHubClient.rememberCheckRunsRefused]) and the jobs of the latest workflow run per workflow and event
+         * ([GitHubClient.workflowRunJobs], at most 30 runs) stand in for the check runs: the summary then has
+         * [viaActions] and its detail ends with [VIA_ACTIONS_NOTE]. While a refusal is remembered the check runs are not
+         * asked for at all. Any other failed read of the check runs throws. On the normal path a refused or failed read
+         * of the workflow runs alone is passed to [onWorkflowRunsError] and ignored (a token without Actions access still
+         * sees statuses and check runs); through the Actions API a failed read of the workflow runs or of any jobs throws,
+         * so a token that can read neither is never judged as having no checks. Blocking.
          */
         fun read(
             client: GitHubClient, org: String, repo: String, sha: String,
@@ -367,13 +377,23 @@ data class ChecksSummary(
             onWorkflowRunsError: (Exception) -> Unit = {},
         ): ChecksSummary {
             val status = client.combinedStatus(org, repo, sha)
-            val runs = client.checkRuns(org, repo, sha)
-            val workflowRuns = try {
+            val checkRuns: List<GhCheckRun>? = if (client.checkRunsRefused(org, repo)) null else try {
+                client.checkRuns(org, repo, sha)
+            } catch (e: GitHubException) {
+                if (!isCheckRunsRefusal(e)) throw e
+                client.rememberCheckRunsRefused(org, repo)
+                null
+            }
+            val viaActions = checkRuns == null
+            val workflowRuns = if (viaActions) client.workflowRuns(org, repo, sha) else try {
                 client.workflowRuns(org, repo, sha)
             } catch (e: Exception) {
                 onWorkflowRunsError(e)
                 emptyList()
             }
+            val runs = checkRuns
+                ?: latestPerWorkflow(workflowRuns).sortedByDescending { it.id }.take(MAX_JOB_READS)
+                    .flatMap { client.workflowRunJobs(org, repo, it.id) }
             val rules = base?.let {
                 try {
                     client.branchRules(org, repo, it)
@@ -382,7 +402,8 @@ data class ChecksSummary(
                     null
                 }
             }
-            val summary = of(status, runs, workflowRuns, rules).copy(source = ChecksSource(status, runs, workflowRuns))
+            val judged = of(status, runs, workflowRuns, rules).copy(source = ChecksSource(status, runs, workflowRuns))
+            val summary = if (viaActions) judged.copy(viaActions = true, detail = judged.detail.take(400) + VIA_ACTIONS_NOTE) else judged
             if (rules == null || base == null) return summary
             val blockers = mutableListOf<String>()
             if (rules.requiredApprovals > 0 && pr != null) {
@@ -538,16 +559,19 @@ interface GitHubClient {
     /** The GitHub Actions workflow runs of head commit [sha] (at most 100, newest first). */
     fun workflowRuns(org: String, repo: String, sha: String): List<GhWorkflowRun>
     /**
+     * The jobs of the latest attempt of workflow run [runId] (at most a few hundred), as check runs: each job is the
+     * check run of the same name. Needs only Actions read, unlike [checkRuns].
+     */
+    fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhCheckRun>
+    /** Whether GitHub refused this token the check runs of [repo] recently ([CheckRunsRefusals]). */
+    fun checkRunsRefused(org: String, repo: String): Boolean = false
+    /** Remembers that GitHub refused this token the check runs of [repo] (403), for a while ([CheckRunsRefusals]). */
+    fun rememberCheckRunsRefused(org: String, repo: String) {}
+    /**
      * The rules that apply to [branch] (`GET /repos/{o}/{r}/rules/branches/{branch}`); [GhBranchRules.NONE] when there
      * are none (404 included). Other refusals surface as [GitHubException].
      */
     fun branchRules(org: String, repo: String, branch: String): GhBranchRules = GhBranchRules.NONE
-    /**
-     * The latest jobs of workflow run [runId] (`GET …/actions/runs/{id}/jobs?filter=latest`, at most 100). Refusals surface
-     * as [GitHubException] (docs/ARCHITECTURE.md §6 "Automatic re-run").
-     */
-    fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhWorkflowJob> =
-        throw GitHubException(501, "Reading workflow jobs is not supported")
     /**
      * The last [maxBytes] of the log of job [jobId] as text (`GET …/actions/jobs/{id}/logs`); null when GitHub has no log
      * for it any more (404, 410). The log is untrusted and never stored. Other refusals surface as [GitHubException].
@@ -649,6 +673,8 @@ class HttpGitHub(
      * the token ([GitHubClient.jobLogTail]).
      */
     private val httpNoRedirect = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build()
+    /** Tokens GitHub refused check runs, per repository, shared by every client of this instance. */
+    private val checkRunsRefusals = CheckRunsRefusals()
 
     override fun client(token: String): GitHubClient = Client(token)
     override fun cloneUrl(org: String, repo: String) = "$webUrl/$org/$repo.git"
@@ -658,6 +684,11 @@ class HttpGitHub(
     private inner class Client(private val token: String) : GitHubClient {
         /** The token's fingerprint for the rate-limit observations; the token itself never reaches [health]. */
         private val fingerprint: String? by lazy { if (health == null) null else GitHubHealth.fingerprint(token) }
+        /** The token's fingerprint for [checkRunsRefusals], whether or not [health] is set. */
+        private val refusalKey: String by lazy { GitHubHealth.fingerprint(token) }
+
+        override fun checkRunsRefused(org: String, repo: String) = checkRunsRefusals.refused(refusalKey, org, repo)
+        override fun rememberCheckRunsRefused(org: String, repo: String) = checkRunsRefusals.remember(refusalKey, org, repo)
 
         private fun enc(s: String) = URLEncoder.encode(s, Charsets.UTF_8).replace("+", "%20")
 
@@ -1119,11 +1150,6 @@ class HttpGitHub(
             return AppJson.decodeFromString(GhWorkflowRunPage.serializer(), ok(r, "GET workflow runs")).workflowRuns
         }
 
-        override fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhWorkflowJob> {
-            val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/actions/runs/$runId/jobs?filter=latest&per_page=100")
-            return AppJson.decodeFromString(GhWorkflowJobPage.serializer(), ok(r, "GET workflow jobs")).jobs.take(100)
-        }
-
         override fun rerunWorkflowRun(org: String, repo: String, runId: Long, failedOnly: Boolean) {
             val what = if (failedOnly) "rerun-failed-jobs" else "rerun"
             ok(send("POST", "/repos/${enc(org)}/${enc(repo)}/actions/runs/$runId/$what"), "re-run workflow run")
@@ -1165,6 +1191,19 @@ class HttpGitHub(
             } finally {
                 closer.cancel(false)
             }
+        }
+
+        override fun workflowRunJobs(org: String, repo: String, runId: Long): List<GhCheckRun> {
+            val out = mutableListOf<GhCheckRun>()
+            var page = 1
+            while (page <= 5) {
+                val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/actions/runs/$runId/jobs?filter=latest&per_page=100&page=$page")
+                val p = AppJson.decodeFromString(GhWorkflowJobPage.serializer(), ok(r, "GET workflow run jobs"))
+                out += p.jobs
+                if (p.jobs.isEmpty() || out.size >= p.totalCount) break
+                page++
+            }
+            return out
         }
 
         override fun branchRules(org: String, repo: String, branch: String): GhBranchRules = try {

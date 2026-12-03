@@ -1627,7 +1627,9 @@ update round clears it when it creates its stages. It is kept after the run ends
   `NonCancellable`) and ends `passed` (all exited 0), `failed` (a non-zero exit or a timeout), `error` (the decision
   is no longer `approved`, the sandbox could not be created, a tool error; `message` at most 2000 characters) or
   `stopped`. No request carries command text: the server runs only commands stored in the escalation, addressed by
-  blocker number.
+  blocker number. Each command runs as `sh -lc <command>` in `/workspace`, which is the run's worktree, or the target
+  member's worktree for a workspace run (§6 "Workspace runs"); git is not available there. `prompts/approver.md` and,
+  for a workspace run, the approval prompt tell the approver so.
 - **Other paths during a check.** Approve, merge anyway, update and cancel stop the check first (it ends `stopped`,
   "The run's sandbox was removed", its sandbox removed) and then behave as before; a message to the advisor is 409
   `check_running`. Server shutdown cancels the job; at start, every check still `running` becomes `stopped` ("The
@@ -1715,8 +1717,9 @@ alike. Decided by these rules alone, never by an agent.
      issue (the needs-human comment) and on the pull request ("**Agern: not merged.** …"). The pull request comment is
      posted before the run becomes `needs_human`, so a run seen as `needs_human` already has both comments.
    - **`unknown`**: a read GitHub refused (401/403/404) is `needs_human` at once (`failureKind` `checks`): "Could not
-     read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses, checks and
-     Actions." Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
+     read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses and
+     Actions (fine-grained token: the repository permissions "Commit statuses" and "Actions", read-only; classic
+     token: the `repo` scope)." — whichever read was refused. Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
 5. **Time limit.** After `FACTORY_RUN_CHECKS_WAIT_MINUTES` (default 60) in `waiting_for_checks`, counted from the first
    transition into it of this merge attempt (a head move does not restart it), the run goes to `needs_human`
    (`failureKind` `checks`, `failedStep` `merge`): "Checks on `<sha7>` of <ref> did not finish within <n> minutes
@@ -1798,7 +1801,8 @@ this pull request although its checks had not passed on `<sha7>` (<detail>).") a
 ends "(approved by @<login>, despite checks: <detail>)").
 
 *Untrusted.* Check names, details and URLs come from GitHub: they are escaped as Markdown text in comments and
-reasons, a URL is used as a link only when it starts with `https://`, and the UI renders them as text.
+reasons, a URL is used as a link only when it starts with `https://`, and the UI renders them as text. The web app's
+Markdown renderer honours backslash escapes, so the same reason text shows there without the backslashes (issue #178).
 
 #### Retrying a run
 
@@ -2223,7 +2227,9 @@ base ref; screenshots and images (`.agern-run/`) stay relative to the agents' wo
 
 **Sandbox.** The definition is read from the target's base ref and approved per member repository; the target's
 worktree is mounted at `/workspace` (other members are not visible inside it). The sandbox's `repo` and the overview's
-visibility keep using the run's project.
+visibility keep using the run's project. This holds for **Run in sandbox** too (§6 "Escalation blockers"): a blocker's
+commands run in the target member's root, not in the workspace root the approver works in, so the approval prompt
+tells the approver to write them that way (below).
 
 **Prompts.** Every task prompt (spec, build, continue, fix, review, approval) and the advisor's `<run_context>` carry:
 
@@ -2242,6 +2248,16 @@ The issue is <org>/<workspace>#<n>; the pull request is opened in <org>/<reposit
 and write every git command as `git -C <directory>` (e.g. ``git -C app diff origin/dev...HEAD``); the UI reviewers are
 pointed to `<directory>/.agern/preview.md`. `fake-claude`'s builder commits in `<cwd>/<directory>` when its prompt has
 the "Target member directory" line, and its advisor diffs there.
+
+The approval prompt of a workspace run (`RunContext.memberDir` set; both the pipeline's approver and the update
+round's) adds, directly after its "Inspect the change with …" line (`Orchestrator.blockerCommandsLine`):
+
+```
+Blocker `commands` do not run here: the run owner runs them in the run's sandbox, where only the target member is mounted. `/workspace` there is the root of `<directory>`; the workspace root and the other members do not exist. Write every command relative to the root of `<directory>`: no `cd <directory>`, no `git -C <directory>`, no `<directory>/` path prefix. git does not work in the sandbox: never put a git command in `commands`; name it in `resolve` instead (e.g. `git -C <directory> diff <base ref>...HEAD -- <path>`, which the person runs in their own checkout).
+```
+
+Every other approval prompt (single repository, sync run, a run of the workspace repository itself) is unchanged.
+Agern never rewrites stored commands: a member repository may contain a directory of the member's name.
 
 The builder's role prompt adds: in a workspace run change only the target member; for a submodule target commit
 inside that submodule only, never commit the gitlink in the workspace repository and never run `git submodule update`
@@ -3173,7 +3189,12 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   limit is still reached it pauses again the same way. The owner may resume by hand.
 - **Network.** A release whose next issue cannot start because GitHub or the Claude API cannot be reached is `paused`
   with reason `network` and resumes by itself (§6 "Transient failures"). Pause reasons: `manual`, `usage_limit`,
-  `credentials`, `network`.
+  `credentials`, `network`, `upgrade`.
+- **Upgrade.** Between two issues (the previous one settled, the next still `waiting` with its run link, retry mode
+  and note unchanged) a building release pauses with reason `upgrade` while Agern installs a newer version, or while
+  one is waiting and no other run is active anywhere; it resumes by itself after the restart into that version, and a
+  failed upgrade leaves it paused for a person (§9 "Automatic upgrades"). Pause, resume and cancel work as for any
+  pause; a manually paused release is never touched.
 - **Rejected or missing Claude credential.** When the owner's credential is rejected (the existing detection) or
   missing when a run should start, the issue goes back to `waiting` and the release is `paused` with reason
   `credentials`, note "Claude rejected the owner's credential; update it in Settings and resume." and no
@@ -3458,7 +3479,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   - *Failed checks*: `notice` "Checks failed on pull request #n (<detail>), so it is not released automatically. …"
     and **one** comment on the pull request per head commit (`checks_failure_sha`): "**Agern:** checks failed on this
     release pull request (<detail>). Release `<name>` is set to release automatically, so Agern will not merge it while
-    a check fails. …". Checks that cannot be read (e.g. a fine-grained token without the Checks / Commit statuses read
+    a check fails. …". Checks that cannot be read (e.g. a fine-grained token without the Commit statuses or Actions read
     permission): notice "Could not read the checks: … It is not released automatically until they can be read."
   - *GitHub refuses the automatic merge* (branch protection, a required review, the head moved): the release stays
     `ready` with the approval's notice, the pull request gets one comment "**Agern:** merging release `<name>`
@@ -3501,7 +3522,17 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   `timed_out`, `action_required`, `stale`, `startup_failure` fail); otherwise `pending` if any status is `pending` or
   any check run or workflow run is not `completed`; otherwise `passed` (a passing workflow run is one passed check),
   or `none` when there are no statuses, check runs or workflow runs at all. A token that may not read Actions: the
-  workflow runs are left out (logged) and the rest decides. These rules are shared with the checks before a run is
+  workflow runs are left out (logged) and the rest decides. **Check runs refused (Actions API).** Fine-grained tokens
+  have no Checks permission, so the check-runs read answers 403. On a 403 that is not a rate limit (401, 404, a
+  rate-limit 403, 5xx and I/O errors throw as before) the read goes on through the Actions API: the workflow runs of
+  the head commit, then for the latest run per workflow and event (at most the 30 newest) its jobs
+  (`GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest`, paged); each job is the check run of the same name and
+  takes its place, so required checks match job names. A refused or failed read of the workflow runs or of any jobs
+  then throws instead of being left out, so a token that can read neither is never judged as having no checks. The
+  refusal is remembered in process memory per token fingerprint and repository (`CheckRunsRefusals`) for one hour, so
+  the check runs are not asked for on every poll; after that they are tried once more, and another 403 renews it (one
+  info log line, without the token). Such a summary has `viaActions` and its detail ends with " (read through the
+  Actions API; checks from other apps are not seen)", for every state. These rules are shared with the checks before a run is
   merged (§6 "Checks before a merge"), one function for both (GitHub reports `state: pending` with `total_count: 0` then —
   that is not pending). **Settle period:** GitHub Actions and other CI register their checks only some seconds after
   the push or pull request event, so a head commit with no checks right after Agern opened the pull request (or the
@@ -3730,7 +3761,9 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   own commits, a merge commit adds them plus the merge commit), so tests can count commits per issue on `main`;
   `conflicting` head branches (not mergeable, merging fails); mergeability "still computing"; the repository's
   merge settings; deleting a branch closes its open pull requests, as on GitHub; commit statuses and check runs per
-  head branch (`setStatus`, `setCheckRun`; none: no checks), and a failure to read them. In development
+  head branch (`setStatus`, `setCheckRun`; none: no checks), and a failure to read them (`checksFailure`; `checkRunsFailure`
+  refuses the check runs alone, as for a fine-grained token); workflow runs and their jobs (`setWorkflowRun`,
+  `setWorkflowJob`). In development
   (`FACTORY_DEV_FAKE_GITHUB`) `<dataDir>/fake-github-checks/<repo>/<branch>.json` (`{"statuses": {"ci": "pending"},
   "checkRuns": [{"name", "status", "conclusion"}]}`) sets the checks of a branch while the server runs, and
   `"conflict": true` makes its pull requests conflict (reported and refused on merge like `conflicting`) while the
@@ -4241,6 +4274,14 @@ type Issue = { number: number; title: string; state: 'open' | 'closed'; kind: Is
   imageCount: number;    // images selected for it in a chat (§6 "Generated images")
   workspaceMembers: { directory: string; repository: string }[] };  // members whose label it carries; [] outside a workspace
 
+// §9 "Automatic upgrades". state: 'installing' | 'available' (fresh, newer) | 'none' (fresh, nothing newer) | 'unknown'
+// (no report in 45 minutes). waitingFor: only in 'available', plain ASCII. failure: whenever one is recorded.
+type UpgradeStatus = { runningVersion: string; state: 'installing' | 'available' | 'none' | 'unknown';
+  availableVersion: string | null; channel: string | null; checkedAt: string | null; waitingFor: string | null;
+  activeRuns: number; busyAgents: number; pausedReleases: { id: string; repo: string; name: string }[];
+  installingVersion: string | null; installingSince: string | null;
+  failure: { version: string; message: string; at: string } | null };
+
 type ReleaseIssue = { number: number; title: string; kind: IssueKind;   // title/kind as when it was assigned
   state: 'waiting' | 'running' | 'merged' | 'held' | 'skipped';
   runId: string | null;                     // the issue's latest release run
@@ -4271,7 +4312,7 @@ type Release = { id: string; repo: string; name: string; description: string;
   owner: { username: string; displayName: string } | null;   // who scheduled or started it
   branch: string | null;                    // 'release/<name>' once started
   startedAt: string | null; endedAt: string | null;
-  pause: { reason: 'manual' | 'usage_limit' | 'credentials' | 'network'; note: string | null; resumeAt: string | null;
+  pause: { reason: 'manual' | 'usage_limit' | 'credentials' | 'network' | 'upgrade'; note: string | null; resumeAt: string | null;
     since: string | null; attempt: number | null } | null;  // since/attempt: reason 'network' (the streak of failed starts)
   scheduledAt: string | null;               // ISO instant; set exactly while scheduled
   waitingFor: { id: string; name: string } | null;          // only while scheduled and due
@@ -4761,6 +4802,8 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 |---|---|---|
 | `GET /api/health` | → `{ status: 'ok', version, name: 'agern' }` | no auth; the web UI shows `version` in the user menu |
 | `GET /api/internal/activity` | → `{ idle, activeRuns, busyAgents, version }` | no auth, **host-local only**: answered only when the TCP peer is a loopback address and no proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) is present; anyone else gets the generic 404. `activeRuns`: runs in `queued`/`spec`/`building`/`reviewing`/`approving` (a restart fails them; `waiting_for_checks` runs are resumed after a restart and do not count); `busyAgents`: sessions `starting`/`running` (pipeline agents, chats mid-turn). `needs_human` runs and chats between turns survive a restart and do not count. Used by the upgrade timer (§9) |
+| `POST /api/internal/upgrade` | `{ event: 'available' \| 'none' \| 'installing' \| 'failed', version?, channel?: 'stable' \| 'main', message? }` → `{ accepted: true }` or, for a refused `installing`, `{ accepted: false, activeRuns, busyAgents }` | no auth, **host-local only** (as `/api/internal/activity`; `X-Factory-Request: 1` as for every POST). The upgrade service's reports (§9 "Automatic upgrades"). `version` (`^[0-9A-Za-z.+~-]{1,100}$`) is required except for `none`; `message` only for `failed`, cut to one line of ≤ 300 characters without control characters, `"` and `\`. `installing` is accepted only when no run is in progress and no agent is busy. Invalid: 400. Advisory: nothing here decides what is installed |
+| `GET /api/internal/upgrade` | → `UpgradeStatus` | no auth, **host-local only**; read by `agern auto-upgrade status` |
 | `GET /api/github/status` | → `GitHubStatus` | any logged-in user (no GitHub token needed; 401 otherwise). The same for every user except `rateLimits.own`. `?brief=1` (or `true`): `kinds` is `[]`, `rateLimits` null and no `/rate_limit` call is made — the shell's banner poll (§6 "GitHub status") |
 | `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean }` | no auth |
 | `POST /api/auth/login` | `{ username, password }` → `LoginStep` | sets cookie (pending until 2FA passes) |
@@ -4889,6 +4932,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/sessions/{id}/stop` | → `AgentSession` | owner or admin |
 | `DELETE /api/sessions/{id}` | → 204 | **Close a chat**: owner or admin (403 otherwise, 404 if the repo is not visible); chat only (409 `not_a_chat` for pipeline sessions — cancel the run instead). A live process is stopped first (as `stop`, up to 10 s; if it has not exited, 409 `agent_not_stopped` and nothing is deleted). Then the session is deleted permanently with its events, attachment rows and the files under `<dataDir>/attachments/<id>/`; its session sockets are closed with `4404` and the feed announces `session_closed`. Runs started from it keep running (their `startedBySessionId` becomes `null`). Afterwards every route for the id answers 404 |
 | `GET /api/admin/settings` · `PUT /api/admin/settings` | `Settings` | admin |
+| `GET /api/admin/upgrade` | → `UpgradeStatus` | admin; the "Upgrades" card (§9 "Automatic upgrades") |
 | `GET /api/admin/users` | → `User[]` | admin |
 | `GET /api/admin/sandboxes` | → `SandboxOverview` | admin. Every sandbox that exists on this server (also of repositories the admin cannot see, without their issue titles) |
 | `GET /api/admin/sandboxes/pending` | → `PendingSandbox[]` | admin. The projects the admin can see whose valid `.agern/sandbox.yml` on the default branch is not approved in this version (one GitHub read per project; unreadable ones are left out), by name |
@@ -5361,6 +5405,60 @@ wait. Idle: download and verify, look once more, install as above. The endpoint 
 reading the database from the script because it needs no database credentials or `psql` in the
 root path and reflects exactly the states the server itself treats as unfinished.
 
+*Between the issues of a release.* A release builds its issues back to back, so the server is never idle at a timer
+tick. The upgrade service and the server therefore talk over `POST /api/internal/upgrade` (loopback only, §8), and
+the server keeps what it learns in the single row of `upgrade_state` (survives restarts). `UpgradeGate` owns the
+state and the rules; one lock serialises the events and the decisions that depend on them.
+
+- *Reports.* Every `agern auto-upgrade run` reports what it found, best effort (one `curl --max-time 5`): `none`
+  (up to date, or gave up on the version), or `available` with the version and channel — before its idle check, on
+  every tick. Right before installing, a running server is asked `installing` instead of the second idle check; it
+  accepts only when no run is in progress and no agent is busy (`{"accepted":false,"activeRuns":n,"busyAgents":m}`
+  postpones). A server that does not answer the endpoint (too old) gets the activity check as before; a stopped one
+  needs no report. When `deb_install` fails after an accepted `installing`, the service reports `failed` with a fixed
+  message (it runs `deb_install` in a subshell so its `die` cannot skip the report).
+- *The gate.* `ReleaseBuilder.advance`, after it found the next waiting issue of a building release with nothing
+  running and before it starts anything, asks the gate. While an install is under way the release pauses with reason
+  `upgrade`, no `resume_at` and "Agern is installing version X. The release resumes by itself afterwards." While a
+  version is available — reported at most 45 minutes ago, not the running version, not the last failed one, the
+  release not marked "skip once", and no run in progress anywhere — it pauses with "Waiting for Agern to upgrade to
+  version X." and `resume_at` = now + 20 minutes, and the server overwrites `<FACTORY_DATA_DIR>/upgrade-request`
+  with the time (errors are logged). The paused release leaves the server idle.
+- *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
+  timer) starts `agern-upgrade.service` within seconds. The file is only a signal; nothing in it is read. With
+  another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
+  The `agern` user (every agent) can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
+  `TriggerLimitBurst=3` (systemd 250+; the server asks once per pause). Past the limit systemd puts the path unit
+  into `failed` (result `trigger-limit-hit`) and it stops watching; every `agern auto-upgrade run` (the timer's
+  too) starts it again (`reset-failed` + `start`), so it is off for at most one timer interval. The service's own
+  start limit (`StartLimitIntervalSec=60s`, `StartLimitBurst=15`) is far above what the path unit and the timer can
+  start together, because a start limit counts, and would refuse, the timer's starts as well. A run that finds the
+  release's `.deb` already downloaded and verified by an earlier, postponed run (root-only `/var/cache/agern`,
+  same SHA-256) does not download it again, so an extra run costs one `SHA256SUMS` request.
+- *Accepted install.* Upgrade-paused releases lose their `resume_at` and get the installing note; new runs
+  (`Orchestrator.create`: new, release and retried runs) are refused with 409 `upgrade_in_progress` ("Agern is
+  installing version X and restarts in a moment. Try again in a few minutes."). Other ways back into progress (a
+  step retry, update, "Review again", sync runs, chat turns) are not guarded and may be interrupted by the restart,
+  as before.
+- *After the restart.* `Services.recoverAfterRestart`, before the releases continue: when the running version equals
+  the announced or available one, the upgrade state and any recorded failure are cleared and every upgrade-paused
+  release is resumed (it then continues like any building release after a restart; merged issues are not rebuilt).
+  When an install was announced and another version runs, the upgrade failed.
+- *Failure.* A `failed` report, a restart into another version, or an install still in progress 30 minutes after it
+  was accepted (checked by the 30-second release ticker) records `{version, message, at}`, ends the install and
+  leaves every upgrade-paused release paused without `resume_at`: "The upgrade to version X failed: <message> Agern
+  still runs version V. Resume the release when you are ready." Nothing starts until someone resumes it; that version
+  is not waited for again.
+- *Skip once.* A release resumed from an `upgrade` pause without an upgrade (its `resume_at` passed, or a person
+  pressed Resume) is marked in memory; its next `advance` starts the issue without waiting, so an upgrade that never
+  starts costs at most 20 minutes per issue and is tried again at the following gap.
+- *Status.* `GET /api/internal/upgrade` (for `agern auto-upgrade status`) and `GET /api/admin/upgrade` return
+  `UpgradeStatus` (§8): `installing`, `available` (fresh and newer), `none` (fresh check, nothing newer) or `unknown`,
+  with what an available version waits for — the releases paused for it, else the runs and agents in progress (and
+  that a building release lets it in at its next gap), else the next check of the service.
+- Two releases building at the same time each see the other's run, so neither pauses; the upgrade then waits for an
+  idle moment as before.
+
 **Security boundary.** Agents run as `agern` with permissions bypassed, so the `agern` user is
 treated as hostile towards root: it has no sudo rules (the package adds none; `agern doctor`
 fails on `sudo`/`wheel`/`admin` membership and warns about root-equivalent groups such as
@@ -5373,6 +5471,14 @@ with systemd's default `PATH`, `agern.env` is parsed as data (only known keys, s
 in root-only `/var/cache/agern`, and root never runs a program found via the agents' `PATH`
 (`agern doctor` only looks those up). The checksum guards against corrupt downloads, not against
 a compromised GitHub release; the activity answer is advisory (it decides when, never what).
+The upgrade protocol keeps it that way: `/api/internal/upgrade` is host-local and unauthenticated like the activity
+endpoint, so agents on the host can call it, and everything it carries is advisory and validated (a strict version
+pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A faked event can delay or pause work on
+this host, never choose what is installed: root still installs only a checksum-verified release package of the
+configured channel, and the JSON the service sends is built only from checked values. Root never reads the trigger
+file or anything else the server writes; `agern-upgrade.path` lets the `agern` user cause an extra run of the same
+check the timer runs, and nothing else, at most 3 times in 10 minutes (beyond that the path unit stops until the next
+timer run re-arms it; the timer keeps working).
 Sandboxes do not move this boundary: their containers are rootless and owned by `agern`, never
 privileged and never given more than Podman's default rootless capabilities, so they grant nothing
 the `agern` user does not already have — and, since agents run on the host as that user, they also
@@ -5396,7 +5502,12 @@ deploy targets, key and approval, below), `/p/:repo/sandbox-vm` (the project's s
 and lease, below), `/p/:repo/files` (the project's files, below), `/agents` (everything running), `/settings` (own credentials, and "Models & cost": the user's own model per
 role and fix rounds, with presets — *Default* clears every choice, *Economy* picks Sonnet for chat and spec,
 Haiku for the four reviewers and one fix round), `/admin` ("Factory settings": the default models and the
-default and maximum fix rounds; installing software stays admin-only).
+default and maximum fix rounds; installing software stays admin-only). The admin page starts with the "Upgrades"
+card (`GET /api/admin/upgrade`, polled every 30 s, no buttons): the running version; the available version and what
+it waits for, an install in progress, "Up to date" with the last check, or — no fresh check — that automatic upgrades
+may be off (`sudo agern auto-upgrade on`); a recorded failure as an error notice (`role="alert"`) with links to the
+releases paused for it. The release page states an `upgrade` pause and, while it has a `resumeAt`, when it continues
+without the upgrade.
 
 **New project.** With a GitHub token, the "Projects" section head of `/` holds, on the right, the filter (more than 4
 projects) and a primary "New project" button; the group wraps under the heading when narrow. Without a token there is

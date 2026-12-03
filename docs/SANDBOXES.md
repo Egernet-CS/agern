@@ -63,7 +63,8 @@ sandbox** in which they start the app and take screenshots (below). The `securit
 and the approver read the code on the host as before. When the approver escalates with blockers that name commands,
 the run's owner — only the owner, and only by clicking **Run in sandbox** on the run page — can run that blocker's
 stored commands in a sandbox created for the check and removed afterwards, with the same isolation and limits as
-the builder's commands; nobody can send other command text. Projects without an (approved, valid) file keep
+the builder's commands; nobody can send other command text. In a workspace project the commands run in the target
+member repository's root, not in the workspace root. Projects without an (approved, valid) file keep
 working exactly as before, on the host. No agent can enable, change or approve a sandbox: that stays an
 admin's decision (next section).
 

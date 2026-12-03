@@ -2,7 +2,7 @@ package dk.egernet.factory.pipeline
 
 import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.GitHubClient
-import dk.egernet.factory.github.GhWorkflowJob
+import dk.egernet.factory.github.GhCheckRun
 
 /**
  * Which failed checks Agern re-runs once per head commit before a merge needs a human (docs/ARCHITECTURE.md §6 "Checks
@@ -145,7 +145,7 @@ object ChecksRerun {
     }
 
     /** The marker label in [job]'s log; null when it has none, its log is gone, or reading it failed ([onError]). */
-    private fun logMarker(client: GitHubClient, org: String, repo: String, job: GhWorkflowJob, onError: (Exception) -> Unit): String? {
+    private fun logMarker(client: GitHubClient, org: String, repo: String, job: GhCheckRun, onError: (Exception) -> Unit): String? {
         val log = try {
             client.jobLogTail(org, repo, job.id, LOG_TAIL_BYTES)
         } catch (e: Exception) {

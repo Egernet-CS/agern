@@ -5,7 +5,6 @@ import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.GhCheckRun
 import dk.egernet.factory.github.GhCombinedStatus
 import dk.egernet.factory.github.GhCommitStatus
-import dk.egernet.factory.github.GhWorkflowJob
 import dk.egernet.factory.github.GhWorkflowRun
 import dk.egernet.factory.github.GitHubClient
 import dk.egernet.factory.github.GitHubException
@@ -59,7 +58,7 @@ class ChecksRerunTest {
 
     /** A client that only answers jobs and logs, from these maps; anything else fails the test. */
     private class Stub(
-        val jobs: Map<Long, List<GhWorkflowJob>> = emptyMap(),
+        val jobs: Map<Long, List<GhCheckRun>> = emptyMap(),
         val logs: Map<Long, String> = emptyMap(),
         val failJobs: Boolean = false,
         val failLogs: Boolean = false,
@@ -83,7 +82,7 @@ class ChecksRerunTest {
     }
 
     private fun wr(id: Long, name: String, conclusion: String) = GhWorkflowRun(id, name, id * 10, "pull_request", "completed", conclusion, "https://github.com/o/r/actions/runs/$id")
-    private fun job(id: Long, conclusion: String) = GhWorkflowJob(id, "job$id", "completed", conclusion)
+    private fun job(id: Long, conclusion: String) = GhCheckRun("job$id", "completed", conclusion, null, id)
     private fun check(id: Long, conclusion: String) = GhCheckRun("job$id", "completed", conclusion, null, id)
 
     private fun summary(

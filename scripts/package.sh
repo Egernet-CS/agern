@@ -124,6 +124,7 @@ if [ "$DEB" != no ]; then
     printf '%s\n' "$VERSION" >"$STAGE/usr/share/agern/VERSION"
     cp packaging/deb/README.Debian "$STAGE/usr/share/doc/agern/README.Debian"
     cp packaging/deb/agern.service packaging/deb/agern-upgrade.service packaging/deb/agern-upgrade.timer \
+        packaging/deb/agern-upgrade.path \
         packaging/deb/agern-sandbox.socket packaging/deb/agern-sandbox.service \
         packaging/deb/agern-sandbox-prune.service packaging/deb/agern-sandbox-prune.timer \
         "$STAGE/usr/lib/systemd/system/"

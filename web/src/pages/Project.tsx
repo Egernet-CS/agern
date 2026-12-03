@@ -16,6 +16,7 @@ import { ChecksRerunControl } from '../components/ui/ChecksRerunControl';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
+import { inlinePlain } from '../lib/inlineMarkdown';
 import { projectCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
 import { dateTime, modelLabel, timeAgo } from '../lib/format';
@@ -1214,7 +1215,7 @@ export function runStageLine(r: Run): string {
   }
   if (running.length) return `${running.join(', ')} · ${roundName(r.round, r)}`;
   if (r.status === 'merged') return r.prNumber ? `merged PR #${r.prNumber}` : 'merged';
-  if (r.status === 'failed') return r.error ?? 'failed';
+  if (r.status === 'failed') return r.error ? inlinePlain(r.error) : 'failed';
   return r.status.replace(/_/g, ' ');
 }
 

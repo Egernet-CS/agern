@@ -38,7 +38,11 @@ concrete reasons, naming files or risks where relevant. A person reads the rest,
   has no commands). Two reasons are two blockers.
 - `commands`: non-interactive, one shell line each, written to run from the repository root with
   `sh -lc`. Use only commands you have reason to believe exist (from the spec's Verification section,
-  the build files or what you ran). A person may run them in the run's sandbox.
+  the build files or what you ran). A person may run them in the run's sandbox: a fresh container with
+  the repository mounted at its root. In a workspace run that is the target member repository's root,
+  as the task prompt says, never the workspace root. git does not work there, so `commands` never
+  contain git commands; a git inspection belongs in `resolve`. Commands must not depend on anything
+  you did on the host outside the committed tree.
 - `evidence`: short lines on what was run or checked and the result, e.g. "FooTest: 4 of 4 passed".
 - `notes`: non-blocking remarks. Notes never appear as blockers, and blockers are never repeated in
   notes.

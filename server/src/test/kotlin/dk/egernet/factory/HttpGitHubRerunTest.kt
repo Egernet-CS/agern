@@ -25,7 +25,7 @@ class HttpGitHubRerunTest {
             seen += Seen(ex.requestMethod, path, ex.requestHeaders.getFirst("Authorization"))
             val port = address.port
             val (status, out) = when {
-                ex.requestMethod == "GET" && path == "/repos/acme/app/actions/runs/7/jobs?filter=latest&per_page=100" ->
+                ex.requestMethod == "GET" && path == "/repos/acme/app/actions/runs/7/jobs?filter=latest&per_page=100&page=1" ->
                     200 to """{"total_count":2,"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"failure","html_url":"https://github.com/j/11"},
                         {"id":12,"name":"lint","status":"completed","conclusion":"success"}]}"""
                 ex.requestMethod == "POST" && path == "/repos/acme/app/actions/runs/7/rerun-failed-jobs" -> 201 to "{}"
@@ -54,7 +54,7 @@ class HttpGitHubRerunTest {
     fun `workflowRunJobs reads the latest jobs of a workflow run`() {
         val jobs = client.workflowRunJobs("acme", "app", 7)
         assertEquals(listOf(11L to "failure", 12L to "success"), jobs.map { it.id to it.conclusion })
-        assertEquals("GET" to "/repos/acme/app/actions/runs/7/jobs?filter=latest&per_page=100", seen.single().let { it.method to it.path })
+        assertEquals("GET" to "/repos/acme/app/actions/runs/7/jobs?filter=latest&per_page=100&page=1", seen.single().let { it.method to it.path })
     }
 
     @Test

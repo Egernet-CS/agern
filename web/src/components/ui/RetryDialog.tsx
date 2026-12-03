@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { RetryMode, RetryOptions } from '../../api';
+import { Inline } from '../chat/Markdown';
 import { Dialog, Loading } from './ui';
 
 export const RETRY_LABEL: Record<RetryMode, string> = {
@@ -69,7 +70,7 @@ export function RetryDialog({
       {opts && (
         <>
           <p className="retry-reason" role="status">
-            <strong>Recommended: {RETRY_LABEL[opts.recommended]}.</strong> {opts.reason}
+            <strong>Recommended: {RETRY_LABEL[opts.recommended]}.</strong> <Inline text={opts.reason} />
           </p>
           <fieldset className="field mode-choice retry-choice">
             <legend className="sr-only">How to retry</legend>
