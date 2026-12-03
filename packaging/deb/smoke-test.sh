@@ -20,6 +20,11 @@
 # --server also starts the server against a native PostgreSQL (without systemd: 'agern run' as
 # the agern user), checks /api/health and /api/internal/activity, and drives the automatic
 # upgrade: postponed while an agent is busy, given up after the maximum wait, installed when idle.
+#
+# apt retries (5) and times out (30 s) instead of hanging on a mirror. AGERN_TEST_UBUNTU_MIRROR
+# (e.g. http://azure.archive.ubuntu.com/ubuntu/, as CI passes it) makes apt on Ubuntu prefer that mirror,
+# with archive.ubuntu.com and security.ubuntu.com as fallbacks; Debian and other sources are left as
+# they are. It must look like http(s)://host/path/ (exit 2 otherwise).
 
 # shellcheck disable=SC2015 # 'test && pass || fail': pass always succeeds
 set -euo pipefail
@@ -46,6 +51,12 @@ stat_of() { stat -c '%U:%G %a' "$1"; }
 
 export DEBIAN_FRONTEND=noninteractive
 [ "$(id -u)" -eq 0 ] || { echo "run as root (in a throwaway container)" >&2; exit 2; }
+UBUNTU_MIRROR=${AGERN_TEST_UBUNTU_MIRROR:-}
+# Validated before it is written into the apt sources.
+if [ -n "$UBUNTU_MIRROR" ] && ! [[ $UBUNTU_MIRROR =~ ^https?://[A-Za-z0-9._/-]+/$ ]]; then
+    echo "AGERN_TEST_UBUNTU_MIRROR is not http(s)://host/path/: $UBUNTU_MIRROR" >&2
+    exit 2
+fi
 # shellcheck source=/dev/null
 . /etc/os-release
 echo "smoke test on $PRETTY_NAME ($(uname -m))"
@@ -103,6 +114,20 @@ done <<'EOF'
 EOF
 
 section "install with apt (dependencies resolve)"
+# Mirrors fail now and then: retry, and do not hang on a dead connection.
+printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+    >/etc/apt/apt.conf.d/99agern-test
+# Ubuntu's archive and security hosts are often unreachable from CI: prefer the given mirror, keep them
+# as fallbacks (apt's mirror+file method tries the list in priority order). Only the default amd64
+# sources are touched: not Debian, not ports.ubuntu.com.
+UBUNTU_SOURCES=/etc/apt/sources.list.d/ubuntu.sources
+if [ -n "$UBUNTU_MIRROR" ] && [ -f "$UBUNTU_SOURCES" ] &&
+    grep -qE '^URIs:[[:space:]]*http://(archive|security)\.ubuntu\.com/ubuntu/?[[:space:]]*$' "$UBUNTU_SOURCES"; then
+    printf '%s\tpriority:1\nhttp://archive.ubuntu.com/ubuntu/\tpriority:2\nhttp://security.ubuntu.com/ubuntu/\tpriority:3\n' \
+        "$UBUNTU_MIRROR" >/etc/apt/agern-test-mirrors.txt
+    sed -i -E 's#^URIs:[[:space:]]*http://(archive|security)\.ubuntu\.com/ubuntu/?[[:space:]]*$#URIs: mirror+file:/etc/apt/agern-test-mirrors.txt#' "$UBUNTU_SOURCES"
+    echo "apt prefers the mirror $UBUNTU_MIRROR (fallbacks: archive.ubuntu.com, security.ubuntu.com)"
+fi
 apt-get update -qq
 if apt-get install -y -q "$WORK/a.deb" >"$WORK/install.log" 2>&1; then pass "apt-get install ./agern.deb"; else fail "apt-get install ./agern.deb"; tail -n 40 "$WORK/install.log"; exit 1; fi
 grep -q 'not configured yet' "$WORK/install.log" && pass "postinst explains the next steps" || fail "postinst next-steps message"
