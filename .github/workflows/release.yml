@@ -57,6 +57,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: ./gradlew --no-daemon build -Pversion="$VERSION"
 
+      # Server tests are retried once in CI (server/build.gradle.kts): tests that passed only on retry go to the
+      # job summary ("Flaky tests") and as notices. No issues are filed from a release; nothing else is retried.
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: node scripts/flaky-report.mjs report --suite server --junit server/build/test-results/test --json build/flaky/server.json
+
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}

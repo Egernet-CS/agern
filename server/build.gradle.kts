@@ -3,6 +3,9 @@ plugins {
     kotlin("plugin.serialization") version "2.1.20"
     application
     id("com.gradleup.shadow") version "8.3.6"
+    // Retries a failed test once on CI (tasks.test below). Applied always, so the online and offline Gradle runs
+    // of the sandbox job resolve the same plugins (Apache-2.0).
+    id("org.gradle.test-retry") version "1.6.6"
 }
 
 group = "dk.egernet.factory"
@@ -95,6 +98,16 @@ tasks.test {
         events("failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
+    // CI only (issue #187): one retry for a one-off flake; scripts/flaky-report.mjs reports every retry-pass.
+    // maxFailures: a regression that breaks more than a handful of tests is not retried at all.
+    val ci = providers.environmentVariable("CI").orNull == "true"
+    retry {
+        maxRetries.set(if (ci) 1 else 0)
+        maxFailures.set(5)
+        failOnPassedAfterRetry.set(false)
+    }
+    // One <testcase> per test with <flakyFailure> children for a retry-pass (what the flaky report reads).
+    reports.junitXml.mergeReruns.set(ci)
 }
 
 tasks.processTestResources {

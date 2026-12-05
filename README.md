@@ -278,6 +278,13 @@ a `factory`/`factory` superuser: `E2E_PG_CONTAINER_CMD` is the command prefix th
 where the server reaches it. CI runs the suite on every pull request and push (job `Web (e2e)` in
 `.github/workflows/ci.yml`, against a PostgreSQL service).
 
+Flaky tests: in CI (`CI=true`) a failed test is retried once, by Playwright (`retries`) and by Gradle
+(`org.gradle.test-retry`, which retries nothing when more than a handful of tests fail). A test that passes
+only on retry leaves the job green but is reported by `scripts/flaky-report.mjs`: under "Flaky tests" in the
+job summary, as a notice, and, on `main`, as an issue labelled `flaky` (one per test, with a comment for
+each later occurrence). A check that is green after a retry is a passed check for Agern. Locally nothing
+is retried.
+
 ## Production install
 
 Agern runs directly on one host on your network: **Linux with systemd** or **macOS with launchd**.
@@ -467,7 +474,8 @@ can also run locally; `--deb` needs `dpkg-deb`) and publishes a GitHub Release w
 ```
 server/      Kotlin + Ktor backend          web/        React + TypeScript frontend
 packaging/   installer, agern CLI, service units, deb/ (Debian package)
-scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image)
+scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
+             flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
              manual/ (the getting-started manual, LaTeX)
 art/         Blender sources of the artwork

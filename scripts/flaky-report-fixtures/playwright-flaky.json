@@ -1,0 +1,67 @@
+{
+  "suites": [
+    {
+      "title": "flaky.spec.ts",
+      "file": "flaky.spec.ts",
+      "line": 0,
+      "specs": [],
+      "suites": [
+        {
+          "title": "outer",
+          "file": "flaky.spec.ts",
+          "line": 2,
+          "specs": [],
+          "suites": [
+            {
+              "title": "inner",
+              "file": "flaky.spec.ts",
+              "line": 3,
+              "specs": [
+                {
+                  "title": "fails first",
+                  "file": "flaky.spec.ts",
+                  "line": 4,
+                  "tests": [
+                    {
+                      "status": "flaky",
+                      "results": [
+                        {
+                          "retry": 0,
+                          "status": "failed",
+                          "error": {
+                            "message": "Error: first attempt fails\n\n\u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m"
+                          }
+                        },
+                        {
+                          "retry": 1,
+                          "status": "passed"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "title": "passes",
+                  "file": "flaky.spec.ts",
+                  "line": 7,
+                  "tests": [
+                    {
+                      "status": "expected",
+                      "results": [
+                        {
+                          "retry": 0,
+                          "status": "passed"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "suites": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

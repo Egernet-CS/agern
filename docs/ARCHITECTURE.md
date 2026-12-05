@@ -1361,7 +1361,8 @@ reaches the default branch only through the owner's approval of the release (§6
 - **builder** implements the spec on the run branch and commits; the build stage owns implementation and
   verification. `builder.md` tells it to start from the spec's Findings (reuse its reproduction commands and
   verified fixes before exploring on its own) and to verify the result itself. The orchestrator pushes the branch
-  and opens a pull request after the first build. When the run has an approved sandbox (§5 "Sandboxes"),
+  (a fast-forward only, after merging in commits pushed to it outside Agern, §6 "Worktrees and branches") and opens a
+  pull request after the first build, and pushes again after every fix round. When the run has an approved sandbox (§5 "Sandboxes"),
   the builder builds and tests in it through `factory_sandbox_exec` (running the spec's Verification commands there,
   when it has some). With `build: host` it builds, lints and runs plain tests on the host instead and uses the sandbox
   only for service-dependent tests, platforms, running the app and the Verification commands that need it, so a run may
@@ -1468,7 +1469,35 @@ reaches the default branch only through the owner's approval of the release (§6
   rather than the work does not fail the run: it waits and retries (§6 "Transient failures").
 - **Worktrees and branches.** Rule: **every run has its own branch** (`…-<first 8 hex digits of the run id>`, §5)
   and its own worktree `runs/<runId>`, so no run ever reuses, resets or force-pushes the branch, pull request or
-  worktree of an earlier run — a leftover can never collide with a new run. At most one run per issue is active
+  worktree of an earlier run — a leftover can never collide with a new run.
+  - *Pushes are fast-forward only.* Every push of a run branch (the pipeline's after the build and each fix round, an
+    update round's, the follow-up review's) is `git push origin HEAD:refs/heads/<branch>`: no `--force`, no lease, no
+    `+` refspec (`GitOps.push`). No case rewrites a run branch's history: a step retry re-creates its worktree from
+    the branch itself and a continuation gets a new branch.
+  - *Commits pushed outside Agern are kept.* Before every push, Agern fetches the branch under the clone lock and merges
+    the commits on it that the worktree lacks (`GitOps.integrateRemote`): a fast-forward where possible, else a merge
+    commit "Merge commits pushed to `<branch>` outside Agern" with the owner's identity; never a rebase or reset. A
+    branch not on GitHub yet has nothing to merge; fake-GitHub mode has no remote and merges nothing. A push refused
+    because the branch moved after that fetch is fetched, merged and pushed again, at most 3 attempts; then the step
+    fails as a push failure ("the branch kept changing on GitHub"), nothing forced.
+  - *Before a fix round and an update round* the same merge runs before the builder starts (before the target's merge
+    in an update round), so the builder works on top of the outside commits; its prompt lists them (`<short sha>
+    <subject>`, at most 20, as data in `<outside_commits>`) and says to keep them. A conflict there is aborted at once
+    (the worktree back at its previous `HEAD`, a `warn` note "Commits pushed to the branch outside Agern (`…`) conflict
+    with the worktree; they are merged before the push.") and handled at the push.
+  - *A conflict at push time goes to the builder*: the worktree is left mid-merge and the round's builder conversation
+    is resumed ("Message from Agern: before pushing, Agern merged N commit(s) … The merge stopped with conflicts in: …").
+    Afterwards no merge may be in progress, no path unmerged, no tracked change uncommitted, and `HEAD` must contain
+    the remote tip; then the project file guard runs again and the push is retried. Otherwise (or with no builder
+    conversation to resume) the merge is aborted (`HEAD` restored) and the step fails, naming the outside commits'
+    short shas and the conflicting files: `step` + `push` in the pipeline, the round's failure path in an update round.
+    The follow-up review has no builder: it aborts the merge and fails ("… ask the agent in this conversation to merge
+    `origin/<branch>` and resolve the conflicts first"), leaving the review `required`.
+  - *The note.* Whenever outside commits were merged, the stage's session (the round's builder, the advisor in a
+    follow-up) gets an `info` event "Included 1 commit pushed to the branch outside Agern (`abc1234`)" or "Included N
+    commits … (`…`, `…`)" (at most 10 short shas, then " and N more"; merge commits count only when the range holds
+    nothing else). The reviewers then review the merged tree, and the heads Agern records (the head first seen for the
+    checks, an update round's head after, the reviewed commit) are read after the push. At most one run per issue is active
   (`queued` … `approving`, `waiting_for_checks`, `needs_human`); a second start is 409 `active_run_exists`. `ready`
   (§6 "Merge policy") is not active: the issue may get a new run.
   - *When a run ends* its worktree is removed before its final status is shown: `merged` (approver or owner
@@ -1864,19 +1893,23 @@ runs as the run's job (Cancel works) with the owner's identity, in round = highe
    (update round n of max[, automatic in release `<name>`]). Reason: <first line of the refusal>";
 2. the migration problems and a renumbering plan (`MigrationCheck.plan`) are computed as the merge gate sees them;
 3. Agern merges the target into the branch in the run's worktree under the clone lock (`GitOps.mergeBase`): fetch,
-   then a real `git merge --no-edit` with the owner's git identity — never a rebase, a reset of pushed commits or a
+   then a real `git merge --no-edit` with the owner's git identity (commits pushed to the run branch outside Agern are
+   merged in just before, §6 "Worktrees and branches") — never a rebase, a reset of pushed commits or a
    force push, so the later push is a fast-forward. `up_to_date`, `merged` (clean, committed) or `conflict` (left
    mid-merge with the conflicted files); a worktree with uncommitted changes to tracked files fails the round. The row
    records the target and its commit, the head before, the incoming first-parent subjects (at most 50), the conflicts
    and the migration problems;
-4. the sandbox decision is made again exactly as at the run's start and released when the builder ends;
+4. the sandbox decision is made again exactly as at the run's start and released after the push (or when the round
+   fails), so a builder resumed for a conflict at push time still has it;
 5. new stages for the round — builder, the four reviewers and a new approver — and the builder resumes the latest
    builder conversation (`--resume`, fresh with issue and spec when there is no Claude session) with the update
    prompt (§6 "Database migrations");
 6. the worktree is checked: a merge still in progress or unmerged paths ("the builder left the merge unfinished"),
    uncommitted tracked changes, the target commit not in `HEAD`, or no new commit although something conflicted, fail
-   the round. Else the row gets the head after and the builder's commits (at most 20);
-7. push (with the network wait), then the migration check again on the pushed branch: remaining problems fail the
+   the round;
+7. push (a fast-forward after merging in commits pushed outside Agern meanwhile, with the network wait; §6 "Worktrees
+   and branches"); the row gets the pushed head as the head after and the commits since the target's merge (at most
+   20), then the migration check again on the pushed branch: remaining problems fail the
    round (kind `migration_conflict`); else the row is `resolved`;
 8. the four reviewers ("after update round n: `<target>` was merged into the branch and the builder resolved the
    conflicts; review the whole change, with attention to what the update changed"); any `CHANGES` → `needs_human`
@@ -2768,7 +2801,8 @@ or cancel. Talking never changes the run's status and never approves anything. M
   as idle: if the worktree `HEAD` differs from the reviewed commit, the review state (`Run.conversation.review`)
   becomes `running` and a **follow-up review** starts. It is idempotent and a no-op while a review runs.
 - **Follow-up review.** A coroutine of the run (cancel stops it), not the pipeline: it stops the advisor process
-  (resumable), pushes the branch with the owner's identity, creates the four reviewer stages of a new round (highest
+  (resumable), pushes the branch with the owner's identity (a fast-forward after merging in commits pushed outside
+  Agern; a conflict with them fails the follow-up, §6 "Worktrees and branches"), creates the four reviewer stages of a new round (highest
   round + 1, the owner's current models; `Run.round` becomes it, `followUpFrom` is the first such round) and runs them
   exactly as in the pipeline (read-only, `--json-schema`, screenshots for `ux` and `ui-design`, the stage time limit).
   Their prompt says the round is "after follow-up round N: changes the run owner requested in a conversation" and

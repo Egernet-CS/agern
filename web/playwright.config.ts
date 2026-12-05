@@ -6,12 +6,17 @@ export default defineConfig({
   // One server, shared state (users, runs): the specs build on each other and run in file order.
   workers: 1,
   fullyParallel: false,
-  retries: 0,
+  // CI only (issue #187): one retry for a one-off flake. Playwright reports a retry-pass as "flaky", and
+  // scripts/flaky-report.mjs lists those in the job summary. In a serial file a retry re-runs the whole group.
+  retries: process.env.CI ? 1 : 0,
   forbidOnly: !!process.env.CI,
   timeout: 90_000,
   expect: { timeout: 15_000 },
-  // In CI also an HTML report (uploaded with the traces when the job fails).
-  reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : [['list']],
+  // In CI also an HTML report (uploaded with the traces when the job fails) and a JSON report
+  // (e2e-results.json, read by scripts/flaky-report.mjs for the "Flaky tests" job summary).
+  reporter: process.env.CI
+    ? [['list'], ['html', { open: 'never' }], ['json', { outputFile: 'e2e-results.json' }]]
+    : [['list']],
   outputDir: process.env.E2E_OUTPUT_DIR ?? 'test-results',
   globalSetup: './e2e/global-setup.ts',
   use: {
