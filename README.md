@@ -50,13 +50,17 @@ Download `agern-manual-<version>.pdf` from the assets of the
 Its LaTeX sources are in [`docs/manual/`](docs/manual/); the screenshots are taken from the mock app
 by `web/scripts/screenshots.mjs`, never committed. To build it yourself you need Node.js (24), the
 Playwright Chromium (`cd web && npm ci && npx playwright install chromium`) and TeX Live with
-`latexmk`; on Debian/Ubuntu, the packages CI uses:
+`latexmk`; on Debian/Ubuntu, the packages listed in
+[`docs/manual/apt-packages.txt`](docs/manual/apt-packages.txt):
 
 ```sh
-sudo apt-get install --no-install-recommends latexmk texlive-latex-base texlive-latex-recommended \
-  texlive-latex-extra texlive-fonts-recommended texlive-pictures lmodern
+sudo apt-get install --no-install-recommends $(cat docs/manual/apt-packages.txt)
 scripts/manual.sh                   # screenshots + PDF; or: scripts/manual.sh 1.2.3
 ```
+
+Or, with Docker and no local TeX, as CI and the release do: `scripts/manual.sh --tex-container`
+builds the PDF in the TeX image (`docs/manual/Dockerfile`, pulled from GHCR or built locally by
+`scripts/manual-tex-image.sh`).
 
 The PDF lands in `build/manual/agern-manual-<version>.pdf`, the screenshots in
 `build/manual/screenshots/`. `--shots-only` needs no TeX, `--pdf-only` reuses the screenshots,
@@ -470,7 +474,8 @@ can also run locally; `--deb` needs `dpkg-deb`) and publishes a GitHub Release w
 ```
 server/      Kotlin + Ktor backend          web/        React + TypeScript frontend
 packaging/   installer, agern CLI, service units, deb/ (Debian package)
-scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), flaky-report.mjs (flaky tests in CI)
+scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
+             flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
              manual/ (the getting-started manual, LaTeX)
 art/         Blender sources of the artwork

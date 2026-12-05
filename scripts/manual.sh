@@ -2,12 +2,15 @@
 # Build the getting-started manual (docs/manual/) as a PDF, with fresh screenshots of the mock app.
 # Used by .github/workflows/{ci,release}.yml and locally, so a local manual is built like a released one.
 #
-#   scripts/manual.sh [--pdf-only | --shots-only] [version]
+#   scripts/manual.sh [--pdf-only | --shots-only] [--tex-container] [version]
 #
 #   version        the Agern version on the title page; default: scripts/main-version.sh, else 0.0.0-dev.
 #                  A leading 'v' is stripped; it must be a semantic version.
 #   --pdf-only     reuse the screenshots already in build/manual/screenshots/ (no browser, no dev server)
 #   --shots-only   only take the screenshots and check the manual's references to them (no TeX needed)
+#   --tex-container  build the PDF in the TeX image (scripts/manual-tex-image.sh: pulled, or built from
+#                  docs/manual/Dockerfile) with Docker, so the host needs no TeX; as CI and the release do.
+#                  The container has no network and runs as the calling user.
 #   -h, --help     this text
 #
 # Output in build/manual/ (git-ignored):
@@ -17,7 +20,8 @@
 #
 # Needs Node.js with web/node_modules (installed with 'npm ci' when missing) and Playwright's Chromium
 # (cd web && npx playwright install chromium), or CHROMIUM_PATH=<chromium binary>; for the PDF TeX Live
-# with latexmk and pdflatex (Debian/Ubuntu: see README.md, "Manual").
+# with latexmk and pdflatex (Debian/Ubuntu: the packages in docs/manual/apt-packages.txt), or Docker
+# with --tex-container.
 #
 # Checks, each failing the build: a screenshot that the tour could not take, a screenshot the manual
 # includes that was not produced, a screenshot label (\screenshot{…}{…}{label}) that the text never
@@ -29,15 +33,17 @@ export LC_ALL=C # sort and comm must agree on the order
 SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 die() { printf 'manual: error: %s\n' "$*" >&2; exit 1; }
 info() { printf 'manual: %s\n' "$*"; }
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
 
 SHOTS=yes
 PDF=yes
+TEX_CONTAINER=no
 VERSION=""
 for arg in "$@"; do
     case $arg in
         --pdf-only) SHOTS=no ;;
         --shots-only) PDF=no ;;
+        --tex-container) TEX_CONTAINER=yes ;;
         -h | --help) usage; exit 0 ;;
         -*) die "unknown option $arg" ;;
         *) [ -z "$VERSION" ] || die "only one version, please"; VERSION=${arg#v} ;;
@@ -64,9 +70,11 @@ fi
 [[ $VERSION =~ $SEMVER_RE ]] || die "not a semantic version: $VERSION"
 
 # --- tools, checked before any long work ----------------------------------------------------
-if [ "$PDF" = yes ]; then
+if [ "$PDF" = yes ] && [ "$TEX_CONTAINER" = yes ]; then
+    command -v docker >/dev/null 2>&1 || die "docker not found: --tex-container builds the PDF in a Docker container; install Docker, or build without --tex-container (TeX Live on the host), or use --shots-only"
+elif [ "$PDF" = yes ]; then
     for tool in latexmk pdflatex makeindex; do
-        command -v "$tool" >/dev/null 2>&1 || die "$tool not found: install TeX Live with latexmk (Debian/Ubuntu: sudo apt-get install latexmk texlive-latex-base texlive-latex-recommended texlive-latex-extra texlive-fonts-recommended texlive-pictures lmodern), or use --shots-only"
+        command -v "$tool" >/dev/null 2>&1 || die "$tool not found: install TeX Live with latexmk (Debian/Ubuntu: sudo apt-get install --no-install-recommends \$(cat docs/manual/apt-packages.txt)), or use --tex-container (Docker, no local TeX) or --shots-only"
     done
 fi
 if [ "$SHOTS" = yes ]; then
@@ -144,6 +152,17 @@ info "$(printf '%s\n' "$FIGURES" | wc -l | tr -d ' ') screenshots referenced and
 [ "$PDF" = yes ] || { info "done (--shots-only): $SHOT_DIR"; exit 0; }
 
 # --- PDF -------------------------------------------------------------------------------------
+if [ "$TEX_CONTAINER" = yes ]; then
+    # This script again, --pdf-only, inside the TeX image: the checks above already ran here, the
+    # container repeats the figure check and builds the PDF into the same build/manual/.
+    IMAGE=$("$ROOT/scripts/manual-tex-image.sh") || die "the TeX image is not available (scripts/manual-tex-image.sh, see above)"
+    info "building the PDF in $IMAGE"
+    mkdir -p "$OUT"
+    status=0
+    docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT":/work -w /work \
+        "$IMAGE" scripts/manual.sh --pdf-only "$VERSION" || status=$?
+    exit "$status"
+fi
 # \include writes chapters/<name>.aux into the output directory.
 mkdir -p "$TEX_DIR/chapters"
 info "building the PDF (version $VERSION)"
