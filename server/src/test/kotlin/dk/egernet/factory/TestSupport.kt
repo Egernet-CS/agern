@@ -318,9 +318,30 @@ class FakeGitOps : GitOps {
     override fun branchCommits(id: AgentIdentity?, mainDir: Path, branch: String, baseBranch: String, home: Path): Int? = branchCommits
     /** While set, [push] throws a [dk.egernet.factory.git.GitException] with this text. */
     @Volatile var failPush: String? = null
+    /** The next this many [push] calls are refused as a non-fast-forward ([dk.egernet.factory.git.PushRejectedException]). */
+    val rejectPushes = java.util.concurrent.atomic.AtomicInteger()
+    /** Every push refused through [rejectPushes], as `"<branch>"`. */
+    val rejectedPushes = CopyOnWriteArrayList<String>()
     override fun push(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
         failPush?.let { throw dk.egernet.factory.git.GitException(it) }
+        if (rejectPushes.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) {
+            rejectedPushes += branch
+            throw dk.egernet.factory.git.PushRejectedException("! [rejected] HEAD -> $branch (fetch first)")
+        }
         pushes += branch
+    }
+    /**
+     * What [integrateRemote] answers for (worktree, branch); a thrown exception is thrown by it. Default: up to date at
+     * [headSha].
+     */
+    @Volatile var integrate: (Path, String) -> dk.egernet.factory.git.RemoteIntegration = { _, _ ->
+        dk.egernet.factory.git.RemoteIntegration(dk.egernet.factory.git.UPDATE_UP_TO_DATE, null, headSha, headSha, emptyList(), 0, emptyList())
+    }
+    /** Every [integrateRemote], as `"<branch>"`. */
+    val integrations = CopyOnWriteArrayList<String>()
+    override fun integrateRemote(id: AgentIdentity, worktree: Path, branch: String, home: Path): dk.egernet.factory.git.RemoteIntegration {
+        integrations += branch
+        return integrate(worktree, branch)
     }
     override fun listWorktrees(mainDir: Path, home: Path): List<dk.egernet.factory.git.WorktreeInfo> = emptyList()
     /** What [newBlobs] answers (the blobs a push would publish); while [newBlobsError] is set it throws instead. */

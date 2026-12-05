@@ -10,8 +10,8 @@ import java.util.concurrent.TimeUnit
 open class GitException(message: String) : RuntimeException(message)
 
 /**
- * [GitOps.pushFastForward] was refused because the branch is not an ancestor of what was pushed (it moved meanwhile).
- * [output] is git's output.
+ * [GitOps.push] or [GitOps.pushFastForward] was refused because the branch on the remote is not an ancestor of what was
+ * pushed (it moved meanwhile). Nothing on the remote changed. [output] is git's output.
  */
 class PushRejectedException(val output: String) : GitException("push rejected: $output")
 
@@ -74,6 +74,21 @@ data class CheckoutState(
 data class BaseMerge(
     val status: String, val targetSha: String, val headBefore: String, val head: String, val incomingCount: Int,
     val incoming: List<String>, val conflicts: List<String>,
+)
+
+/** One commit that came in with [GitOps.integrateRemote]: its full [sha] and its subject line. */
+data class OutsideCommit(val sha: String, val subject: String)
+
+/**
+ * [GitOps.integrateRemote]: what merging the run branch as it is on the remote into the worktree did. [status] is
+ * `up_to_date` (nothing on the remote the worktree lacks, or no such remote branch: [remoteSha] null), `merged` (a
+ * fast-forward or a clean merge commit) or `conflict` (the worktree is left mid-merge with [conflicts]). [headBefore] and
+ * [head]: HEAD before and after. [count]: the outside commits, not counting merge commits unless the range holds only
+ * merge commits; [commits]: those commits, oldest first (at most 50).
+ */
+data class RemoteIntegration(
+    val status: String, val remoteSha: String?, val headBefore: String, val head: String,
+    val commits: List<OutsideCommit>, val count: Int, val conflicts: List<String>,
 )
 
 /**
@@ -175,7 +190,24 @@ interface GitOps {
     fun mergeBaseSha(worktree: Path, baseRef: String, home: Path): String? = null
     /** The ref a worktree on [baseBranch] is created from: `origin/<baseBranch>`, or the local branch without a remote. */
     fun baseRef(baseBranch: String): String
+    /**
+     * Pushes the `HEAD` of [worktree] to the run branch [branch] on origin, as a fast-forward only: never forced
+     * (docs/ARCHITECTURE.md §6 "Worktrees and branches"). Throws [PushRejectedException] when the remote branch has
+     * commits `HEAD` lacks (nothing on the remote changes), [GitException] for any other failure. A no-op in fake-GitHub
+     * mode.
+     */
     fun push(id: AgentIdentity, worktree: Path, branch: String, home: Path)
+    /**
+     * Fetches the run branch [branch] from origin and merges the commits on it that `HEAD` of [worktree] lacks (commits
+     * pushed outside Agern) with a real merge as [id]: a fast-forward where possible, else a merge commit; never a rebase
+     * or reset. A conflict leaves the worktree mid-merge ([RemoteIntegration]). A branch the remote does not have counts
+     * as up to date. Throws [GitException] when the fetch fails or the merge fails without conflicts (it is aborted). Up
+     * to date in fake-GitHub mode and by default.
+     */
+    fun integrateRemote(id: AgentIdentity, worktree: Path, branch: String, home: Path): RemoteIntegration {
+        val head = head(worktree, home)
+        return RemoteIntegration(UPDATE_UP_TO_DATE, null, head, head, emptyList(), 0, emptyList())
+    }
     /** The worktrees registered in [mainDir] (the main working tree included). Prunes stale entries first. */
     fun listWorktrees(mainDir: Path, home: Path): List<WorktreeInfo>
     /**
@@ -348,18 +380,25 @@ class CliGitOps(
         val RECORDED_COMMANDS = setOf("clone", "fetch", "push")
         /** What git and the servers say when a fetched commit does not exist there (as opposed to a remote it cannot reach). */
         val MISSING_COMMIT_RE = Regex("(?i)not our ref|couldn'?t find remote ref|no such remote ref|not a valid object|unadvertised object")
+        /** What git says when a push is refused because it is not a fast-forward of the remote branch. */
+        val PUSH_REJECTED_RE = Regex("(?i)\\[rejected]|non-fast-forward|fetch first|stale info")
+        /** At most this many commits are listed by [integrateRemote]. */
+        const val MAX_OUTSIDE_COMMITS = 50
     }
 
     private fun git(cwd: Path?, home: Path, id: AgentIdentity?, vararg args: String, timeoutSec: Long = 600, token: String? = null): String {
         val (code, out) = gitStatus(cwd, home, id, *args, timeoutSec = timeoutSec, token = token)
-        if (code != 0) {
-            val cls = dk.egernet.factory.github.GitHubHealth.classifyGit(code, out)
-            val hint = if (cls == dk.egernet.factory.github.CallClass.SERVER_ERROR || cls == dk.egernet.factory.github.CallClass.NETWORK) {
-                dk.egernet.factory.github.GitHubFailure.GIT_HINT
-            } else ""
-            throw GitException("git ${args.take(2).joinToString(" ")} failed: ${out.takeLast(1000).trim()}$hint")
-        }
+        if (code != 0) throw failure(args, code, out)
         return out
+    }
+
+    /** The [GitException] for git [args] that exited with [code] and printed [out]; network failures carry the hint. */
+    private fun failure(args: Array<out String>, code: Int, out: String): GitException {
+        val cls = dk.egernet.factory.github.GitHubHealth.classifyGit(code, out)
+        val hint = if (cls == dk.egernet.factory.github.CallClass.SERVER_ERROR || cls == dk.egernet.factory.github.CallClass.NETWORK) {
+            dk.egernet.factory.github.GitHubFailure.GIT_HINT
+        } else ""
+        return GitException("git ${args.take(2).joinToString(" ")} failed: ${out.takeLast(1000).trim()}$hint")
     }
 
     /** The git command of [args]: the first argument that is no option and not the value of a `-c`. */
@@ -604,8 +643,63 @@ class CliGitOps(
     override fun baseRef(baseBranch: String): String = if (localOnly) baseBranch else "origin/$baseBranch"
 
     override fun push(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
+        require(branch.isNotBlank() && !branch.startsWith("-")) { "Invalid branch name" }
         if (localOnly) return
-        git(worktree, home, id, "push", "--force-with-lease", "origin", "HEAD:refs/heads/$branch")
+        pushFastForwardOnly(id, worktree, branch, home)
+    }
+
+    /**
+     * `git push origin HEAD:refs/heads/<branch>`: no force of any kind, so the remote refuses anything that is not a
+     * fast-forward. A refusal is a [PushRejectedException], any other failure a [GitException].
+     */
+    private fun pushFastForwardOnly(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
+        val args = arrayOf("push", "origin", "HEAD:refs/heads/$branch")
+        val (code, out) = gitStatus(worktree, home, id, *args)
+        if (code == 0) return
+        val text = out.takeLast(1000).trim()
+        if (PUSH_REJECTED_RE.containsMatchIn(text)) throw PushRejectedException(text)
+        throw failure(args, code, out)
+    }
+
+    override fun integrateRemote(id: AgentIdentity, worktree: Path, branch: String, home: Path): RemoteIntegration {
+        require(branch.isNotBlank() && !branch.startsWith("-")) { "Invalid branch name" }
+        val before = git(worktree, home, null, "rev-parse", "HEAD", timeoutSec = 60).trim()
+        fun upToDate(remote: String?) = RemoteIntegration(UPDATE_UP_TO_DATE, remote, before, before, emptyList(), 0, emptyList())
+        if (localOnly) return upToDate(null)
+        val fetch = arrayOf("fetch", "--no-tags", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch")
+        // Recorded below: a branch that is not on GitHub yet (the first push) is no failure of GitHub's.
+        val (fetched, out) = gitStatus(worktree, home, id, *fetch, recorded = false)
+        if (fetched != 0 && MISSING_COMMIT_RE.containsMatchIn(out)) {
+            record(fetch, 0, "")
+            return upToDate(null)
+        }
+        record(fetch, fetched, out)
+        if (fetched != 0) throw failure(fetch, fetched, out)
+        val remote = git(worktree, home, null, "rev-parse", "--verify", "refs/remotes/origin/$branch^{commit}", timeoutSec = 60).trim()
+        val count = git(worktree, home, null, "rev-list", "--count", "HEAD..$remote", timeoutSec = 120).trim().toIntOrNull() ?: 0
+        if (count == 0) return upToDate(remote)
+        fun listed(vararg filter: String): List<OutsideCommit> =
+            git(worktree, home, null, "log", "--reverse", *filter, "--format=%H%x09%s", "HEAD..$remote", timeoutSec = 120)
+                .lines().filter { it.isNotBlank() }
+                .map { OutsideCommit(it.substringBefore('\t'), it.substringAfter('\t', "")) }
+        // Merge commits are counted and listed only when the range holds nothing else.
+        val all = listed("--no-merges").ifEmpty { listed() }
+        val commits = all.take(MAX_OUTSIDE_COMMITS)
+        // A real merge (fast-forward allowed; no rebase, no reset): the push that follows is a fast-forward. Hooks are off.
+        val (code, merged) = gitStatus(
+            worktree, home, id, "-c", "core.hooksPath=/dev/null", "merge", "--no-edit",
+            "-m", "Merge commits pushed to $branch outside Agern", remote,
+        )
+        if (code == 0) {
+            val head = git(worktree, home, null, "rev-parse", "HEAD", timeoutSec = 60).trim()
+            return RemoteIntegration(UPDATE_MERGED, remote, before, head, commits, all.size, emptyList())
+        }
+        val conflicts = unmergedPaths(worktree, home)
+        if (conflicts.isEmpty()) {
+            gitStatus(worktree, home, null, "merge", "--abort", timeoutSec = 60)
+            throw GitException("git merge failed: ${merged.takeLast(1000).trim()}")
+        }
+        return RemoteIntegration(UPDATE_CONFLICT, remote, before, before, commits, all.size, conflicts)
     }
 
     override fun readFile(dir: Path, ref: String, path: String, home: Path, maxBytes: Int): String? {
@@ -752,12 +846,7 @@ class CliGitOps(
             if (code != 0) throw PushRejectedException(out.takeLast(1000).trim())
             return
         }
-        // Never --force or --force-with-lease: the remote refuses anything that is not a fast-forward.
-        val (code, out) = gitStatus(worktree, home, id, "push", "origin", "HEAD:refs/heads/$branch")
-        if (code == 0) return
-        val text = out.takeLast(1000).trim()
-        if (Regex("(?i)\\[rejected]|non-fast-forward|fetch first|stale info").containsMatchIn(text)) throw PushRejectedException(text)
-        throw GitException("git push failed: $text")
+        pushFastForwardOnly(id, worktree, branch, home)
     }
 
     override fun changedGitlinks(mainDir: Path, baseBranch: String, headBranch: String, home: Path, githubToken: String?): List<GitlinkChange>? {

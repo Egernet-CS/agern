@@ -703,6 +703,126 @@ class UpdateAndMergeTest {
         assertEquals("Run ${run.id}: updating with main and merging (update round 2 of 2).", reply)
         assertEquals(RunStatus.MERGED, awaitUpdated(run.id).status)
     }
+
+    // ------------------------------------------------------------ commits pushed to the branch outside Agern
+
+    private fun outside(n: Int, status: String = dk.egernet.factory.git.UPDATE_MERGED): (java.nio.file.Path, String) -> dk.egernet.factory.git.RemoteIntegration = { _, _ ->
+        val before = git.headSha
+        val commits = (1..n).map { dk.egernet.factory.git.OutsideCommit("%07x".format(0xa000000 + it * 0x10).padEnd(40, '0'), "Outside $it") }
+        val after = if (status == dk.egernet.factory.git.UPDATE_MERGED) "outside-merge-${UUID.randomUUID()}".take(40) else before
+        git.headSha = after
+        dk.egernet.factory.git.RemoteIntegration(status, "f".repeat(40), before, after, commits.take(50), n,
+            if (status == UPDATE_CONFLICT) listOf("src/App.kt") else emptyList())
+    }
+
+    private val upToDate = git.integrate
+
+    /** [integrate] once, then up to date again. */
+    private fun once(integrate: (java.nio.file.Path, String) -> dk.egernet.factory.git.RemoteIntegration) {
+        git.integrate = { wt, b -> git.integrate = upToDate; integrate(wt, b) }
+    }
+
+    private fun systemTexts(session: UUID) = s.events.list(session, 0, 5000).filter { it.type == "system" }
+        .mapNotNull { (it.payload as kotlinx.serialization.json.JsonObject)["text"]?.let { t -> (t as kotlinx.serialization.json.JsonPrimitive).content } }
+
+    @Test
+    fun `three refused pushes fail the step as a push failure, two are merged in and pushed again`() {
+        git.rejectPushes.set(3)
+        val failed = await(start().id)
+        assertEquals(RunStatus.FAILED, failed.status)
+        assertEquals(FailureKind.STEP, failed.failureKind)
+        assertEquals(FailedStep.PUSH, failed.failedStep)
+        assertTrue(failed.error!!.contains("the branch kept changing on GitHub"), failed.error)
+        assertEquals(3, git.rejectedPushes.size)
+        assertEquals(3, git.integrations.size, "fetched and merged before every attempt")
+        assertTrue(git.pushes.isEmpty())
+
+        git.integrations.clear()
+        git.rejectPushes.set(2)
+        val n = gh.addIssue("demo-app", "Second", "body").number
+        val done = await(start(n).id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        assertEquals(3, git.integrations.size)
+        assertEquals(listOf(done.branch), git.pushes.toList())
+    }
+
+    @Test
+    fun `the note names the outside commits, at most ten`() {
+        fun notesFor(n: Int): List<String> {
+            once(outside(n))
+            val issue = gh.addIssue("demo-app", "Issue with $n", "body").number
+            val run = await(start(issue).id)
+            assertEquals(RunStatus.MERGED, run.status, run.error)
+            val builder = s.runs.stages(run.id).single { it.role == "builder" && it.round == 0 }.sessionId!!
+            return systemTexts(builder).filter { it.startsWith("Included") }
+        }
+        assertEquals(listOf("Included 1 commit pushed to the branch outside Agern (`a000010`)"), notesFor(1))
+        assertEquals(listOf("Included 3 commits pushed to the branch outside Agern (`a000010`, `a000020`, `a000030`)"), notesFor(3))
+        val many = notesFor(12).single()
+        assertTrue(many.startsWith("Included 12 commits pushed to the branch outside Agern (`a000010`, "), many)
+        assertTrue(many.endsWith(", `a0000a0` and 2 more)"), many)
+        assertEquals(10, Regex("`a0000[0-9a-f]{2}`").findAll(many).count())
+        // Nothing integrated, no note.
+        val quiet = await(start(gh.addIssue("demo-app", "Quiet", "body").number).id)
+        val builder = s.runs.stages(quiet.id).single { it.role == "builder" && it.round == 0 }.sessionId!!
+        assertTrue(systemTexts(builder).none { it.startsWith("Included") })
+    }
+
+    @Test
+    fun `an update round tells the builder about outside commits and records the head it pushed`() {
+        conflictOnMerge()
+        val first = onFirstApprover
+        // Armed after the build's push: the update round's first integration finds two outside commits.
+        onFirstApprover = { first(); once(outside(2)) }
+        onUpdateBuilder = {
+            git.headSha = "resolved-by-builder-0000000000000000000"
+            gh.conflicting.clear()
+            // Someone pushes again while the builder works: merged in before the push.
+            once(outside(1))
+        }
+        val run = start()
+        eventually("the automatic round ran") { s.runs.updates(run.id).isNotEmpty() }
+        val done = awaitUpdated(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        val prompt = updatePrompts.single()
+        assertTrue(prompt.contains("now also contains 2 commits pushed to it outside Agern"), prompt)
+        assertTrue(prompt.contains("<outside_commits>\na000010 Outside 1\na000020 Outside 2\n</outside_commits>"), prompt)
+        val u = s.runs.updates(run.id).single()
+        // The head recorded for the round is the one pushed: the merge of the later outside commit, not the builder's.
+        assertTrue(u.headAfter!!.startsWith("outside-merge-"), u.headAfter)
+        assertEquals(git.headSha, u.headAfter)
+        val builder = s.runs.stages(run.id).single { it.role == "builder" && it.round == u.round }.sessionId!!
+        val notes = systemTexts(builder).filter { it.startsWith("Included") }
+        assertEquals(
+            listOf(
+                "Included 2 commits pushed to the branch outside Agern (`a000010`, `a000020`)",
+                "Included 1 commit pushed to the branch outside Agern (`a000010`)",
+            ),
+            notes,
+        )
+    }
+
+    @Test
+    fun `an early conflict with outside commits is aborted and resolved by the builder at push time`() {
+        conflictOnMerge()
+        val first = onFirstApprover
+        onFirstApprover = { first(); once(outside(1, UPDATE_CONFLICT)) }
+        onUpdateBuilder = {
+            git.headSha = "resolved-by-builder-0000000000000000000"
+            gh.conflicting.clear()
+            // At push time the same commit still conflicts.
+            once(outside(1, UPDATE_CONFLICT))
+        }
+        val run = start()
+        eventually("the automatic round ran") { s.runs.updates(run.id).isNotEmpty() }
+        val done = awaitUpdated(run.id)
+        assertEquals(RunStatus.MERGED, done.status, done.error)
+        // Aborted at the start (restored to the head before), and the builder was resumed with the conflict at the push.
+        assertTrue(git.restores.isNotEmpty())
+        val texts = s.sessions.byRun(run.id).flatMap { systemTexts(it.id) }
+        assertTrue(texts.any { it == "Commits pushed to the branch outside Agern (`a000010`) conflict with the worktree; they are merged before the push." }, texts.toString())
+        assertTrue(world.launcher.byRole("builder").any { it.spec.prompt.orEmpty().startsWith("Message from Agern: before pushing, Agern merged 1 commit") })
+    }
 }
 
 /** With FACTORY_MAX_UPDATE_ROUNDS=0 nothing is offered and the old reason stays. */
