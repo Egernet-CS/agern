@@ -15,3 +15,4 @@ build/
 # Playwright end-to-end suite output
 web/test-results/
 web/playwright-report/
+web/e2e-results.json
