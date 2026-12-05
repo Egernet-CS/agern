@@ -89,6 +89,7 @@ jobs:
       # Headless runs use Chromium's headless shell; the system libraries are installed every time
       # (apt), the browser itself only on a cache miss.
       - name: Install Chromium (headless shell)
+        timeout-minutes: 10
         run: npx playwright install --with-deps --only-shell chromium
       # One worker: the specs share one server and build on each other's state (playwright.config.ts).
       # In CI a failed test is retried once (playwright.config.ts); a retry-pass leaves the job green.
@@ -193,6 +194,9 @@ jobs:
             packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm packaging/deb/smoke-test.sh \
             packaging/deb/sandbox-host-test.sh packaging/deb/sandbox-service \
             server/src/main/resources/sandbox/prepare-user.sh
+      # The manual's TeX image script against a fake docker (no Docker, no network).
+      - name: TeX image script (tests)
+        run: scripts/manual-tex-image-test.sh
 
   migrations:
     name: Database migrations (versions)
@@ -263,12 +267,15 @@ jobs:
           path: dist
       # A clean container per distribution: apt resolves the dependencies, then install, upgrade,
       # rollback, the server against native PostgreSQL, automatic upgrade, remove and purge.
+      # On Ubuntu, apt prefers the runner's own Azure mirror (archive.ubuntu.com and security.ubuntu.com
+      # are often unreachable from here) and falls back to them; Debian ignores it (deb.debian.org is a CDN).
       - name: Smoke test
+        timeout-minutes: 30
         env:
           IMAGE: ${{ matrix.image }}
           VERSION: ${{ needs.deb.outputs.version }}
         run: |
-          docker run --rm -v "$PWD":/src:ro "$IMAGE" \
+          docker run --rm -v "$PWD":/src:ro -e AGERN_TEST_UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu/ "$IMAGE" \
             bash /src/packaging/deb/smoke-test.sh "/src/dist/agern_${VERSION}_all.deb" --server
 
   sandbox:
@@ -323,6 +330,9 @@ jobs:
     name: Manual (screenshots and PDF)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the TeX image from GHCR
     # The getting-started manual (docs/manual/): the screenshot tour of the mock app, the checks of the
     # manual's figures and references, and the PDF (scripts/manual.sh). Always present so that the check
     # can be required; on a pull request that touches none of its inputs the build steps are skipped.
@@ -342,7 +352,7 @@ jobs:
             exit 0
           fi
           if git diff --name-only HEAD^1 HEAD |
-            grep -qE '^(docs/manual/|web/|\.github/workflows/|scripts/manual\.sh$|scripts/main-version\.sh$)'; then
+            grep -qE '^(docs/manual/|web/|\.github/workflows/|scripts/manual\.sh$|scripts/manual-tex-image\.sh$|scripts/main-version\.sh$)'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "No change to docs/manual/, web/, the workflows or the manual's scripts: not building the manual"
@@ -372,18 +382,27 @@ jobs:
           key: playwright-shell-${{ runner.os }}-${{ steps.playwright.outputs.version }}
       - name: Install Chromium (headless shell)
         if: steps.changes.outputs.build == 'true'
+        timeout-minutes: 10
         working-directory: web
         run: npx playwright install --with-deps --only-shell chromium
-      # TeX Live only here, on the runner; never on an Agern host. Same list in release.yml and README.md.
-      - name: Install TeX Live
+      # TeX Live is not installed on the runner: the PDF is built in the TeX image (docs/manual/Dockerfile,
+      # tagged with a hash of it and docs/manual/apt-packages.txt), pulled from GHCR, or built here when
+      # the registry does not have it yet (a pull request that changes the image; a registry outage).
+      # Only the manual-image job on main pushes it.
+      - name: TeX image (pull, or build when the registry does not have it)
         if: steps.changes.outputs.build == 'true'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends latexmk texlive-latex-base texlive-latex-recommended \
-            texlive-latex-extra texlive-fonts-recommended texlive-pictures lmodern
+          if ! printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin; then
+            echo "::warning::could not log in to ghcr.io; the TeX image is built locally unless it is public"
+          fi
+          scripts/manual-tex-image.sh
       - name: Build the manual
         if: steps.changes.outputs.build == 'true'
-        run: scripts/manual.sh "$(scripts/main-version.sh)"
+        run: scripts/manual.sh --tex-container "$(scripts/main-version.sh)"
       - uses: actions/upload-artifact@v4
         if: steps.changes.outputs.build == 'true'
         with:
@@ -401,6 +420,28 @@ jobs:
             build/manual/screenshots/*-error.png
           if-no-files-found: ignore
           retention-days: 7
+
+  manual-image:
+    name: Manual (TeX image)
+    # Pushes the TeX image for the manual (docs/manual/Dockerfile) to GHCR when main has one the registry
+    # lacks, so that later runs pull it instead of installing TeX Live. The only job with packages: write;
+    # pull requests never push. Not needed by publish-main: the manual job builds the image itself when
+    # it is missing.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      - name: TeX image (push when built)
+        run: scripts/manual-tex-image.sh --push
 
   publish-main:
     name: Publish the rolling main pre-release

@@ -26,6 +26,11 @@
 # but unusable (no caches/modules-2 or wrapper/dists, or the copy fails) is a FAIL. Unset: online.
 # The integration test includes a command that sleeps AGERN_PODMAN_IT_LONG_SECONDS (default 300, the value the in-service
 # run uses) and checks that its output and exit code come back; the 1800 s wait for the test covers it.
+#
+# apt: retries (5) and a 30 s timeout per connection, and the first update and the two large installs
+# run under 'timeout 900', so a hanging mirror fails the matching step instead of the whole job. An apt
+# pin keeps Ubuntu's chromium-browser (the launcher that installs the chromium snap, which 'agern doctor'
+# warns about) from being installed for the package's 'Recommends: chromium'; a check verifies it.
 
 # shellcheck disable=SC2015 # 'test && pass || fail': pass always succeeds
 set -euo pipefail
@@ -69,8 +74,22 @@ cp "$DEB" "$WORK/a.deb"
 TEST_IMAGE=${AGERN_SANDBOX_TEST_IMAGE:-docker.io/library/busybox:1.36.1}
 
 section "install the package (apt) and PostgreSQL"
-apt-get update -qq
-if apt-get install -y -q "$WORK/a.deb" postgresql >"$WORK/install.log" 2>&1; then pass "apt-get install agern postgresql"; else fail "apt-get install"; tail -n 40 "$WORK/install.log"; exit 1; fi
+# Mirrors fail now and then: retry, and do not hang on a dead connection.
+printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+    >/etc/apt/apt.conf.d/99agern-test
+# Ubuntu's chromium-browser only installs the chromium snap (a large download from the snap store that
+# often fails in CI), and 'agern doctor' warns about that launcher anyway. Pinned away, apt leaves the
+# 'Recommends: chromium' unsatisfied on Ubuntu; on Debian the pin matches nothing and chromium installs
+# as usual. No check here needs a browser.
+cat >/etc/apt/preferences.d/agern-test-no-chromium-snap <<'EOF'
+Package: chromium-browser
+Pin: release a=*
+Pin-Priority: -1
+EOF
+if timeout 900 apt-get update -qq >"$WORK/update.log" 2>&1; then pass "apt-get update"; else fail "apt-get update (exit $?, 124 = timed out after 900 s)"; tail -n 40 "$WORK/update.log"; exit 1; fi
+if timeout 900 apt-get install -y -q "$WORK/a.deb" postgresql >"$WORK/install.log" 2>&1; then pass "apt-get install agern postgresql"; else fail "apt-get install (exit $?, 124 = timed out after 900 s)"; tail -n 40 "$WORK/install.log"; exit 1; fi
+dpkg-query -W -f='${Status}' chromium-browser 2>/dev/null | grep -q 'install ok installed' &&
+    fail "the chromium snap launcher (chromium-browser) was installed" || pass "the chromium snap launcher was not installed"
 echo "installed: agern $(dpkg-query -W -f='${Version}' agern)"
 check "no sandbox unit enabled by the install" test ! -e /etc/systemd/system/sockets.target.wants/agern-sandbox.socket
 if ! command -v podman >/dev/null 2>&1; then
@@ -86,7 +105,7 @@ section "rootless Podman packages"
 # the sandboxes must work with it present (its AppArmor profile there does not allow our paths).
 PKGS="podman uidmap netavark aardvark-dns crun slirp4netns passt"
 # shellcheck disable=SC2086 # a list of package names
-if apt-get install -y -q $PKGS >"$WORK/podman.log" 2>&1; then pass "apt-get install $PKGS"; else fail "apt-get install $PKGS"; tail -n 40 "$WORK/podman.log"; exit 1; fi
+if timeout 900 apt-get install -y -q $PKGS >"$WORK/podman.log" 2>&1; then pass "apt-get install $PKGS"; else fail "apt-get install $PKGS (exit $?, 124 = timed out after 900 s)"; tail -n 40 "$WORK/podman.log"; exit 1; fi
 # shellcheck disable=SC2086
 dpkg-query -W -f='  ${Package} ${Version}\n' $PKGS conmon golang-github-containers-common systemd 2>/dev/null || true
 
