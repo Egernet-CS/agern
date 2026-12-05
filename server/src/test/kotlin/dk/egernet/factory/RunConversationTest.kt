@@ -414,6 +414,51 @@ class RunConversationTest {
         assertTrue(followUpPrompts.isEmpty())
     }
 
+    private fun outsideIntegration(status: String, merged: String?) = { _: java.nio.file.Path, _: String ->
+        val before = world.git.headSha
+        if (merged != null) world.git.headSha = merged
+        dk.egernet.factory.git.RemoteIntegration(
+            status, "f".repeat(40), before, merged ?: before,
+            listOf(dk.egernet.factory.git.OutsideCommit("abc1234".padEnd(40, '0'), "Fix CI")), 1,
+            if (status == dk.egernet.factory.git.UPDATE_CONFLICT) listOf("src/App.kt") else emptyList(),
+        )
+    }
+
+    @Test
+    fun `outside commits are merged before a follow-up push, and the reviewed commit is the one pushed`() {
+        committingAdvisor()
+        val runId = needsHuman()
+        val merged = "9999999888888877777776666666555555544444"
+        world.git.integrate = outsideIntegration(dk.egernet.factory.git.UPDATE_MERGED, merged)
+        val sid = UUID.fromString(talk(alice, runId, "please change it").sessionId)
+        awaitReview(runId, ReviewState.RUNNING)
+        awaitReview(runId, ReviewState.NONE)
+        val done = s.runs.get(runId)!!
+        assertEquals(merged, done.reviewedSha)
+        assertTrue(done.error!!.endsWith("**Follow-up review 1** (commit `9999999`): all four reviewers pass."), done.error)
+        assertTrue(events(sid).any {
+            it.type == "system" && payload(it)["text"]!!.jsonPrimitive.content == "Included 1 commit pushed to the branch outside Agern (`abc1234`)"
+        })
+    }
+
+    @Test
+    fun `a follow-up whose outside commits conflict is not pushed and leaves the review required`() {
+        committingAdvisor()
+        val runId = needsHuman()
+        val pushesBefore = world.git.pushes.size
+        world.git.integrate = outsideIntegration(dk.egernet.factory.git.UPDATE_CONFLICT, null)
+        val sid = UUID.fromString(talk(alice, runId, "please change it").sessionId)
+        awaitReview(runId, ReviewState.REQUIRED)
+        assertEquals(pushesBefore, world.git.pushes.size)
+        assertEquals(listOf("1111111222222233333334444444555555566666"), world.git.restores.toList())
+        assertTrue(followUpPrompts.isEmpty())
+        val branch = s.runs.get(runId)!!.branch!!
+        val error = events(sid).filter { it.type == "system" && payload(it)["level"]!!.jsonPrimitive.content == "error" }
+            .map { payload(it)["text"]!!.jsonPrimitive.content }.single()
+        assertTrue(error.contains("Commits pushed to the branch outside Agern (`abc1234`) conflict with the run's work in `src/App.kt`"), error)
+        assertTrue(error.contains("merge `origin/$branch`") && error.contains("Review again"), error)
+    }
+
     @Test
     fun `review again needs a conversation, and approve catches a HEAD the review has not seen`() {
         val runId = needsHuman()
