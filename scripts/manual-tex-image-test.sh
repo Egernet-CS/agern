@@ -61,6 +61,7 @@ ref="ghcr.io/egernet-cs/agern/manual-tex:$hash"
 # --- --ref ------------------------------------------------------------------------------------
 run -- --ref
 expect "--ref: exit 0" test "$status" -eq 0
+# shellcheck disable=SC2016 # $out is expanded by eval, not here
 expect "--ref: format" eval '[[ $out =~ ^ghcr\.io/egernet-cs/agern/manual-tex:[0-9a-f]{16}$ ]]'
 expect "--ref: tag is the hash of Dockerfile + apt-packages.txt" test "$out" = "$ref"
 expect "--ref: no docker call" test ! -s "$FAKE_LOG"
