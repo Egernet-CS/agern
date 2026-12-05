@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="dk.egernet.factory.TmpFlakyTest" tests="2" skipped="0" failures="1" errors="0" timestamp="2026-12-03T11:04:57.981Z" hostname="efbc1312d316" time="4.586">
+  <properties/>
+  <testcase name="fails only the first time()" classname="dk.egernet.factory.TmpFlakyTest" time="0.065">
+    <flakyFailure message="org.opentest4j.AssertionFailedError: first attempt fails &lt;on purpose&gt; &amp; &quot;quoted&quot;" type="org.opentest4j.AssertionFailedError">
+      <stackTrace>org.opentest4j.AssertionFailedError: first attempt fails &lt;on purpose&gt; &amp; &quot;quoted&quot;
+	at app//dk.egernet.factory.TmpFlakyTest.fails only the first time(TmpFlakyTest.kt:13)
+</stackTrace>
+    </flakyFailure>
+  </testcase>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
