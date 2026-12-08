@@ -334,6 +334,13 @@ await shot('53-new-project', D, async (p) => {
   await p.fill('#np-desc', 'Self-service returns for egernet.dk');
 });
 
+// The project settings behind the gear in the project header (merge policy, base branch, release tag, failed checks).
+await shot('54-project-settings', D, async (p) => {
+  await go('/p/web-shop')(p);
+  await p.click('[aria-label="Project settings"]');
+  await p.waitForSelector('.ph-settings-pop');
+}, { clip: { x: 720, y: 56, width: 720, height: 240 } });
+
 // Sandboxes.
 await shot('42-sandbox-approved', D, go('/p/web-shop/sandbox'), { full: true });
 await shot('43-sandbox-pending', D, go('/p/data-pipeline/sandbox'), { full: true });

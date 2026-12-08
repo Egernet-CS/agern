@@ -94,9 +94,16 @@ On a phone the three panes become tabs at the top: \ui{chat}, \ui{issues} and
 
 \phoneshot{12-project-activity-tab-phone}{The agents \& runs tab on a phone.}{project-phone-agents}
 
-Below the project's name, the header shows its merge policy and its \textbf{base branch}: the
-branch new runs start from, open their pull request against and merge into. By default it is the
-repository's default branch (for example \texttt{main}). A team that works on an integration branch
+The project's settings sit behind the gear button (\ui{Project settings}) at the end of the line
+below the project's name (figure~\ref{fig:project-settings}). It opens a small panel with four
+entries: the merge policy, the base branch, the release tag and what happens to failed checks.
+Everyone can read them there; admins also get a \ui{Change} button next to each, which opens a
+dialog. Escape, a click elsewhere or a second click on the gear closes the panel.
+
+\screenshot{54-project-settings-desktop}{The project settings behind the gear button.}{project-settings}
+
+The \textbf{base branch} is the branch new runs start from, open their pull request against and
+merge into. By default it is the repository's default branch (for example \texttt{main}). A team that works on an integration branch
 such as \texttt{dev} can have an admin choose it with \ui{Change} next to \ui{Base branch}; the
 branch must exist on GitHub. Runs started afterwards use it, and each run shows its base branch in
 its header; runs already in progress keep theirs. GitHub closes an issue by itself only when a pull
@@ -104,9 +111,11 @@ request is merged into the default branch, so for a merge into another base bran
 issue. The chat's checkout follows the base branch too. Releases are still created from and merged
 into the default branch.
 
-A third line, \ui{Release tag}, shows what Agern does after a release is merged: the tag it puts on
+The \ui{Release tag} entry shows what Agern does after a release is merged: the tag it puts on
 the merge commit (by default \texttt{v\{name\}}) and whether it creates a GitHub release
-(section~\ref{sec:approve-release}). Admins change it with \ui{Change} next to it.
+(section~\ref{sec:approve-release}). Admins change it with \ui{Change} next to it. The other two
+entries are the \ui{Merge policy}, whether Agern may merge by itself, and \ui{Failed checks},
+whether Agern re-runs checks that failed on infrastructure once before asking a human.
 
 \section{Project files}\label{sec:project-files}
 

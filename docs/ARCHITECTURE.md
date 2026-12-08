@@ -5955,7 +5955,24 @@ rules as for building). The mock seeds `web-shop` with a ready release waiting f
 checks (`cart-fixes`), one approved and waiting (`newsletter`), an incomplete one (`payments`), a released one (`1.1`) and a cancelled one (`promo`), and implements
 approve and check with the server's rules and error codes.
 
-**Merge policy** (§6 "Merge policy"). The project page shows everyone a row under the header, "Merge policy:
+**Project settings popover**. The project header keeps its four settings (merge policy, base branch, release tag,
+failed checks) behind a gear button at the end of the meta line (`.ph-meta`, directly after "GitHub ↗"), shown to
+everyone once the project's `settings` have loaded (`ProjectSettingsControl`, wrapper `.ph-settings`). The button
+(`.icon-btn.ph-settings-btn`, 28×28 px, an inline SVG gear in the stroke style of the other icons) has
+`aria-label`/`title` "Project settings", `aria-expanded` and `aria-controls`. It is a disclosure, not a menu: activating
+it toggles the popover `.ph-settings-pop` (`role="group"`, label "Project settings"), the next element after the button,
+which renders the four rows only while open, in that order (`MergePolicyControl`, `BaseBranchControl`,
+`ReleaseTagControl`, `ChecksRerunControl`, unchanged; "Change" for admins only). Opening leaves focus on the gear; there
+is no backdrop and no focus trap. It closes on a second activation of the gear, on Escape anywhere (focus to the gear)
+unless one of its settings dialogs is open, on a `pointerdown` outside the wrapper (focus parked on the gear first only
+when it was inside) and when focus moves to an element outside it (a `focusout` without `relatedTarget` does not close
+it). The settings dialogs are modal `<dialog>`s inside the popover, so they draw in the top layer, count as inside, and
+the popover stays open behind them: Escape, Cancel, ✕ and Save close only the dialog, focus returns to that row's
+"Change" and the row shows the new value. It hangs below the gear, right-aligned, `min(460px, 100vw - 32px)` wide,
+scrolling when taller than the space below; up to 1180 px, where the meta line spans the header, it is positioned
+against `.ph-meta` (left-aligned, at most its width). It uses the `.usermenu-pop` look and the UI font.
+
+**Merge policy** (§6 "Merge policy"). The project settings popover shows everyone a row, "Merge policy:
 <label> — <explanation>": "Automatic — the approver agent may merge.", "Owner approves — every merge waits for the run
 owner's approval in Agern.", "Merge on GitHub — Agern never merges; the team reviews and merges pull requests on
 GitHub." plus "Reviewers requested: @a, team x." when configured. Admins get a "Change" button that opens a dialog: a
@@ -5995,7 +6012,7 @@ GitHub: review and merge the release pull request there.", and a non-automatic p
 (the release mode select and the "New release" dialog: "this project requires a human approval"). The mock implements
 the setting, the snapshot and the outcomes at approval (no follower).
 
-**Base branch** (§6 "Base branch"). Directly below the merge policy row everyone sees "Base branch: `dev`", or
+**Base branch** (§6 "Base branch"). In the project settings popover, below the merge policy row, everyone sees "Base branch: `dev`", or
 "Base branch: `main` (the repository's default branch)" when unset (`BaseBranchControl`, container `.ph-base`, styled
 like `.ph-policy`). Admins get a ghost button "Change" (`aria-label="Change base branch"`, `aria-haspopup="dialog"`)
 that opens the dialog "Base branch": a monospace text input labelled "Base branch" (focused, no spell check,
@@ -6009,7 +6026,7 @@ started since the setting exists (plain text; a link to the release page for rel
 project the branches `main`, `dev` and `staging` (anything else: 422 `base_branch_not_found`), applies the server's
 name rules and stores the default branch's name as null.
 
-**Release tag** (§6 "Tag and GitHub release"). Below the base branch row everyone sees "Release tag: `v{name}` · GitHub
+**Release tag** (§6 "Tag and GitHub release"). Below the base branch row in the project settings popover everyone sees "Release tag: `v{name}` · GitHub
 release: off" (or "created by Agern", "left to the repository's workflow"), or "Release tag: off"
 (`ReleaseTagControl`, `.ph-release-tag`, texts from `lib/releaseTag.ts`). Admins get a ghost button "Change"
 (`aria-label="Change release tag settings"`, `aria-haspopup="dialog"`) that opens "Tag and GitHub release": the
@@ -6050,7 +6067,7 @@ and pass, the pull request is merged without a new approval." (failed or unknown
 GitHub. <detail>. The pull request is merged when they pass on `<sha7>`; Agern stops watching at <time>." with the
 pending checks (pending), or "The checks on `<sha7>` have passed; merging…"; not watched "The checks on `<sha7>` pass now.
 Approve to merge.", "Checks are running on `<sha7>` (<detail>). Approve to wait for them and merge." or "Current checks on
-`<sha7>`: <detail>.". The project page has a row "Failed checks: re-run infrastructure failures once" / "… not re-run
+`<sha7>`: <detail>.". The project settings popover has a last row "Failed checks: re-run infrastructure failures once" / "… not re-run
 automatically" with an admin-only "Change" dialog (one checkbox).
 
 **Keeping runs up to date** (§6 "Keeping runs up to date"). For the owner of a single run at `needs_human` (or `ready`

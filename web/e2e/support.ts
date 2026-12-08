@@ -234,3 +234,10 @@ export function pngBytes(w: number, h: number): Buffer {
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
+
+/** Opens the project header's settings popover (the gear) unless it is already open, and waits for it. */
+export async function openProjectSettings(page: Page) {
+  const gear = page.getByRole('button', { name: 'Project settings' });
+  if ((await gear.getAttribute('aria-expanded')) !== 'true') await gear.click();
+  await expect(page.locator('.ph-settings-pop')).toBeVisible();
+}

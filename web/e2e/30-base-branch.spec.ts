@@ -1,5 +1,5 @@
 import { expect, test, type Page } from 'playwright/test';
-import { BASE, login, mutate, userContext } from './support';
+import { BASE, login, mutate, openProjectSettings, userContext } from './support';
 
 // The per-project base branch (docs/ARCHITECTURE.md §6 "Base branch", §10) against the real backend: an admin sets it on
 // the project page; a new run starts from it, shows it and merges its pull request into it. The fake GitHub's demo-app
@@ -19,6 +19,7 @@ test.afterAll(async ({ browser }) => {
 test('an admin sets the base branch; a missing branch is refused in the dialog', async ({ page }) => {
   await login(page, 'alice');
   await page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(page);
   await expect(baseRow(page)).toContainText('Base branch: main (the repository’s default branch)');
   const change = baseRow(page).getByRole('button', { name: 'Change base branch' });
   await expect(change).toHaveAttribute('aria-haspopup', 'dialog');
@@ -88,6 +89,7 @@ test('a new run starts from the base branch, shows it and merges into it', async
 test('saving the merge policy keeps the base branch', async ({ page }) => {
   await login(page, 'alice');
   await page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(page);
   await policyRow(page).getByRole('button', { name: 'Change' }).click();
   const dialog = page.getByRole('dialog', { name: 'Merge policy' });
   await dialog.getByRole('radio', { name: /^Owner approves/ }).check();
@@ -100,6 +102,7 @@ test('saving the merge policy keeps the base branch', async ({ page }) => {
 test('a non-admin sees the base branch and cannot change it', async ({ browser }) => {
   const bob = await userContext(browser, 'bob');
   await bob.page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(bob.page);
   await expect(baseRow(bob.page)).toContainText('Base branch: dev');
   await expect(baseRow(bob.page).getByRole('button')).toHaveCount(0);
   const r = await bob.page.request.put(`${BASE()}/api/projects/demo-app/settings`, {

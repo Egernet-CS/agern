@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, test, type Page } from 'playwright/test';
-import { BASE, login, mutate, registerCredentials, userContext } from './support';
+import { BASE, login, mutate, openProjectSettings, registerCredentials, userContext } from './support';
 
 // The tag and GitHub release after a release is merged (docs/ARCHITECTURE.md §6 "Tag and GitHub release") against the
 // real backend. The fake GitHub reads tags that already exist from <dataDir>/fake-github-checks/demo-app/main.json
@@ -73,6 +73,7 @@ test('an admin sets the tag and GitHub release; invalid patterns are refused in 
   await login(page, 'alice');
   await registerCredentials(page, 'alice');
   await page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(page);
   await expect(tagRow(page)).toContainText('Release tag: v{name} · GitHub release: off');
   const policyBefore = await page.locator('.ph-policy').textContent();
   const baseBefore = await page.locator('.ph-base').textContent();
