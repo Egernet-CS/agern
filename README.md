@@ -160,26 +160,14 @@ network.
   network is not restricted: containers can reach the internet and the host's LAN. The spec-writer,
   reviewers and approver always run on the host.
 
-**GitHub token.** A classic token needs:
-
-- `repo` (required): clone, push branches, open and merge pull requests, read and write issues,
-  including in private repositories, and create new projects (repositories) in the organization.
-  Agern warns when a classic token lacks it.
-- `workflow`: needed when a run changes files under `.github/workflows/`; GitHub refuses such a push
-  without it, and the run fails at its push step.
-- `read:org` (recommended): the Settings page asks for it because the `gh` CLI that agents use
-  expects it.
-
-A fine-grained token works too: resource owner the organization, limited to the repositories Agern
-should work on, with Contents, Issues and Pull requests read & write and Metadata read; Workflows
-read & write if runs may change workflow files; Commit statuses and Actions read for the checks
-before a merge and for automatic releases. GitHub offers fine-grained tokens no Checks permission, so
-Agern reads the GitHub Actions jobs through the Actions API instead; checks reported only by other
-check apps are not seen with such a token. The organization may have to approve the token.
-Limiting it to selected repositories is the way to narrow what Agern and its agents can touch.
-Creating a project from Agern ("New project") needs a fine-grained token with access to all
-repositories of the organization and Administration read & write. With either kind of token the
-organization must allow the user to create repositories; Agern never uses another token for it.
+**GitHub token.** A classic token needs `repo`, plus `workflow` when runs change files under
+`.github/workflows/`, and `read:org` (recommended: the `gh` CLI that agents use expects it). A
+fine-grained token works too: resource owner the organization, limited to the repositories Agern
+should work on; the organization may have to approve it. Limiting it to selected repositories is the
+way to narrow what Agern and its agents can touch. What each feature needs (runs, checks before a
+merge, re-running checks, releases, new projects), for both kinds of token, and what happens when a
+permission is missing: [docs/GITHUB-TOKEN.md](docs/GITHUB-TOKEN.md), also shown in Agern at
+`/help/github-token` (linked from Settings › GitHub).
 
 With the token, Agern clones and pushes run branches; opens, edits and merges pull requests;
 comments; creates and closes issues; sets and creates labels; and creates and deletes run and
