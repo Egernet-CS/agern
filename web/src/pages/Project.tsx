@@ -9,10 +9,7 @@ import { filesSummary } from '../components/files/FilesBits';
 import { sandboxSummary } from '../components/sandbox/SandboxBits';
 import { sandboxVmSummary } from '../components/sandboxvm/SandboxVmBits';
 import { ProjectIconControl } from '../components/ui/ProjectIconControl';
-import { MergePolicyControl } from '../components/ui/MergePolicyControl';
-import { BaseBranchControl } from '../components/ui/BaseBranchControl';
-import { ReleaseTagControl } from '../components/ui/ReleaseTagControl';
-import { ChecksRerunControl } from '../components/ui/ChecksRerunControl';
+import { ProjectSettingsControl } from '../components/ui/ProjectSettingsControl';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, Segmented, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
@@ -152,40 +149,17 @@ export function ProjectPage() {
             </span>
           )}
           {p && <a href={p.htmlUrl} target="_blank" rel="noreferrer">GitHub ↗</a>}
+          {p?.settings && (
+            <ProjectSettingsControl
+              key={repo}
+              repo={repo}
+              settings={p.settings}
+              defaultBranch={p.defaultBranch}
+              isAdmin={me.isAdmin}
+              onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
+            />
+          )}
         </div>
-        {p?.settings && (
-          <MergePolicyControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <BaseBranchControl
-            repo={repo}
-            settings={p.settings}
-            defaultBranch={p.defaultBranch}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <ReleaseTagControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <ChecksRerunControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
         {iconError && (
           <div className="ph-alert" role="alert">
             <span>{iconError}</span>

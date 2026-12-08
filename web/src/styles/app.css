@@ -1498,9 +1498,52 @@ html.app-locked #root {
   color: var(--amber-hi);
 }
 /*
- * The project's merge policy, base branch, release tag and failed checks (ARCHITECTURE §6 "Merge policy", "Base
- * branch", "Tag and GitHub release", "Checks before a merge"): lines under the meta row.
+ * The project's settings (ARCHITECTURE §6 "Project settings popover"): a gear button at the end of the meta line that
+ * discloses the merge policy, base branch, release tag and failed checks rows ("Merge policy", "Base branch", "Tag and
+ * GitHub release", "Checks before a merge"). Up to 1180px the popover hangs from the gear; below, where the meta line
+ * spans the header, it is positioned against the meta line (see the media query).
  */
+.ph-settings {
+  position: relative;
+  display: inline-flex;
+}
+.ph-settings-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -6px 0;
+  padding: 0;
+}
+.ph-settings-icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ph-settings-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 20;
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100vh - var(--topbar-h) - 120px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  box-shadow: 0 20px 50px -10px rgba(0, 0, 0, 0.7);
+  font: 400 1rem/1.5 var(--font-ui);
+  white-space: normal;
+  color: var(--text-2);
+  text-align: left;
+}
 .ph-policy,
 .ph-base,
 .ph-release-tag,
@@ -1509,7 +1552,6 @@ html.app-locked #root {
   flex-wrap: wrap;
   gap: 6px 12px;
   align-items: center;
-  margin-top: 8px;
   font-size: 0.82rem;
   color: var(--text-2);
 }
@@ -1524,11 +1566,6 @@ html.app-locked #root {
 .ph-release-tag .btn,
 .ph-rerun-checks .btn {
   padding-block: 0;
-}
-.ph-policy + .ph-base,
-.ph-base + .ph-release-tag,
-.ph-release-tag + .ph-rerun-checks {
-  margin-top: 4px;
 }
 .project-tabs {
   display: none;
@@ -3357,6 +3394,15 @@ html.app-locked #root {
   }
   .ph-meta {
     grid-column: 1 / -1;
+    position: relative;
+  }
+  .ph-settings {
+    position: static;
+  }
+  .ph-settings-pop {
+    left: 0;
+    right: auto;
+    width: min(460px, 100%);
   }
   .stage-detail {
     grid-template-columns: 1fr;
