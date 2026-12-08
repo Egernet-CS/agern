@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { TOKEN_HELP_PATH } from '../../lib/githubTokenHelp';
 import { checkStateWords } from '../../lib/releaseGate';
 import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunCheckItem, RunStatus, SessionKind, SessionStatus } from '../../api/types';
 
@@ -230,6 +231,21 @@ export function Notice({ tone = 'info', title, children, action }: { tone?: 'inf
       {action && <div className="notice-action">{action}</div>}
     </div>
   );
+}
+
+/**
+ * A link to the GitHub token help page (`/help/github-token`), optionally to one section. [newTab] opens it in a new
+ * tab, e.g. from a dialog whose form must not be lost.
+ */
+export function TokenHelpLink({ anchor, children, newTab }: { anchor?: string | null; children: ReactNode; newTab?: boolean }) {
+  const to = anchor ? `${TOKEN_HELP_PATH}#${anchor}` : TOKEN_HELP_PATH;
+  if (newTab)
+    return (
+      <a href={to} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    );
+  return <Link to={to}>{children}</Link>;
 }
 
 export function Loading({ label = 'Loading' }: { label?: string }) {

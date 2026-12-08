@@ -3630,6 +3630,92 @@ html.app-locked #root {
   margin: -4px 0 14px;
 }
 
+/* ------------------------------------------------------------------ GitHub token help (/help/github-token) */
+.token-help .th-section {
+  padding: 18px 22px 20px;
+  margin-bottom: 16px;
+  /* the top bar is sticky: a deep link must not hide the heading under it */
+  scroll-margin-top: calc(var(--topbar-h) + 16px);
+  overflow-wrap: anywhere;
+}
+.token-help .th-section h2 {
+  font-size: 1.15rem;
+}
+.token-help .th-section h3 {
+  font-size: 1rem;
+  margin-bottom: 6px;
+}
+.token-help .th-section p,
+.token-help .th-req dd {
+  color: var(--text-2);
+  font-size: 0.92rem;
+}
+.th-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.th-coverage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.th-badge {
+  text-transform: none;
+  white-space: normal;
+  font-family: var(--font-ui);
+  font-size: 0.8rem;
+  line-height: 1.3;
+}
+.th-badge--warn {
+  color: var(--amber);
+  border-color: rgba(255, 177, 74, 0.45);
+  background: var(--amber-wash);
+}
+.th-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px 24px;
+  margin: 8px 0 4px;
+}
+.th-req {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 10px 0 0;
+}
+.th-req dt {
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: var(--text);
+}
+.th-req dd {
+  margin: 0;
+  min-width: 0;
+}
+.token-help code {
+  overflow-wrap: anywhere;
+}
+.token-help-link {
+  margin: 6px 0 0;
+}
+@media (max-width: 560px) {
+  .th-req {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .th-req dd + dt {
+    margin-top: 8px;
+  }
+  .th-coverage {
+    align-items: flex-start;
+  }
+}
+
 /* ------------------------------------------------------------------ personal models & cost (settings) */
 .pref-presets {
   align-items: center;

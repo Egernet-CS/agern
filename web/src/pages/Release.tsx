@@ -5,7 +5,8 @@ import { Inline } from '../components/chat/Markdown';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
-import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill } from '../components/ui/ui';
+import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill, TokenHelpLink } from '../components/ui/ui';
+import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { useAsync } from '../lib/async';
 import { releaseCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
@@ -418,11 +419,19 @@ export function ReleasePage() {
         </p>
       )}
       {/* The notice is shown once: the page's own error is left out when it says the same. */}
-      {err && !((ready || released) && err === release.notice) && <p className="form-error" role="alert">{err}</p>}
+      {err && !((ready || released) && err === release.notice) && (
+        <>
+          <p className="form-error" role="alert">{err}</p>
+          <ReleaseTokenHelp text={err} />
+        </>
+      )}
       {(ready || released) && release.notice && (
-        <p className="form-error release-notice" role="alert">
-          {release.notice}
-        </p>
+        <>
+          <p className="form-error release-notice" role="alert">
+            {release.notice}
+          </p>
+          <ReleaseTokenHelp text={release.notice} />
+        </>
       )}
 
       {released && <ReleaseTagProblem release={release} isOwner={isOwner} onUpdated={(r) => noteReleases([r])} />}
@@ -1765,5 +1774,16 @@ function ScheduleDialog({
         </div>
       </form>
     </Dialog>
+  );
+}
+
+/** After a notice or error that says the checks could not be read: a link to what the token needs for them. */
+function ReleaseTokenHelp({ text }: { text: string }) {
+  const anchor = tokenHelpAnchor({ message: text });
+  if (anchor !== 'checks') return null;
+  return (
+    <p className="small token-help-link">
+      <TokenHelpLink anchor={anchor}>Token permissions for this</TokenHelpLink>
+    </p>
   );
 }
