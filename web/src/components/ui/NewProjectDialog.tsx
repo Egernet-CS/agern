@@ -3,7 +3,8 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type NewProjectOptions, type Project, type RepoVisibility } from '../../api';
 import { useMe } from '../../lib/auth';
 import { repoNameError } from '../../lib/repoName';
-import { Dialog, ErrorBox, Loading, Notice } from './ui';
+import { tokenHelpAnchor } from '../../lib/githubTokenHelp';
+import { Dialog, ErrorBox, Loading, Notice, TokenHelpLink } from './ui';
 
 const VISIBILITY_HINT: Record<RepoVisibility, (org: string) => string> = {
   private: (org) => `Only people with access in ${org} can see it.`,
@@ -37,7 +38,7 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
   const [license, setLicense] = useState('');
   const [takenLocally, setTakenLocally] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  const [err, setErr] = useState<{ message: string; code: string | null } | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
   // Every open starts afresh: a new form and freshly loaded options.
@@ -76,6 +77,7 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
 
   const org = options?.org ?? 'the organization';
   const cannotCreate = !tokenCanCreate(me.githubTokenScopes);
+  const errAnchor = err ? tokenHelpAnchor({ code: err.code }) : null;
   const nameError = repoNameError(name, [...(options?.existingNames ?? []), ...takenLocally], org);
   const visibilities = (options?.visibilities ?? ['private', 'public']).filter((v) => v !== 'internal' || !template);
   const emptyRepo = !template && !readme && !gitignore && !license;
@@ -106,8 +108,8 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
       onCreated(p);
     } catch (e2) {
       setBusy(false);
-      setErr((e2 as Error).message);
       const code = e2 instanceof ApiError ? e2.code : null;
+      setErr({ message: (e2 as Error).message, code });
       if (code === 'repo_name_taken') setTakenLocally((l) => [...l, name]);
       if (code === 'repo_name_taken' || code === 'invalid_repo_name') nameRef.current?.focus();
     }
@@ -121,7 +123,10 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
         <form className="form" onSubmit={submit} noValidate>
           {cannotCreate && (
             <Notice tone="warn" title="Your GitHub token lacks the repo scope">
-              Creating a repository needs a token with the <code>repo</code> scope. <Link to="/settings#github">Replace it in Settings</Link>.
+              Creating a repository needs a token with the <code>repo</code> scope. <Link to="/settings#github">Replace it in Settings</Link>.{' '}
+              <TokenHelpLink anchor="new-project" newTab>
+                Which token permissions does this need?
+              </TokenHelpLink>
             </Notice>
           )}
           <div className="field">
@@ -228,9 +233,16 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
             </>
           )}
           {err && (
-            <p className="form-error" role="alert">
-              {err}
-            </p>
+            <div role="alert">
+              <p className="form-error">{err.message}</p>
+              {errAnchor && (
+                <p className="small token-help-link">
+                  <TokenHelpLink anchor={errAnchor} newTab>
+                    Which token permissions does this need?
+                  </TokenHelpLink>
+                </p>
+              )}
+            </div>
           )}
           <div className="dialog-actions">
             <button type="button" className="btn btn--ghost" onClick={close} disabled={busy}>

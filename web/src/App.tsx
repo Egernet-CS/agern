@@ -11,6 +11,7 @@ import { FeedProvider, useFeed, useLiveSessions } from './lib/realtime';
 import { AdminPage } from './pages/Admin';
 import { AgentsPage } from './pages/Agents';
 import { GitHubStatusPage } from './pages/GitHubStatus';
+import { GitHubTokenHelpPage } from './pages/GitHubTokenHelp';
 import { LoginPage } from './pages/Login';
 import { ProjectPage } from './pages/Project';
 import { ProjectsPage } from './pages/Projects';
@@ -42,6 +43,7 @@ export function App() {
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/admin" element={<AdminPage />} />
               <Route path="/github-status" element={<GitHubStatusPage />} />
+              <Route path="/help/github-token" element={<GitHubTokenHelpPage />} />
               <Route path="*" element={<NotFound />} />
             </Route>
           </Route>

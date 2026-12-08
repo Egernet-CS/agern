@@ -606,6 +606,7 @@ class ReleaseMerger(
                 ).let { s -> methodBlocker(s.rules)?.let { s.copy(ruleBlockers = s.ruleBlockers + it) } ?: s }
             }
         } catch (e: GitHubException) {
+            // The web app matches these words to link its GitHub token help (web/src/lib/githubTokenHelp.ts).
             ChecksSummary(ReleaseChecksState.UNKNOWN, "Could not read the checks: ${e.message}".take(500))
         }
         val settled = seen.plusSeconds(checksSettleSeconds)

@@ -4169,6 +4169,7 @@ class Orchestrator(
                     runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
                     needsHuman(
                         run, owner,
+                        // The web app matches these words to link its GitHub token help (web/src/lib/githubTokenHelp.ts).
                         "Could not read the checks of ${prRef(run, pr)}: ${ev.refusal}. The run owner's GitHub token needs read " +
                             "access to commit statuses and Actions (fine-grained token: the repository permissions " +
                             "\"Commit statuses\" and \"Actions\", read-only; classic token: the `repo` scope).",
@@ -4404,6 +4405,7 @@ class Orchestrator(
                 refusal = refusal ?: MergeRefusal.clean(e.message ?: Transient.describe(e))
             }
         }
+        // The web app matches these words to link its GitHub token help (web/src/lib/githubTokenHelp.ts).
         if (done.isEmpty()) return RerunDecision(false, "Agern could not re-run them (${mdText((refusal ?: "unknown error").take(200))}). ")
         runs.addCheckRerun(
             run.id,

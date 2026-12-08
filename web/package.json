@@ -12,6 +12,7 @@
     "test": "node --test 'src/**/*.test.ts'",
     "preview": "vite preview",
     "shots": "node scripts/screenshots.mjs",
+    "docs:github-token": "node scripts/github-token-doc.mjs",
     "e2e": "playwright test",
     "e2e:server": "node e2e/server.mjs"
   },
