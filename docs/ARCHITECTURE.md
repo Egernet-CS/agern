@@ -15,7 +15,8 @@ artwork (`art/`). Change it first, then the code.
 server/              Kotlin + Ktor backend (Gradle, JDK 17)
 web/                 React + TypeScript + Vite frontend
 art/                 Blender scripts and source renders
-docs/                This document
+docs/                This document; GITHUB-TOKEN.md (what each feature needs from the GitHub token,
+                     generated from web/src/lib/githubTokenHelp.ts) and the other guides
 docker-compose.dev.yml   PostgreSQL for local development and tests only
 ```
 
@@ -1748,7 +1749,8 @@ alike. Decided by these rules alone, never by an agent.
    - **`unknown`**: a read GitHub refused (401/403/404) is `needs_human` at once (`failureKind` `checks`): "Could not
      read the checks of <ref>: <message>. The run owner's GitHub token needs read access to commit statuses and
      Actions (fine-grained token: the repository permissions "Commit statuses" and "Actions", read-only; classic
-     token: the `repo` scope)." — whichever read was refused. Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
+     token: the `repo` scope)." — whichever read was refused. The run page links this text to the GitHub token help
+     page (`/help/github-token#checks`, §10); the comment on GitHub has no such link. Other read errors (5xx, I/O, also of the pull request) are waited through like `pending`.
 5. **Time limit.** After `FACTORY_RUN_CHECKS_WAIT_MINUTES` (default 60) in `waiting_for_checks`, counted from the first
    transition into it of this merge attempt (a head move does not restart it), the run goes to `needs_human`
    (`failureKind` `checks`, `failedStep` `merge`): "Checks on `<sha7>` of <ref> did not finish within <n> minutes
@@ -1775,7 +1777,7 @@ waits in `waiting_for_checks` as usual (deadline, Merge anyway, restart). No com
 re-run a read that still says `failed` keeps waiting (GitHub may report the old conclusion for a moment); after that a
 `failed` read is `needs_human` with "Agern re-ran … once on this commit; the checks failed again.". A refused request
 (e.g. a fine-grained token without **Actions: read and write**, which reading jobs and logs and re-running need) falls
-back to `needs_human` with "Agern could not re-run them (…)". Job logs are fetched by following GitHub's redirect by
+back to `needs_human` with "Agern could not re-run them (…)" (the run page links it to `/help/github-token#rerun-checks`, §10). Job logs are fetched by following GitHub's redirect by
 hand, without the token, `https://` only, at most 20 MiB read and 30 s, and are only matched in memory. A new head
 commit may be re-run once of its own; a run keeps its newest 20 re-runs. A false positive costs one extra attempt.
 
@@ -3515,6 +3517,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     release pull request (<detail>). Release `<name>` is set to release automatically, so Agern will not merge it while
     a check fails. …". Checks that cannot be read (e.g. a fine-grained token without the Commit statuses or Actions read
     permission): notice "Could not read the checks: … It is not released automatically until they can be read."
+    (the release page links it to `/help/github-token#checks`, §10)
   - *GitHub refuses the automatic merge* (branch protection, a required review, the head moved): the release stays
     `ready` with the approval's notice, the pull request gets one comment "**Agern:** merging release `<name>`
     automatically failed: … Agern will not try again for this commit; …" (none for a conflict, which has its own), and
@@ -4855,7 +4858,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `PUT /api/me/claude-credential` | `{ kind, value }` → `User` | clears the caller's recorded limit windows (spend is kept) and sends them a `usage` frame |
 | `DELETE /api/me/claude-credential` | → `User` | same: clears the limit windows, keeps the spend, sends a `usage` frame |
 | `GET /api/me/usage` | → `ClaudeUsage` | the caller's own Claude usage (§5 "Claude usage"); there is no way to read another user's, also not for admins |
-| `PUT /api/me/github-token` | `{ token }` → `User` | 422 if GitHub rejects it. `GET /user` succeeds with any scope, so the token's kind and (classic) scopes are recorded and shown; Settings warns when a classic token lacks `repo` (public repositories only, no push) and explains the grants a fine-grained token needs |
+| `PUT /api/me/github-token` | `{ token }` → `User` | 422 if GitHub rejects it. `GET /user` succeeds with any scope, so the token's kind and (classic) scopes are recorded and shown; Settings warns when a classic token lacks `repo` (public repositories only, no push) and explains the grants a fine-grained token needs; its intro and both warnings link to `/help/github-token` (§10) |
 | `DELETE /api/me/github-token` | → `User` | |
 | `PUT /api/me/image-provider` | `{ provider, model, apiKey }` → `User` | §6 "Generated images". 400 unknown provider or bad model name; 409 `codex_login_required` (a `device_login` provider), 409 `image_provider_unavailable_here`; 422 `image_key_invalid` (malformed, or rejected by the provider), 422 `image_model_unknown`, 429 `too_many_attempts` (5 rejected keys per 15 minutes), 502 `image_provider_unavailable`; nothing is stored on any error. The key is never returned |
 | `DELETE /api/me/image-provider` | → `User` | idempotent; images stay; cancels a pending Codex login |
@@ -5142,6 +5145,8 @@ they may create repositories. GitHub's refusals are mapped (`repoCreateFailure`)
 | 401 | 422 `github_token_invalid` |
 | ≥ 500, a 403/429 about the rate limit, anything else | 502 `github_error` |
 | network error or timeout | 502 `github_unreachable` |
+
+The dialog links `github_scope_missing` and `repo_create_forbidden` to `/help/github-token#new-project` (§10).
 
 On success the caller's visibility cache knows the repository at once (`Access.forgetRepo`, then `remember`), a
 `project` feed frame announces it, and an audit row `project_created` (`<org>/<name> (<visibility>[, from template
@@ -5549,7 +5554,7 @@ Routes: `/login`, `/` (projects), `/p/:repo` (issues · CLI chat · agents), `/p
 deploy targets, key and approval, below), `/p/:repo/sandbox-vm` (the project's sandbox VM, its approval, key
 and lease, below), `/p/:repo/files` (the project's files, below), `/agents` (everything running), `/settings` (own credentials, and "Models & cost": the user's own model per
 role and fix rounds, with presets — *Default* clears every choice, *Economy* picks Sonnet for chat and spec,
-Haiku for the four reviewers and one fix round), `/admin` ("Factory settings": the default models and the
+Haiku for the four reviewers and one fix round), `/help/github-token` (what the GitHub token needs, below), `/admin` ("Factory settings": the default models and the
 default and maximum fix rounds; installing software stays admin-only). The admin page starts with the "Upgrades"
 card (`GET /api/admin/upgrade`, polled every 30 s, no buttons): the running version; the available version and what
 it waits for, an install in progress, "Up to date" with the last check, or — no fresh check — that automatic upgrades
@@ -5574,6 +5579,25 @@ error is shown inline (`role="alert"`) and the input kept; for `repo_name_taken`
 to Name (a taken name is remembered so the field shows it). On success the project is prepended to the list and the
 browser goes to `/p/<name>`. `project` feed frames prepend projects others create (unless listed already); the hero's
 project count follows.
+
+**GitHub token help.** `/help/github-token` (every logged-in user, with or without a token; no top-nav item) lists,
+feature by feature, what the GitHub token needs: one line each for the classic scopes, the fine-grained repository and
+organization permissions (access "read" or "read & write") and what the user sees when they are missing, after a
+"Your token" notice and a summary of the token that does everything (`#summary`, with links to GitHub's token creation
+pages). The content has one source, `web/src/lib/githubTokenHelp.ts`; `docs/GITHUB-TOKEN.md` is generated from it
+(`npm run docs:github-token`) and a unit test fails when it differs. Section ids (stable, links depend on them):
+`projects`, `chat`, `runs`, `workflows`, `checks`, `rerun-checks`, `releases`, `new-project`; a hash scrolls its section
+into view. For a classic token each section has a badge from `featureCoverage` over `githubTokenScopes`: "Your token
+covers this" (plus a muted "Recommended: add `read:org`"), "Public repositories only: add `repo`" (`public_repo`
+without `repo`; `projects` whenever `repo` is missing) or "Not covered: add …"; `repo` implies `public_repo` and the
+other `repo:*` scopes, `admin:org` ⇒ `write:org` ⇒ `read:org`, `workflow` is implied by nothing. Fine-grained or
+unknown tokens get no badges and a note that Agern cannot read their grants. Linked from Settings › GitHub (intro,
+the missing-`repo` warning → `#projects`, the fine-grained paragraph → `#summary`), the Projects page's `.token-hint`
+(`#projects`), the New project dialog (`github_scope_missing`, `repo_create_forbidden` and its missing-scope notice →
+`#new-project`, in a new tab), a `needs_human` run whose error says "Could not read the checks" (`#checks`) or "could
+not re-run them" (`#rerun-checks`), and a release notice or error saying "Could not read the checks" (`#checks`). The
+mapping is `tokenHelpAnchor` (codes, then message words); server texts are unchanged because they are also posted on
+GitHub.
 
 **GitHub status.** `/github-status` (every logged-in user; user-menu item "GitHub status" between "Credentials &
 security" and "Sign out", suffixed " — degraded" / " — down" while GitHub is not working) shows, polled every 60 s

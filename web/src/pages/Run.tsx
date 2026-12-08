@@ -19,7 +19,8 @@ import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
-import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
+import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, TokenHelpLink, Verdict } from '../components/ui/ui';
+import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { checkStateWords } from '../lib/releaseGate';
 import { detailText, needsHumanChecks, rerunSentence, sha7 } from '../lib/checksRerun';
 import { useAsync } from '../lib/async';
@@ -143,6 +144,8 @@ export function RunPage() {
   const blockers = structured?.blockers ?? [];
   const openBlockerList = blockers.filter((b) => b.state === 'open');
   // Its reason line duplicates the panel's headline; any other text (follow-up reviews, a failed merge) stays visible.
+  // A needs-human text about the token's permissions links to the help page (the same text is posted on GitHub).
+  const tokenAnchor = run.status === 'needs_human' ? tokenHelpAnchor({ message: run.error }) : null;
   const errorIsHeadline = structured !== null && run.error === `The approver escalated: ${structured.headline}`;
   const advisor = run.conversation.sessionId ? sessionMap.get(run.conversation.sessionId) : undefined;
   const advisorWorking = advisor?.status === 'starting' || advisor?.status === 'running';
@@ -433,6 +436,11 @@ export function RunPage() {
         <div className="run-error" role="alert">
           <Markdown text={`**${run.status === 'needs_human' ? 'Needs a human:' : 'Error:'}** ${run.error}`} />
         </div>
+      )}
+      {run.error && !errorIsHeadline && tokenAnchor && (
+        <p className="small token-help-link">
+          <TokenHelpLink anchor={tokenAnchor}>Token permissions for this</TokenHelpLink>
+        </p>
       )}
       {structured && (
         <EscalationPanel
