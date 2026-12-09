@@ -234,6 +234,7 @@ class ReleasePullsTest {
         assertTrue(item.pull)
         assertEquals("Drafty", item.title)
         assertTrue(get(r.id).toDto().pulls.single { it.number == draft }.ordered)
+        assertTrue(get(r.id).toDto().issues.single { it.number == draft }.pull)
         assertTrue(FactoryService.assignReply("a1", out).contains("added PR #$draft (now 2 items)"), FactoryService.assignReply("a1", out))
         // Already in it: nothing changes.
         assertTrue(addPulls(r.id, draft).added.isEmpty())

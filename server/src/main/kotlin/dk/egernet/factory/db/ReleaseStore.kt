@@ -334,7 +334,7 @@ data class ReleaseRecord(
                 it.number, it.title, it.kind, it.state, it.runId?.toString(), it.note, it.prNumber, it.prUrl, it.retryMode, it.targetRepo, it.targetDir,
                 waiting = it.runWait?.takeIf { _ -> it.state == ReleaseIssueState.RUNNING && it.runStatus in WAITABLE_STATUSES }?.toDto(),
                 updateAvailable = it.updateAvailable, updateRounds = it.updateRounds, maxUpdateRounds = it.maxUpdateRounds,
-                updateSummary = it.updateSummary, openBlockers = it.openBlockers, screenshots = it.screenshots,
+                updateSummary = it.updateSummary, openBlockers = it.openBlockers, screenshots = it.screenshots, pull = it.pull,
             )
         },
         owner = if (ownerId != null && ownerUsername != null) OwnerDto(ownerUsername, ownerDisplayName ?: ownerUsername) else null,
