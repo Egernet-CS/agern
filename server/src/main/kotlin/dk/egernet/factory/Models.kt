@@ -277,6 +277,32 @@ data class ReleaseIssueDto(
     val openBlockers: Int? = null,
     /** How many screenshots the linked run's reviewers attached; the release page links to them (docs/ARCHITECTURE.md §10). */
     val screenshots: Int = 0,
+    /**
+     * An external pull request in the order (docs/ARCHITECTURE.md §6 "External pull requests"): [number] and [title] are
+     * the pull request's, and [runId] is its latest review run of the release.
+     */
+    val pull: Boolean = false,
+)
+
+/** The checks of an external pull request's head commit: [state] `passed`, `failed`, `pending`, `none` or `unknown`. */
+@Serializable data class ReleasePullChecksDto(val state: String, val detail: String? = null)
+
+/** The newest review run of an external pull request (release-linked or not), with its run status. */
+@Serializable data class ReleasePullReviewDto(val runId: String, val status: String)
+
+/**
+ * A pull request against a release's branch that Agern did not open (docs/ARCHITECTURE.md §6 "External pull requests").
+ * Title, author, head ref and check detail are untrusted text from GitHub. [url] is null unless `https://`. [headRepo]:
+ * the fork's `owner/name`, null for the same repository or a deleted fork. [state]: `open`, `merged` or `closed`.
+ * [ordered]: an item of this release's order. [reviewBlocked]: why "Review" cannot start a review run now (null when it
+ * can, or the pull request is not open).
+ */
+@Serializable
+data class ReleasePullDto(
+    val repo: String, val number: Int, val title: String, val url: String?, val author: String, val headRef: String,
+    val fork: Boolean, val headRepo: String?, val draft: Boolean, val state: String,
+    val checks: ReleasePullChecksDto? = null, val review: ReleasePullReviewDto? = null,
+    val ordered: Boolean = false, val reviewBlocked: String? = null,
 )
 
 /**
@@ -425,6 +451,11 @@ data class ReleaseDto(
     val githubRelease: ReleaseGitHubReleaseDto? = null,
     /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
     val plannedTag: String? = null,
+    /**
+     * The pull requests against [branch] that Agern did not open, in every repository of the release (docs/ARCHITECTURE.md
+     * §6 "External pull requests"): open ones by ascending number, then at most 50 merged and closed ones, newest first.
+     */
+    val pulls: List<ReleasePullDto> = emptyList(),
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -441,6 +472,7 @@ data class ReleaseDto(
                 if (it.repo !in hidden) it else it.copy(accessible = false, prNumber = null, prUrl = null, checks = null, mergeCommit = null)
             },
             issues = issues.map { if (it.targetRepo in hidden) it.copy(prNumber = null, prUrl = null) else it },
+            pulls = pulls.filter { it.repo !in hidden },
             gate = gate?.let { g -> if (names(g.reason)) g.copy(reason = "Checks have not passed in a repository you cannot read.") else g },
             history = history.map { if (names(it.text)) it.copy(text = "(about a repository you cannot read)") else it },
         )

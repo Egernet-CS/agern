@@ -50,6 +50,36 @@ data class ReleaseIssueRecord(
     val openBlockers: Int? = null,
     /** How many screenshots [runId]'s reviewers attached (docs/ARCHITECTURE.md §6 "Screenshots"). */
     val screenshots: Int = 0,
+    /**
+     * A pull request someone opened on GitHub against the release branch, ordered like an issue (docs/ARCHITECTURE.md §6
+     * "External pull requests"): [number] is the pull request's, [title] its title, and its run is a review run.
+     */
+    val pull: Boolean = false,
+)
+
+/**
+ * An external pull request against a release's branch as Agern last saw it (`release_pulls`, docs/ARCHITECTURE.md §6
+ * "External pull requests"). Title, author, head ref and check detail are untrusted text from GitHub. [reviewRunId] and
+ * [reviewStatus]: the newest review run of the pull request (release-linked or not), read live; null for none.
+ */
+data class ReleasePullRecord(
+    val repo: String, val number: Int, val title: String, val url: String, val author: String, val headRef: String,
+    val headSha: String?, val headRepo: String?, val fork: Boolean, val draft: Boolean, val state: String,
+    val checksState: String? = null, val checksDetail: String? = null, val checksSha: String? = null, val checksAt: Instant? = null,
+    val firstSeenAt: Instant? = null, val reviewRunId: UUID? = null, val reviewStatus: String? = null,
+) {
+    val open: Boolean get() = state == ReleasePullState.OPEN
+}
+
+/** [ReleasePullRecord.state]. */
+object ReleasePullState {
+    const val OPEN = "open"; const val MERGED = "merged"; const val CLOSED = "closed"
+}
+
+/** What one listing (or read) of an external pull request says, to be stored with [ReleaseStore.upsertPull]. */
+data class PullSeen(
+    val repo: String, val number: Int, val title: String, val url: String, val author: String, val headRef: String,
+    val headSha: String?, val headRepo: String?, val fork: Boolean, val draft: Boolean, val state: String,
 )
 
 /**
@@ -90,6 +120,9 @@ private fun decodeInfo(json: String?): ReleaseChecksInfo? =
 private fun checksDto(state: String, detail: String?, sha: String?, info: ReleaseChecksInfo?) = ReleaseChecksDto(
     state, detail, sha, passed = info?.passed ?: 0, total = info?.total ?: 0, items = info?.items.orEmpty(), ruleBlockers = info?.ruleBlockers.orEmpty(),
 )
+
+/** How many merged and closed external pull requests a release shows at most. */
+private const val MAX_DONE_PULLS = 50
 
 data class ReleaseRecord(
     val id: UUID, val repo: String, val name: String, val description: String, val status: String,
@@ -143,6 +176,11 @@ data class ReleaseRecord(
     /** The GitHub release for the tag: mode `agern` or `workflow`; state, page and failure for `agern`. */
     val githubReleaseMode: String? = null, val githubReleaseState: String? = null,
     val githubReleaseUrl: String? = null, val githubReleaseDetail: String? = null,
+    /**
+     * The external pull requests against the release branch (docs/ARCHITECTURE.md §6 "External pull requests"), as
+     * stored; in no particular order ([toDto] sorts them).
+     */
+    val pulls: List<ReleasePullRecord> = emptyList(),
 ) {
     val automatic: Boolean get() = mode == ReleaseMode.AUTOMATIC
 
@@ -160,8 +198,9 @@ data class ReleaseRecord(
         }
 
     /**
-     * Whether the project repository gets a release pull request: a merged issue was built in it, or a touched member
-     * is a submodule (its pointer must move). Always true for a release that is not multi-repository.
+     * Whether the project repository gets a release pull request: a merged issue was built in it (a merged pull item
+     * counts as the project repository's), or a touched member is a submodule (its pointer must move). Always true for a
+     * release that is not multi-repository.
      */
     val projectTouched: Boolean
         get() = !multiRepo || merged.any { it.targetRepo == null } || touchedRepos.any { it.submodule }
@@ -339,7 +378,42 @@ data class ReleaseRecord(
         githubRelease = if (tagName != null && tagState != null && githubReleaseMode != null) {
             ReleaseGitHubReleaseDto(githubReleaseMode, githubReleaseState, githubReleaseUrl, githubReleaseDetail)
         } else null,
+        pulls = pullsDto(),
     )
+
+    /** The open external pull requests that are not items of the order (a warning when the release is ready). */
+    val unorderedOpenPulls: List<ReleasePullRecord>
+        get() = pulls.filter { p -> p.open && !ordered(p) }.sortedBy { it.number }
+
+    /** Whether [p] is an item of this release's order (only pull requests of the project repository can be). */
+    fun ordered(p: ReleasePullRecord): Boolean = p.repo == repo && issues.any { it.pull && it.number == p.number }
+
+    /** [ReleaseDto.pulls]: open ones by ascending number, then at most 50 merged and closed ones by descending number. */
+    private fun pullsDto(): List<dk.egernet.factory.ReleasePullDto> {
+        val open = pulls.filter { it.open }.sortedWith(compareBy({ it.number }, { it.repo }))
+        val done = pulls.filter { !it.open }.sortedWith(compareByDescending<ReleasePullRecord> { it.number }.thenBy { it.repo }).take(MAX_DONE_PULLS)
+        return (open + done).map { p ->
+            val member = p.repo != repo
+            val review = if (member || p.reviewRunId == null || p.reviewStatus == null) null
+                else dk.egernet.factory.ReleasePullReviewDto(p.reviewRunId.toString(), p.reviewStatus)
+            dk.egernet.factory.ReleasePullDto(
+                repo = p.repo, number = p.number, title = p.title, url = p.url.takeIf { it.startsWith("https://") }, author = p.author,
+                headRef = p.headRef, fork = p.fork, headRepo = p.headRepo.takeIf { p.fork }, draft = p.draft, state = p.state,
+                checks = p.checksState?.let { dk.egernet.factory.ReleasePullChecksDto(it, p.checksDetail) },
+                review = review, ordered = ordered(p), reviewBlocked = reviewBlocked(p, member),
+            )
+        }
+    }
+
+    /** Why "Review" cannot start a review run of open pull request [p] now; null when it can, or when it is not open. */
+    private fun reviewBlocked(p: ReleasePullRecord, member: Boolean): String? = when {
+        !p.open -> null
+        member -> "Review runs for pull requests of member repositories are not supported yet."
+        p.fork -> "Review runs for pull requests from forks are not supported yet."
+        p.draft -> "This pull request is a draft. Mark it ready for review on GitHub first."
+        p.reviewStatus in RunStatus.ACTIVE -> "A review run of this pull request is active."
+        else -> null
+    }
 
     /** [ReleaseDto.tag]; its URL needs the organization and GitHub's address, which the API adds (`Api.kt` `withPolicy`). */
     private fun tagDto(): ReleaseTagDto? {
@@ -396,11 +470,14 @@ fun releaseForbidden(ownerUsername: String?, adminAllowed: Boolean) = forbidden(
 /** 409 `release_not_editable` for any change to a released release. */
 fun releasedNotEditable(name: String) = conflict("Release \"$name\" is released and kept as history.", "release_not_editable")
 
-/** The issue of a release that a run builds. */
-data class ReleaseIssueRef(val releaseId: UUID, val number: Int, val state: String, val runId: UUID?)
+/** The issue of a release that a run builds; [pull]: a pull item, built by a review run. */
+data class ReleaseIssueRef(val releaseId: UUID, val number: Int, val state: String, val runId: UUID?, val pull: Boolean = false)
 
-/** An issue to put into a release, with the title and kind it has at that moment. */
-data class IssueToAssign(val number: Int, val title: String, val kind: String)
+/**
+ * An issue to put into a release, with the title and kind it has at that moment; [pull]: an external pull request
+ * (docs/ARCHITECTURE.md §6 "External pull requests"), kind `task`.
+ */
+data class IssueToAssign(val number: Int, val title: String, val kind: String, val pull: Boolean = false)
 
 /**
  * Releases and their planned issues (docs/ARCHITECTURE.md §6 "Releases"). An issue is in at most one release per repo
@@ -490,12 +567,13 @@ class ReleaseStore(private val db: Db) {
         openBlockers = rs.getString("run_escalation")?.takeIf { rs.getString("run_status") == RunStatus.NEEDS_HUMAN }
             ?.let { decodeEscalation(it) }?.takeIf { it.blockers.isNotEmpty() }?.openCount,
         screenshots = rs.getInt("run_screenshots"),
+        pull = rs.getBoolean("pull"),
     )
 
     private fun issuesOf(ids: List<UUID>): Map<UUID, List<ReleaseIssueRecord>> {
         if (ids.isEmpty()) return emptyMap()
         val rows = db.query(
-            "SELECT ri.release_id, ri.issue_number, ri.issue_title, ri.issue_kind, ri.state, ri.run_id, ri.note, ri.retry_mode, ru.pr_number, ru.pr_url, " +
+            "SELECT ri.release_id, ri.issue_number, ri.issue_title, ri.issue_kind, ri.state, ri.run_id, ri.note, ri.retry_mode, ri.pull, ru.pr_number, ru.pr_url, " +
                 "ru.target_repo, ru.target_dir, ru.status AS run_status, ru.wait_reason, ru.wait_since, ru.wait_next_at, ru.wait_attempts, ru.wait_detail, " +
                 "ru.failure_kind AS run_failure_kind, ru.branch AS run_branch, COALESCE(ru.update_rounds, 0) AS run_update_rounds, " +
                 "COALESCE(ru.max_update_rounds, 0) AS run_max_update_rounds, ru.escalation::text AS run_escalation, " +
@@ -521,8 +599,107 @@ class ReleaseStore(private val db: Db) {
         val issues = issuesOf(list.map { it.id })
         val repos = reposOf(list.map { it.id })
         val syncs = runs.latestSyncs(list.map { it.id })
-        return list.map { it.copy(issues = issues[it.id] ?: emptyList(), repos = repos[it.id] ?: emptyList(), sync = syncs[it.id]) }
+        val pulls = pullsOf(list.map { it.id })
+        return list.map {
+            it.copy(issues = issues[it.id] ?: emptyList(), repos = repos[it.id] ?: emptyList(), sync = syncs[it.id], pulls = pulls[it.id] ?: emptyList())
+        }
     }
+
+    private fun mapPull(rs: ResultSet) = ReleasePullRecord(
+        rs.getString("repo"), rs.getInt("pr_number"), rs.getString("title"), rs.getString("url"), rs.getString("author"),
+        rs.getString("head_ref"), rs.getString("head_sha"), rs.getString("head_repo"), rs.getBoolean("fork"), rs.getBoolean("draft"),
+        rs.getString("state"), rs.getString("checks_state"), rs.getString("checks_detail"), rs.getString("checks_sha"),
+        rs.instantOrNull("checks_at"), rs.instantOrNull("first_seen_at"),
+    )
+
+    /**
+     * The stored external pull requests of [ids], each with the newest review run of that pull request (one query for the
+     * rows, one for the runs; review runs exist only for pull requests of a project repository).
+     */
+    private fun pullsOf(ids: List<UUID>): Map<UUID, List<ReleasePullRecord>> {
+        if (ids.isEmpty()) return emptyMap()
+        val rows = db.query(
+            "SELECT * FROM release_pulls WHERE release_id IN (" + ids.joinToString(",") { "?" } + ")", *ids.toTypedArray(),
+        ) { it.uuid("release_id") to mapPull(it) }
+        if (rows.isEmpty()) return emptyMap()
+        val keys = rows.map { it.second.repo to it.second.number }.distinct()
+        val latest = db.query(
+            "SELECT DISTINCT ON (repo, pr_number) id, repo, pr_number, status FROM runs WHERE kind = 'review' AND target_repo IS NULL " +
+                "AND (repo, pr_number) IN (" + keys.joinToString(",") { "(?, ?)" } + ") ORDER BY repo, pr_number, created_at DESC",
+            *keys.flatMap { listOf(it.first, it.second) }.toTypedArray(),
+        ) { (it.getString("repo") to it.getInt("pr_number")) to (it.uuid("id") to it.getString("status")) }.toMap()
+        return rows.map { (rid, p) ->
+            rid to (latest[p.repo to p.number]?.let { (id, st) -> p.copy(reviewRunId = id, reviewStatus = st) } ?: p)
+        }.groupBy({ it.first }, { it.second })
+    }
+
+    // ------------------------------------------------------------ external pull requests (§6 "External pull requests")
+
+    /**
+     * Stores what Agern saw of an external pull request of release [releaseId]; true when the row is new or anything of
+     * it changed (title, URL, author, head, fork, draft or state).
+     */
+    fun upsertPull(releaseId: UUID, p: PullSeen): Boolean = db.update(
+        """INSERT INTO release_pulls(release_id, repo, pr_number, title, url, author, head_ref, head_sha, head_repo, fork, draft, state)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (release_id, repo, pr_number) DO UPDATE SET title = EXCLUDED.title, url = EXCLUDED.url,
+             author = EXCLUDED.author, head_ref = EXCLUDED.head_ref, head_sha = EXCLUDED.head_sha, head_repo = EXCLUDED.head_repo,
+             fork = EXCLUDED.fork, draft = EXCLUDED.draft, state = EXCLUDED.state
+           WHERE (release_pulls.title, release_pulls.url, release_pulls.author, release_pulls.head_ref, release_pulls.head_sha,
+                  release_pulls.head_repo, release_pulls.fork, release_pulls.draft, release_pulls.state)
+             IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.url, EXCLUDED.author, EXCLUDED.head_ref, EXCLUDED.head_sha,
+                  EXCLUDED.head_repo, EXCLUDED.fork, EXCLUDED.draft, EXCLUDED.state)""",
+        releaseId, p.repo, p.number, p.title.take(500), p.url, p.author.take(100), p.headRef.take(300), p.headSha, p.headRepo?.take(200),
+        p.fork, p.draft, p.state,
+    ) == 1
+
+    /** Only the state of a stored pull request ([ReleasePullState]); true when it changed. */
+    fun setPullState(releaseId: UUID, repo: String, number: Int, state: String): Boolean = db.update(
+        "UPDATE release_pulls SET state = ? WHERE release_id = ? AND repo = ? AND pr_number = ? AND state <> ?",
+        state, releaseId, repo, number, state,
+    ) == 1
+
+    /**
+     * The checks of an open external pull request on head commit [sha], read at [at]; true when the state, detail or commit
+     * changed ([at] is recorded either way). [detail] is capped at 500 characters.
+     */
+    fun setPullChecks(releaseId: UUID, repo: String, number: Int, state: String, detail: String?, sha: String?, at: Instant): Boolean {
+        val d = detail?.take(500)
+        val changed = db.update(
+            """UPDATE release_pulls SET checks_state = ?, checks_detail = ?, checks_sha = ?, checks_at = ?
+               WHERE release_id = ? AND repo = ? AND pr_number = ?
+                 AND (checks_state IS DISTINCT FROM ? OR checks_detail IS DISTINCT FROM ? OR checks_sha IS DISTINCT FROM ?)""",
+            state, d, sha, at, releaseId, repo, number, state, d, sha,
+        ) == 1
+        if (!changed) {
+            db.update("UPDATE release_pulls SET checks_at = ? WHERE release_id = ? AND repo = ? AND pr_number = ?", at, releaseId, repo, number)
+        }
+        return changed
+    }
+
+    /** The stored external pull requests of release [releaseId] that are `open`. */
+    fun openPulls(releaseId: UUID): List<ReleasePullRecord> =
+        db.query("SELECT * FROM release_pulls WHERE release_id = ? AND state = 'open' ORDER BY repo, pr_number", releaseId, map = ::mapPull)
+
+    /** Ids of the releases whose external pull requests are refreshed: `building`, `paused` or `ready`, with a branch. */
+    fun refreshable(): List<UUID> = db.query(
+        "SELECT id FROM releases WHERE status IN ('building', 'paused', 'ready') AND branch IS NOT NULL ORDER BY started_at, id",
+    ) { it.uuid("id") }
+
+    /** The release of [repo] whose branch is [branch] (names are unique per project, so at most one), or null. */
+    fun byBranch(repo: String, branch: String): UUID? = db.queryOne(
+        "SELECT id FROM releases WHERE repo = ? AND branch = ? ORDER BY started_at DESC NULLS LAST LIMIT 1", repo, branch,
+    ) { it.uuid("id") }
+
+    /** Pull request numbers some release recorded as its own release pull request in [repo] (Agern opened them). */
+    fun ownPullNumbers(repo: String): Set<Int> = db.query(
+        "SELECT pr_number FROM releases WHERE repo = ? AND pr_number IS NOT NULL UNION SELECT pr_number FROM release_repos WHERE repo = ? AND pr_number IS NOT NULL",
+        repo, repo,
+    ) { it.getInt("pr_number") }.toSet()
+
+    /** Every item number of [repo] in some release, with whether it is a pull item (for naming what was taken out). */
+    fun itemKinds(repo: String): Map<Int, Boolean> =
+        db.query("SELECT issue_number, pull FROM release_issues WHERE repo = ?", repo) { it.getInt("issue_number") to it.getBoolean("pull") }.toMap()
 
     /** Runs [block], turning a violation of the unique name index into 409 `release_name_taken`. */
     private fun <T> uniqueName(name: String, block: () -> T): T = try {
@@ -969,13 +1146,13 @@ class ReleaseStore(private val db: Db) {
 
     /** The release issue linked to [runId] (its latest release run), if any. */
     fun issueByRun(runId: UUID): ReleaseIssueRef? = db.queryOne(
-        "SELECT release_id, issue_number, state, run_id FROM release_issues WHERE run_id = ?", runId,
-    ) { ReleaseIssueRef(it.uuid("release_id"), it.getInt("issue_number"), it.getString("state"), it.uuidOrNull("run_id")) }
+        "SELECT release_id, issue_number, state, run_id, pull FROM release_issues WHERE run_id = ?", runId,
+    ) { ReleaseIssueRef(it.uuid("release_id"), it.getInt("issue_number"), it.getString("state"), it.uuidOrNull("run_id"), it.getBoolean("pull")) }
 
     /** Every release issue that is `running` (for recovery after a restart). */
     fun runningIssues(): List<ReleaseIssueRef> = db.query(
-        "SELECT release_id, issue_number, state, run_id FROM release_issues WHERE state = 'running'",
-    ) { ReleaseIssueRef(it.uuid("release_id"), it.getInt("issue_number"), it.getString("state"), it.uuidOrNull("run_id")) }
+        "SELECT release_id, issue_number, state, run_id, pull FROM release_issues WHERE state = 'running'",
+    ) { ReleaseIssueRef(it.uuid("release_id"), it.getInt("issue_number"), it.getString("state"), it.uuidOrNull("run_id"), it.getBoolean("pull")) }
 
     /** Ids of all `building` releases. */
     fun building(): List<UUID> = db.query("SELECT id FROM releases WHERE status = 'building'") { it.uuid("id") }
@@ -1039,7 +1216,7 @@ class ReleaseStore(private val db: Db) {
 
     /** Release id and name per assigned issue number of [repo]. */
     fun releaseByIssue(repo: String): Map<Int, Pair<UUID, String>> = db.query(
-        "SELECT ri.issue_number, r.id, r.name FROM release_issues ri JOIN releases r ON r.id = ri.release_id WHERE ri.repo = ?", repo,
+        "SELECT ri.issue_number, r.id, r.name FROM release_issues ri JOIN releases r ON r.id = ri.release_id WHERE ri.repo = ? AND NOT ri.pull", repo,
     ) { it.getInt("issue_number") to (it.uuid("id") to it.getString("name")) }.toMap()
 
     /**
@@ -1109,9 +1286,9 @@ class ReleaseStore(private val db: Db) {
                 current.runId?.let { leftRuns += it }
             }
             c.prepare(
-                """INSERT INTO release_issues(release_id, repo, issue_number, position, issue_title, issue_kind, added_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                arrayOf<Any?>(releaseId, repo, i.number, next++, i.title, i.kind, actor.id),
+                """INSERT INTO release_issues(release_id, repo, issue_number, position, issue_title, issue_kind, added_by, pull)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                arrayOf<Any?>(releaseId, repo, i.number, next++, i.title.take(500), i.kind, actor.id, i.pull),
             ).use { it.executeUpdate() }
             added += i.number
         }

@@ -427,8 +427,14 @@ class ReleaseMerger(
                 io {
                     client.comment(
                         org, r.repo, i.number,
-                        "**Agern:** release `${r.name}` has finished building, but this issue is held. The release cannot be " +
-                            "released until its run is approved or retried, or the issue is moved out: ${pageUrl(r)}",
+                        if (i.pull) {
+                            "**Agern:** release `${r.name}` has finished building, but this pull request is held. The release cannot be " +
+                                "released until its review run is approved or retried, or the pull request is taken out of the release " +
+                                "order: ${pageUrl(r)}"
+                        } else {
+                            "**Agern:** release `${r.name}` has finished building, but this issue is held. The release cannot be " +
+                                "released until its run is approved or retried, or the issue is moved out: ${pageUrl(r)}"
+                        },
                     )
                 }
             }
@@ -858,12 +864,13 @@ class ReleaseMerger(
             append("## Issues\n\n")
             for (i in r.merged) {
                 append("- #${i.number} ${i.title}")
-                i.prNumber?.let { append(" (pull request #$it)") }
+                if (i.pull) append(" (external pull request by @${pullAuthor(r, i.number)})")
+                else i.prNumber?.let { append(" (pull request #$it)") }
                 append('\n')
             }
             if (r.merged.isEmpty()) append("(none merged yet)\n")
-            if (r.held.isNotEmpty()) append("\nHeld (not in the release branch yet): ${r.held.joinToString(", ") { "#${it.number}" }}\n")
-            if (r.skipped.isNotEmpty()) append("\nNot included (skipped): ${r.skipped.joinToString(", ") { "#${it.number}" }}\n")
+            if (r.held.isNotEmpty()) append("\nHeld (not in the release branch yet): ${r.held.joinToString(", ") { itemRef(it) }}\n")
+            if (r.skipped.isNotEmpty()) append("\nNot included (skipped): ${r.skipped.joinToString(", ") { itemRef(it) }}\n")
             if (r.automatic) {
                 append(
                     "\nRelease mode: **automatic**. Agern merges this pull request for the release owner once it merges cleanly and " +
@@ -878,6 +885,13 @@ class ReleaseMerger(
         }
         return "Release ${r.name}" to body
     }
+
+    /** How texts name item [i]: `#n` for an issue, `PR #n` for a pull item (docs/ARCHITECTURE.md §6 "External pull requests"). */
+    private fun itemRef(i: dk.egernet.factory.db.ReleaseIssueRecord) = if (i.pull) "PR #${i.number}" else "#${i.number}"
+
+    /** The author of pull item #[n] of [r] as stored, escaped for Markdown; `unknown` when not known. */
+    private fun pullAuthor(r: ReleaseRecord, n: Int): String =
+        Orchestrator.mdText(r.pulls.firstOrNull { it.repo == r.repo && it.number == n }?.author?.takeIf { it.isNotBlank() } ?: "unknown")
 
     private fun sha256(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -896,7 +910,7 @@ class ReleaseMerger(
         }
         if (r.held.isNotEmpty()) {
             throw conflict(
-                "${r.held.size} issue(s) are held: ${r.held.joinToString(", ") { "#${it.number}" }}. " +
+                "${r.held.size} ${if (r.held.any { it.pull }) "item(s)" else "issue(s)"} are held: ${r.held.joinToString(", ") { itemRef(it) }}. " +
                     "Approve or retry their runs, or move them out of the release first.",
                 "release_incomplete",
             )
@@ -1550,10 +1564,11 @@ class ReleaseMerger(
                 append("## Issues\n\n")
                 for (i in r.merged) {
                     append("- #${i.number} ${i.title}")
-                    i.prNumber?.let { append(if (i.targetRepo != null) " (pull request $org/${i.targetRepo}#$it)" else " (pull request #$it)") }
+                    if (i.pull) append(" (external pull request by @${pullAuthor(r, i.number)})")
+                    else i.prNumber?.let { append(if (i.targetRepo != null) " (pull request $org/${i.targetRepo}#$it)" else " (pull request #$it)") }
                     append('\n')
                 }
-                if (r.skipped.isNotEmpty()) append("\nNot included (skipped): ${r.skipped.joinToString(", ") { "#${it.number}" }}\n")
+                if (r.skipped.isNotEmpty()) append("\nNot included (skipped): ${r.skipped.joinToString(", ") { itemRef(it) }}\n")
                 val subs = r.touchedRepos.filter { it.submodule }
                 if (subs.isNotEmpty()) {
                     append("\n## Submodule pointers\n\n")
@@ -1917,7 +1932,8 @@ class ReleaseMerger(
     private suspend fun cleanupMultiLocked(r: ReleaseRecord, owner: UserRecord, client: GitHubClient) {
         val failed = mutableListOf<String>()
         val approval = approvalText(r)
-        for (i in r.merged) {
+        // A pull item is someone else's pull request, merged by its review run: nothing to comment on or close.
+        for (i in r.merged.filter { !it.pull }) {
             val row = i.targetRepo?.let { t -> r.repos.firstOrNull { it.repo == t } }
             val (url, base, sha, method) = if (row != null) {
                 listOf(row.prUrl ?: "$org/${row.repo}#${row.prNumber}", row.baseBranch, row.mergeSha, row.mergeMethod)
@@ -2206,7 +2222,8 @@ class ReleaseMerger(
         val how = howMerged(r.mergeMethod, target)
         val commit = r.mergeSha?.let { " (`$target` at $it)" } ?: ""
         val approval = approvalText(r)
-        for (i in r.merged) {
+        // A pull item is someone else's pull request, merged by its review run: nothing to comment on or close.
+        for (i in r.merged.filter { !it.pull }) {
             try {
                 io {
                     val gh = client.getIssue(org, r.repo, i.number)

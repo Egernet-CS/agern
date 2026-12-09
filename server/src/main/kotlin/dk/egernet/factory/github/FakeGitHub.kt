@@ -541,6 +541,9 @@ class FakeGitHub(private val org: String) : GitHub {
     /** Lets tests make closing a pull request through the client fail with this HTTP status (e.g. 502). */
     @Volatile var closePullFailure: Int? = null
 
+    /** Lets tests make listing pull requests fail with this HTTP status (e.g. 502). */
+    @Volatile var listPullsFailure: Int? = null
+
     /** Lets tests make requesting reviewers fail with this HTTP status (e.g. 422 for an unknown reviewer). */
     @Volatile var requestReviewersFailure: Int? = null
 
@@ -1062,6 +1065,28 @@ class FakeGitHub(private val org: String) : GitHub {
                 mergeCommitSha = m.mergeCommit, mergedBy = m.mergedBy?.let { GhLogin(it) },
                 title = m.title, body = pullBodies[number], draft = m.draft, user = m.author?.let { GhLogin(it) },
             )
+        }
+
+        override fun listPulls(org: String, repo: String, base: String, state: String): List<GhPullListItem> = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            listPullsFailure?.let { throw failure(it, "list pull requests", "GitHub list pull requests failed: $it") }
+            seedPullFiles(repo)
+            pullMeta.entries.filter { (_, m) -> m.repo == repo && m.base == base }
+                .filter { (_, m) -> state == "all" || (state == "open") == (m.state == "open") }
+                .sortedByDescending { it.key }
+                .map { (n, m) ->
+                    GhPullListItem(
+                        number = n, htmlUrl = "https://github.com/$org/$repo/pull/$n", state = m.state,
+                        mergedAt = if (m.merged) "2026-01-01T00:00:00Z" else null, title = m.title, draft = m.draft,
+                        user = m.author?.let { GhLogin(it) },
+                        head = GhRef(
+                            m.head, "sha-${m.head}-${commitList(repo, m.head).size}",
+                            when (m.headRepo) { null -> GhHeadRepo("$org/$repo"); "" -> null; else -> GhHeadRepo(m.headRepo) },
+                        ),
+                        base = GhRef(m.base, "sha-${m.base}", GhHeadRepo("$org/$repo")),
+                    )
+                }
         }
 
         override fun requestReviewers(org: String, repo: String, number: Int, reviewers: List<String>, teamReviewers: List<String>) =

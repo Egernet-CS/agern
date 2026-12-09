@@ -736,10 +736,11 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
      * Creates a review run of pull request [prNumber] of [prRepo] (docs/ARCHITECTURE.md §6 "Review runs"): `kind = review`,
      * `issue_number = 0`, local branch [branch], no fix or update rounds. Null when the pull request already has an active
      * run of any kind (checked under an advisory lock on the pull request, so two concurrent starts create one run).
+     * [releaseId]: a release-linked review run of a pull item (docs/ARCHITECTURE.md §6 "External pull requests").
      */
     fun createReviewIfNoActive(
         id: UUID, repo: String, prRepo: String, prNumber: Int, prUrl: String, title: String, ownerId: UUID, startedBy: UUID?,
-        baseBranch: String, branch: String, mergePolicy: String, review: dk.egernet.factory.RunReviewInfo,
+        baseBranch: String, branch: String, mergePolicy: String, review: dk.egernet.factory.RunReviewInfo, releaseId: UUID? = null,
     ): RunRecord? {
         val inserted = db.tx { c ->
             c.prepare("SELECT pg_advisory_xact_lock(hashtext(?))", arrayOf<Any?>("$prRepo#pr$prNumber")).use { it.executeQuery().close() }
@@ -750,11 +751,11 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             if (active > 0) return@tx false
             c.prepare(
                 """INSERT INTO runs(id, repo, issue_number, issue_title, issue_kind, status, max_rounds, owner_id, started_by_session_id,
-                     base_branch, branch, pr_number, pr_url, merge_policy, max_update_rounds, kind, review)
-                   VALUES (?, ?, 0, ?, 'task', 'queued', 0, ?, ?, ?, ?, ?, ?, ?, 0, 'review', ?)""",
+                     base_branch, branch, pr_number, pr_url, merge_policy, max_update_rounds, kind, review, release_id)
+                   VALUES (?, ?, 0, ?, 'task', 'queued', 0, ?, ?, ?, ?, ?, ?, ?, 0, 'review', ?, ?)""",
                 arrayOf<Any?>(
                     id, repo, title, ownerId, startedBy, baseBranch, branch, prNumber, prUrl, mergePolicy,
-                    JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunReviewInfo.serializer(), review)),
+                    JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunReviewInfo.serializer(), review)), releaseId,
                 ),
             ).use { it.executeUpdate() }
             true
@@ -773,6 +774,11 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         "SELECT count(*) AS n FROM runs WHERE COALESCE(target_repo, repo) = ? AND pr_number = ? AND kind <> 'review'",
         prRepo, prNumber,
     ) { it.getInt("n") } ?: 0) > 0
+
+    /** The pull request numbers of [prRepo] that a run that is no review run recorded: Agern opened them ([ownsPull], batched). */
+    fun ownPullNumbers(prRepo: String): Set<Int> = db.query(
+        "SELECT DISTINCT pr_number FROM runs WHERE COALESCE(target_repo, repo) = ? AND pr_number IS NOT NULL AND kind <> 'review'", prRepo,
+    ) { it.getInt("pr_number") }.toSet()
 
     /** Records what review run [id] reviews (its reviewed commit and commit authors, after its set-up). */
     fun setReview(id: UUID, review: dk.egernet.factory.RunReviewInfo) = db.update(
@@ -981,7 +987,8 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
 
     /**
      * Pull requests of a release's issue runs that did not end as `merged` (their pull requests may still be open);
-     * closed at release cleanup (docs/ARCHITECTURE.md §6 "Releasing").
+     * closed at release cleanup (docs/ARCHITECTURE.md §6 "Releasing"). Only issue runs: the pull request of a release-linked
+     * review run is someone else's and is never closed by Agern (§6 "External pull requests").
      */
     fun unmergedReleasePulls(releaseId: UUID): List<ReleasePull> = db.query(
         """SELECT id, issue_number, target_repo, pr_number, branch FROM runs
