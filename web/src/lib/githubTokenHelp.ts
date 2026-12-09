@@ -99,6 +99,24 @@ export const FEATURES: TokenFeature[] = [
     ifMissing: 'The run fails at its push step, or when it opens or merges the pull request, with GitHub’s refusal as the reason.',
   },
   {
+    id: 'review-runs',
+    title: 'Review runs: pull requests opened by a person',
+    what: 'A review run reads a pull request someone opened on GitHub, fetches its head commit, reads the issue it links, gets it reviewed and merges it; Agern comments on and labels only the pull request and never pushes to it.',
+    classic: { required: ['repo'] },
+    fineGrained: {
+      repository: [
+        { name: 'Contents', access: 'write' },
+        { name: 'Issues', access: 'read' },
+        { name: 'Pull requests', access: 'write' },
+        { name: 'Metadata', access: 'read' },
+      ],
+      organization: [],
+      note: 'The same as a run’s reviews and merge, plus reading pull requests: **Contents** to fetch the pull request’s head and merge it, **Issues**: read for the issue it links. The merge also needs the permissions for checks before a merge.',
+    },
+    ifMissing:
+      'Starting the review run fails with GitHub’s refusal (or `Pull request #… not found` when the token cannot read it); without write access, commenting on or merging the pull request is refused by GitHub, and the run shows the refusal.',
+  },
+  {
     id: 'workflows',
     title: 'Changing `.github/workflows/*`',
     what: 'Only needed when a run (or a release) changes files under `.github/workflows/`: GitHub accepts such a push only from a token that may change workflows.',
