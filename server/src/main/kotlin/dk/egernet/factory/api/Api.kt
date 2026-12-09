@@ -109,6 +109,7 @@ private val log = LoggerFactory.getLogger("dk.egernet.factory.api")
 @Serializable data class ImageSelectionReq(val issueNumber: Int, val name: String)
 @Serializable data class CreateIssueReq(val title: String, val body: String = "", val kind: String = "task")
 @Serializable data class CreateRunReq(val issueNumber: Int)
+@Serializable data class CreateReviewRunReq(val prNumber: Int)
 @Serializable data class CreateReleaseReq(val name: String, val description: String = "", val mode: String? = null)
 @Serializable data class ReleaseModeReq(val mode: String? = null)
 @Serializable data class UpdateReleaseReq(val name: String, val description: String = "")
@@ -652,6 +653,12 @@ private fun Route.projectRoutes(s: Services) {
         val u = call.requireUser(s)
         val req = call.receive<CreateRunReq>()
         call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(), req.issueNumber, null))
+    }
+    // A review run of a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs").
+    post("/projects/{repo}/review-runs") {
+        val u = call.requireUser(s)
+        val req = call.receive<CreateReviewRunReq>()
+        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(), req.prNumber, null))
     }
     // Sandbox definition and its approval (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
     get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam())) }
