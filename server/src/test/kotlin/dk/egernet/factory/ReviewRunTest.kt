@@ -324,6 +324,21 @@ class ReviewRunTest {
     }
 
     @Test
+    fun `failed checks need a human with one comment on the pull request`() {
+        gh.setCheckRun("demo-app", "feature/login", "build", "completed", "failure")
+        script()
+        val pr = openPull()
+        val done = finished(start(pr))
+        assertEquals(RunStatus.NEEDS_HUMAN, done.status, done.error)
+        assertEquals(FailureKind.CHECKS, done.failureKind)
+        assertEquals(1, comments(pr).size, comments(pr).toString())
+        assertTrue(comments(pr).single().startsWith("**Agern: needs a human.** Checks failed on"), comments(pr).single())
+        assertTrue(gh.actions.none { it.startsWith("merge ") })
+        assertNoIssueWrites()
+        runBlocking { s.orchestrator.cancel(alice, done.id) }
+    }
+
+    @Test
     fun `policy github ends ready with one comment on the pull request`() {
         policy(MergePolicy.GITHUB)
         script()

@@ -4848,7 +4848,8 @@ class Orchestrator(
             " Agern keeps watching `${checks.sha.take(7)}` until ${until.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)}: if its checks " +
             "pass there, the pull request is merged without a new approval."
         runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
-        bestEffort { client.comment(org, prRepo(run), pr, "**Agern: not merged.** $reason") }
+        // A review run's needs-human comment goes to the pull request already: one comment, not two.
+        if (!run.isReview) bestEffort { client.comment(org, prRepo(run), pr, "**Agern: not merged.** $reason") }
         // Every merge that reaches failed checks was approved: the same commit merges when its checks pass before [until].
         runs.startChecksWatch(run.id, checks.sha, until)
         needsHuman(run, owner, reason, keepWatch = true)
