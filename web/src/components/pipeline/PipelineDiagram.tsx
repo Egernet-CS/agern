@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import type { Run } from '../../api/types';
 import { between } from '../../lib/format';
 import { useNow } from '../../lib/useNow';
-import { fitChars, humanSelectable, isFollowUp, middle, roundName, updateOf, type NodeId, type NodeView } from './model';
+import { fitChars, humanSelectable, isFollowUp, middle, roundName, STATE_TEXT, stateText, updateOf, type NodeId, type NodeView } from './model';
 
 type Box = { x: number; y: number; w: number; h: number };
 type Layout = { w: number; h: number; boxes: Record<NodeId, Box>; orient: 'h' | 'v' };
@@ -99,7 +99,9 @@ function buildEdges(L: Layout, n: Record<NodeId, NodeView>, run: Run): Edge[] {
   // loop-back: any CHANGES → resume builder
   const looped = run.stages.some((s) => s.role === 'builder' && s.round > 0);
   const loopActive = n.builder.state === 'running' && (n.builder.round ?? 0) > 0;
-  const loopLabel = `any CHANGES → resume builder · max ${run.maxRounds} rounds`;
+  // A review run has no builder to resume: the reviewers' findings go to the pull request (docs/ARCHITECTURE.md §6 "Review runs").
+  const review = run.kind === 'review';
+  const loopLabel = review ? 'any CHANGES → comment on the pull request' : `any CHANGES → resume builder · max ${run.maxRounds} rounds`;
   if (L.orient === 'h') {
     const g = B.gate;
     const b = B.builder;
@@ -109,13 +111,12 @@ function buildEdges(L: Layout, n: Record<NodeId, NodeView>, run: Run): Edge[] {
     const g = B.gate;
     const b = B.builder;
     const xL = 10;
-    edges.push({ id: 'loop', d: `M${g.x},${g.y + g.h / 2} L${xL + 12},${g.y + g.h / 2} Q${xL},${g.y + g.h / 2} ${xL},${g.y + g.h / 2 - 12} L${xL},${b.y + b.h / 2 + 12} Q${xL},${b.y + b.h / 2} ${xL + 12},${b.y + b.h / 2} L${b.x - 2},${b.y + b.h / 2}`, state: loopActive ? 'flow' : looped ? 'done' : 'idle', label: '↺ any CHANGES', lx: 16, ly: g.y + g.h / 2 + 22 });
+    edges.push({ id: 'loop', d: `M${g.x},${g.y + g.h / 2} L${xL + 12},${g.y + g.h / 2} Q${xL},${g.y + g.h / 2} ${xL},${g.y + g.h / 2 - 12} L${xL},${b.y + b.h / 2 + 12} Q${xL},${b.y + b.h / 2} ${xL + 12},${b.y + b.h / 2} L${b.x - 2},${b.y + b.h / 2}`, state: loopActive ? 'flow' : looped ? 'done' : 'idle', label: review ? 'CHANGES → PR' : '↺ any CHANGES', lx: 16, ly: g.y + g.h / 2 + 22 });
   }
   return edges;
 }
 
 const STATE_ICON: Record<string, string> = { pending: '○', running: '●', done: '✓', failed: '✗', skipped: '–', stale: '◌' };
-const STATE_TEXT: Record<string, string> = { pending: 'pending', running: 'running', done: 'done', failed: 'failed', skipped: 'skipped', stale: 'waiting' };
 
 function wrap2(s: string, n: number): string[] {
   if (s.length <= n) return [s];
@@ -128,7 +129,7 @@ function trunc(s: string, n: number) {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
-function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: NodeView; box: Box; selected: boolean; onSelect: () => void; selectable: boolean; now: number; compact: boolean }) {
+function Node({ n, box, selected, onSelect, selectable, now, compact, review }: { n: NodeView; box: Box; selected: boolean; onSelect: () => void; selectable: boolean; now: number; compact: boolean; review: boolean }) {
   const { x, y, w, h } = box;
   // Per-instance id so the bar's clip never collides between nodes or between diagrams on one page.
   const clipId = `pn-clip-${useId()}`;
@@ -145,9 +146,10 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
   const timeText = n.state === 'running' && n.startedAt ? between(n.startedAt, null, now) : n.endedAt && n.startedAt ? between(n.startedAt, n.endedAt) : null;
   // Outcome nodes also say what they wait for or why (e.g. "waiting for checks", "checks not passed", "despite checks").
   const outcomeText = isOutcome ? [n.sub, n.note].filter(Boolean).map((t) => `, ${t}`).join('') : '';
-  // A sync run's first node shows only its branch (maybe truncated): the label carries it in full.
-  const syncBranch = n.id === 'issue' && n.title === 'sync' && n.note ? `, ${n.note}` : '';
-  const label = `${n.title}: ${STATE_TEXT[n.state]}${n.verdict ? `, verdict ${n.verdict}` : ''}${n.model ? `, model ${n.model}` : ''}${outcomeText}${syncBranch}`;
+  // A sync run's first node shows only its branch (maybe truncated): the label carries it in full. So does a review run's
+  // with its author.
+  const syncBranch = n.id === 'issue' && (n.title === 'sync' || review) && n.note ? `, ${n.note}` : '';
+  const label = `${n.title}: ${stateText(n)}${n.verdict ? `, verdict ${n.verdict}` : ''}${n.model ? `, model ${n.model}` : ''}${outcomeText}${syncBranch}`;
   const pad = 14;
   const maxChars = Math.floor((w - pad * 2) / 7.6);
   // Character budgets of the monospace lines: the role line (11px, 0.12em spacing) and the merge target line (11.5px).
@@ -189,7 +191,8 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
       ) : (
         <>
           <text className="pn-role" x={pad} y={22}>
-            {n.id === 'issue' ? middle(n.note ?? 'issue', roleChars).toUpperCase() : (n.head ?? n.title).toUpperCase()}
+            {/* A review run's author is a GitHub login: shown as it is, not upper-cased. */}
+            {n.id === 'issue' ? (review ? middle(n.note ?? 'pull request', roleChars) : middle(n.note ?? 'issue', roleChars).toUpperCase()) : (n.head ?? n.title).toUpperCase()}
           </text>
           {n.model && (
             <text className="pn-model" x={w - pad} y={22} textAnchor="end">
@@ -216,9 +219,11 @@ function Node({ n, box, selected, onSelect, selectable, now, compact }: { n: Nod
             <>
               <text className="pn-status" x={pad} y={compact ? 46 : 50}>
                 <tspan className="pn-icon">{STATE_ICON[n.state]}</tspan> {STATE_TEXT[n.state]}
-                {timeText && <tspan className="pn-time"> {timeText}</tspan>}
+                {/* The reason continues on the next line: "skipped (external pull request)" does not fit one. */}
+                {n.stateNote && <tspan className="pn-state-note" x={pad} dy={compact ? 20 : 22}> ({n.stateNote})</tspan>}
+                {timeText && !n.stateNote && <tspan className="pn-time"> {timeText}</tspan>}
               </text>
-              {n.note && (
+              {n.note && !n.stateNote && (
                 <text className="pn-sub" x={pad} y={compact ? 66 : 72}>{trunc(n.note, maxChars)}</text>
               )}
               {n.verdict && (
@@ -249,6 +254,7 @@ export function PipelineDiagram({ run, nodes, selected, onSelect }: { run: Run; 
   const now = useNow(1000, anyRunning);
   const L = narrow ? V : H;
   const edges = buildEdges(L, nodes, run);
+  const review = run.kind === 'review';
   const order: NodeId[] = ['issue', 'spec-writer', 'builder', 'security', 'ux', 'ui-design', 'code', 'gate', 'approver', 'merge', 'human'];
   const selectable = (id: NodeId) => !!nodes[id].stage || id === 'issue' || (id === 'human' && humanSelectable(run));
 
@@ -283,13 +289,13 @@ export function PipelineDiagram({ run, nodes, selected, onSelect }: { run: Run; 
             </g>
           ))}
         </g>
-        {L.orient === 'h' && (
+        {L.orient === 'h' && !review && (
           <text className="pe-label pe-label--round" x={L.boxes.builder.x + L.boxes.builder.w / 2 + 16} y={418}>
             {run.round === 0 ? 'build' : isFollowUp(run.round, run) || updateOf(run.round, run) ? roundName(run.round, run) : `fix round ${run.round} of ${run.maxRounds}`}
           </text>
         )}
         {order.map((id) => (
-          <Node key={id} n={nodes[id]} box={L.boxes[id]} selected={selected === id} selectable={selectable(id)} onSelect={() => onSelect(id)} now={now} compact={narrow} />
+          <Node key={id} n={nodes[id]} box={L.boxes[id]} selected={selected === id} selectable={selectable(id)} onSelect={() => onSelect(id)} now={now} compact={narrow} review={review} />
         ))}
       </svg>
     </div>

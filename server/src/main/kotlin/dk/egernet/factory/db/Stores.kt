@@ -453,8 +453,17 @@ data class RunRecord(
      */
     val checksWatchSha: String? = null,
     val checksWatchUntil: Instant? = null,
+    /** JSON of [dk.egernet.factory.RunReviewInfo]: what a review run reviews; null for every other kind. */
+    val reviewJson: String? = null,
 ) {
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
+
+    /** A review run of a pull request a person opened (docs/ARCHITECTURE.md §6 "Review runs"). */
+    val isReview: Boolean get() = kind == dk.egernet.factory.RunKind.REVIEW
+
+    /** [reviewJson] decoded; null when there is none (or it cannot be read). */
+    val review: dk.egernet.factory.RunReviewInfo?
+        get() = reviewJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunReviewInfo.serializer(), it) }.getOrNull() }
 
     /** [projectFilesJson] decoded; null when there is none (or it cannot be read). */
     val projectFiles: dk.egernet.factory.RunProjectFilesDto?
@@ -616,6 +625,12 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         /** The error of a sync run a restart interrupted. */
         const val SYNC_RESTART_ERROR = "Server restarted while the release branch was being brought up to date; use \"Bring up to date\" again."
 
+        /** The error of a review run a restart interrupted (docs/ARCHITECTURE.md §6 "Review runs"). */
+        const val REVIEW_RESTART_ERROR = "Server restarted while the review run was in progress; start a new review run on the pull request."
+
+        /** The statuses of an active run, as SQL. */
+        private const val ACTIVE_SQL = "'queued','spec','building','reviewing','approving','waiting_for_checks','needs_human'"
+
         /** How many automatic re-runs of failed checks a run keeps (the newest). */
         const val MAX_CHECK_RERUNS = 20
     }
@@ -623,7 +638,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     private val screenshots = ScreenshotStore(db)
     private val images = ImageStore(db)
     private val findingsSer = ListSerializer(FindingDto.serializer())
-    private val select = """SELECT r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, u.username AS owner_username, u.display_name AS owner_display_name
+    private val select = """SELECT r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, r.review::text AS review_text, u.username AS owner_username, u.display_name AS owner_display_name
         FROM runs r JOIN users u ON u.id = r.owner_id"""
 
     private fun map(rs: ResultSet) = RunRecord(
@@ -647,6 +662,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         checkRerunsJson = rs.getString("check_reruns"),
         checksWatchSha = rs.getString("checks_watch_sha"),
         checksWatchUntil = rs.instantOrNull("checks_watch_until"),
+        reviewJson = rs.getString("review_text"),
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -716,6 +732,54 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         return if (inserted) get(id) else null
     }
 
+    /**
+     * Creates a review run of pull request [prNumber] of [prRepo] (docs/ARCHITECTURE.md §6 "Review runs"): `kind = review`,
+     * `issue_number = 0`, local branch [branch], no fix or update rounds. Null when the pull request already has an active
+     * run of any kind (checked under an advisory lock on the pull request, so two concurrent starts create one run).
+     */
+    fun createReviewIfNoActive(
+        id: UUID, repo: String, prRepo: String, prNumber: Int, prUrl: String, title: String, ownerId: UUID, startedBy: UUID?,
+        baseBranch: String, branch: String, mergePolicy: String, review: dk.egernet.factory.RunReviewInfo,
+    ): RunRecord? {
+        val inserted = db.tx { c ->
+            c.prepare("SELECT pg_advisory_xact_lock(hashtext(?))", arrayOf<Any?>("$prRepo#pr$prNumber")).use { it.executeQuery().close() }
+            val active = c.prepare(
+                "SELECT count(*) FROM runs WHERE COALESCE(target_repo, repo) = ? AND pr_number = ? AND status IN ($ACTIVE_SQL)",
+                arrayOf<Any?>(prRepo, prNumber),
+            ).use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) } }
+            if (active > 0) return@tx false
+            c.prepare(
+                """INSERT INTO runs(id, repo, issue_number, issue_title, issue_kind, status, max_rounds, owner_id, started_by_session_id,
+                     base_branch, branch, pr_number, pr_url, merge_policy, max_update_rounds, kind, review)
+                   VALUES (?, ?, 0, ?, 'task', 'queued', 0, ?, ?, ?, ?, ?, ?, ?, 0, 'review', ?)""",
+                arrayOf<Any?>(
+                    id, repo, title, ownerId, startedBy, baseBranch, branch, prNumber, prUrl, mergePolicy,
+                    JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunReviewInfo.serializer(), review)),
+                ),
+            ).use { it.executeUpdate() }
+            true
+        }
+        return if (inserted) get(id) else null
+    }
+
+    /** The newest active run (any kind) that has pull request [prNumber] of [prRepo], or null. */
+    fun activeRunForPull(prRepo: String, prNumber: Int): RunRecord? = db.queryOne(
+        "$select WHERE COALESCE(r.target_repo, r.repo) = ? AND r.pr_number = ? AND r.status IN ($ACTIVE_SQL) ORDER BY r.created_at DESC LIMIT 1",
+        prRepo, prNumber, map = ::map,
+    )
+
+    /** Whether a run that is no review run recorded pull request [prNumber] of [prRepo]: Agern opened it. */
+    fun ownsPull(prRepo: String, prNumber: Int): Boolean = (db.queryOne(
+        "SELECT count(*) AS n FROM runs WHERE COALESCE(target_repo, repo) = ? AND pr_number = ? AND kind <> 'review'",
+        prRepo, prNumber,
+    ) { it.getInt("n") } ?: 0) > 0
+
+    /** Records what review run [id] reviews (its reviewed commit and commit authors, after its set-up). */
+    fun setReview(id: UUID, review: dk.egernet.factory.RunReviewInfo) = db.update(
+        "UPDATE runs SET review = ?, updated_at = now() WHERE id = ?",
+        JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunReviewInfo.serializer(), review)), id,
+    )
+
     /** The latest sync run of release [releaseId], or null. */
     fun latestSync(releaseId: UUID): RunRecord? =
         db.queryOne("$select WHERE r.release_id = ? AND r.kind = 'sync' ORDER BY r.created_at DESC LIMIT 1", releaseId, map = ::map)
@@ -724,7 +788,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     fun latestSyncs(releaseIds: Collection<UUID>): Map<UUID, RunRecord> {
         if (releaseIds.isEmpty()) return emptyMap()
         return db.query(
-            "SELECT DISTINCT ON (r.release_id) r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, u.username AS owner_username, u.display_name AS owner_display_name " +
+            "SELECT DISTINCT ON (r.release_id) r.*, r.other_runs::text AS other_runs_text, r.delivery::text AS delivery_text, r.escalation::text AS escalation_text, r.review::text AS review_text, u.username AS owner_username, u.display_name AS owner_display_name " +
                 "FROM runs r JOIN users u ON u.id = r.owner_id WHERE r.kind = 'sync' AND r.release_id IN (" +
                 releaseIds.joinToString(",") { "?" } + ") ORDER BY r.release_id, r.created_at DESC",
             *releaseIds.toTypedArray(), map = ::map,
@@ -1006,11 +1070,11 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
 
     /**
      * The runs of [repo] whose pull request may have been merged or closed on GitHub outside Agern (docs/ARCHITECTURE.md
-     * §6 "Pull requests merged or closed on GitHub"): runs with a pull request, not sync runs, in a status the outside
+     * §6 "Pull requests merged or closed on GitHub"): runs with a pull request (review runs included), not sync runs, in a status the outside
      * check may end (`approving` and `waiting_for_checks` are left to their merge gate).
      */
     fun eligibleForOutsideCheck(repo: String): List<RunRecord> = db.query(
-        """$select WHERE r.repo = ? AND r.pr_number IS NOT NULL AND r.kind = 'issue'
+        """$select WHERE r.repo = ? AND r.pr_number IS NOT NULL AND r.kind <> 'sync'
            AND r.status IN ('queued','spec','building','reviewing','needs_human','ready') ORDER BY r.created_at""",
         repo, map = ::map,
     )
@@ -1254,6 +1318,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             updateOnDemand = r.updateOnDemand, overlaps = r.overlaps,
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
             projectFiles = r.projectFiles, escalation = r.escalation, checkReruns = r.checkReruns,
+            review = r.review?.toDto(),
         )
     }
 
@@ -1270,6 +1335,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             setStatus(
                 id, RunStatus.FAILED,
                 if (kind == dk.egernet.factory.RunKind.SYNC) SYNC_RESTART_ERROR
+                else if (kind == dk.egernet.factory.RunKind.REVIEW) REVIEW_RESTART_ERROR
                 else "Server restarted while the run was in progress; retry it to continue or start over.",
             )
             setFailure(id, dk.egernet.factory.FailureKind.RESTART, null)

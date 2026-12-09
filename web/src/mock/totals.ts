@@ -77,9 +77,11 @@ function cost(sessions: AgentSession[]): Cost {
   };
 }
 
+// A review run belongs to no issue (its `issueNumber` is 0): it is never a retry of another run.
 const isRetryRun = (r: Run) =>
+  r.kind !== 'review' &&
   [...db.runs.values()].some(
-    (o) => o.repo === r.repo && o.issueNumber === r.issueNumber && (o.releaseId ?? null) === (r.releaseId ?? null) && o.createdAt < r.createdAt,
+    (o) => o.kind !== 'review' && o.repo === r.repo && o.issueNumber === r.issueNumber && (o.releaseId ?? null) === (r.releaseId ?? null) && o.createdAt < r.createdAt,
   );
 
 function workKey(s: AgentSession, run: Run | undefined, firstOfAttempt: Map<string, string>): WorkKind {

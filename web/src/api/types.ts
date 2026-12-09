@@ -662,7 +662,9 @@ export type RunStatus =
   | 'failed'
   | 'cancelled'
   /** Passed every reviewer under policy `github`: the pull request waits on GitHub (terminal; followed until merged or closed). */
-  | 'ready';
+  | 'ready'
+  /** A review run whose reviewers asked for changes, or whose pull request cannot be merged as it is (terminal, not active). */
+  | 'changes_requested';
 
 export type Run = {
   id: string;
@@ -720,7 +722,10 @@ export type Run = {
   checkReruns: RunCheckRerun[];
   /** Set while the run waits for the network before trying again; it keeps its status meanwhile. */
   waiting?: RunWait | null;
-  /** `issue`, or `sync` for a run that brings a release up to date (it belongs to no issue: `issueNumber` is 0). */
+  /**
+   * `issue`; `sync` for a run that brings a release up to date; `review` for a review run of a pull request a person opened
+   * on GitHub (both belong to no issue: `issueNumber` is 0).
+   */
   kind?: RunKind;
   /** A sync run: the commit it last pushed to its release branch. */
   syncPushedSha?: string | null;
@@ -747,6 +752,20 @@ export type Run = {
   projectFiles?: RunProjectFiles | null;
   /** The approver's structured escalation with the owner's progress on its blockers; null without one. Kept after the run ends. */
   escalation?: RunEscalation | null;
+  /** A review run: the pull request it reviews; null (or absent) for other kinds. */
+  review?: RunReview | null;
+};
+
+/**
+ * The pull request a review run reviews (docs/ARCHITECTURE.md §6 "Review runs"). Author and refs come from GitHub
+ * (untrusted): render them as plain text. `headSha` is the reviewed commit; `linkedIssue` the issue the body closes.
+ */
+export type RunReview = {
+  author: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  linkedIssue: number | null;
 };
 
 /** A structured escalation of the approver (docs/ARCHITECTURE.md §6 "Escalation blockers"). Agent text is untrusted. */
@@ -853,13 +872,29 @@ export type RunUpdate = {
 };
 
 
-export type RunKind = 'issue' | 'sync';
+export type RunKind = 'issue' | 'sync' | 'review';
 
 /** A run that brings a release up to date (docs/ARCHITECTURE.md §6 "Bringing a release up to date"). */
 export const isSyncRun = (r: Pick<Run, 'kind'>) => r.kind === 'sync';
 
-/** How lists name a run: `#<issue>`, or `sync` for a run that belongs to no issue (never `#0`). */
-export const runRef = (r: { kind?: RunKind; issueNumber: number }) => (r.kind === 'sync' || r.issueNumber === 0 ? 'sync' : `#${r.issueNumber}`);
+/** A run that reviews and merges a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"). */
+export const isReviewRun = (r: Pick<Run, 'kind'>) => r.kind === 'review';
+
+/** What [runRef] and [runLabel] read of a run. */
+type RunNaming = { kind?: RunKind; issueNumber: number; prNumber?: number | null };
+
+/**
+ * How lists name a run: `#<issue>`; `PR #<n>` for a review run; `sync` for a run that belongs to no issue (never `#0`).
+ */
+export const runRef = (r: RunNaming) =>
+  r.kind === 'review' ? (r.prNumber ? `PR #${r.prNumber}` : 'PR') : r.kind === 'sync' || r.issueNumber === 0 ? 'sync' : `#${r.issueNumber}`;
+
+/**
+ * A run's name with its title: `Review of PR #<n> <title>` for a review run, `#<issue> <title>`, or the title alone for a
+ * sync run (its title names the release). The title is untrusted text: render the result as plain text.
+ */
+export const runLabel = (r: RunNaming & { issueTitle: string }) =>
+  r.kind === 'review' ? `Review of ${runRef(r)} ${r.issueTitle}` : r.kind === 'sync' || r.issueNumber === 0 ? r.issueTitle : `${runRef(r)} ${r.issueTitle}`;
 
 /** One check that has not passed. Name and URL come from GitHub (untrusted); `url` is only ever an `https://` URL. */
 export type RunCheckItem = {
@@ -1278,6 +1313,9 @@ export type RunningSandbox = {
   visible: boolean;
   issueNumber: number;
   issueTitle: string | null;
+  /** The run's kind and pull request, so a review run reads `PR #<n>` (absent from servers that do not send them). */
+  kind?: RunKind;
+  prNumber?: number | null;
   runStatus: RunStatus;
   owner: Owner;
   image: string;

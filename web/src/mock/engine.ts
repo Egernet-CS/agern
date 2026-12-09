@@ -1,5 +1,5 @@
 // In-memory simulation of the Agern backend. Only loaded when VITE_MOCK=1.
-import { PROJECT_ICON_MAX_BYTES, PROJECT_ICON_TYPES, STEERABLE_ROLES } from '../api/types';
+import { ACTIVE_RUN_STATUSES, PROJECT_ICON_MAX_BYTES, PROJECT_ICON_TYPES, STEERABLE_ROLES } from '../api/types';
 import type {
   AgentMessage,
   AgentSession,
@@ -617,7 +617,7 @@ export function chatInput(s: AgentSession, text: string, by: User, attachments: 
       if (db.closedSessions.has(s.id)) return;
       try {
         if (!cmd || cmd === 'help') {
-          systemReply(s, ['/factory run <issue>      start a pipeline run for an issue', '/factory status           list runs in this project', '/factory approve [runId]  approve a run waiting for a human', '/factory cancel <runId>   cancel a run', '/factory releases         list the releases of this project and their progress', '/factory release create <name> [description]', '/factory release add <name> <issue>…', '/factory release remove <issue>…', '/factory release approve <name>  merge a release that is ready to release (owner only)', '/factory help             this help'].join('\n'));
+          systemReply(s, ['/factory run <issue>      start a pipeline run for an issue', '/factory review <pr>      review and merge a pull request a person opened on GitHub', '/factory status           list runs in this project', '/factory approve [runId]  approve a run waiting for a human', '/factory cancel <runId>   cancel a run', '/factory releases         list the releases of this project and their progress', '/factory release create <name> [description]', '/factory release add <name> <issue>…', '/factory release remove <issue>…', '/factory release approve <name>  merge a release that is ready to release (owner only)', '/factory help             this help'].join('\n'));
         } else if (cmd === 'releases') {
           const list = releasesOf(s.repo);
           systemReply(s, list.length ? list.map(releaseSummary).join('\n\n') : `No releases in ${s.repo} yet.`);
@@ -647,7 +647,11 @@ export function chatInput(s: AgentSession, text: string, by: User, attachments: 
           } else systemReply(s, 'Usage: /factory release create <name> [description] | add <name> <issue>… | remove <issue>… | approve <name>', 'warn');
         } else if (cmd === 'status') {
           const runs = [...db.runs.values()].filter((r) => r.repo === s.repo).slice(0, 6);
-          systemReply(s, runs.length ? runs.map((r) => `${r.id.slice(0, 8)}  #${r.issueNumber}  ${r.status.padEnd(11)} ${r.issueTitle}`).join('\n') : 'No runs in this project.');
+          // Like the server: a review run reads `PR #<n> <title>`.
+          systemReply(s, runs.length ? runs.map((r) => `${r.id.slice(0, 8)}  ${r.kind === 'review' ? `PR #${r.prNumber}` : `#${r.issueNumber}`}  ${r.status.padEnd(11)} ${r.issueTitle}`).join('\n') : 'No runs in this project.');
+        } else if (cmd === 'review') {
+          const r = startReviewRun(s.repo, Number(arg?.replace('#', '')), by);
+          systemReply(s, `Started review run ${r.id} for pull request #${r.prNumber} "${r.issueTitle}" by @${r.review?.author} (${r.status}). Follow it at /p/${s.repo}/runs/${r.id}`);
         } else if (cmd === 'run') {
           const r = startRun(s.repo, Number(arg?.replace('#', '')), by, s.id);
           systemReply(s, `Started run ${r.id.slice(0, 8)} for #${r.issueNumber} "${r.issueTitle}". Follow it at /p/${s.repo}/runs/${r.id}`);
@@ -894,8 +898,11 @@ function setRunStatus(r: Run, status: Run['status'], ts: string) {
   const left = r.status === 'needs_human' && status !== 'needs_human';
   r.status = status;
   if (left) runLeftNeedsHuman(r);
-  if (['merged', 'failed', 'cancelled', 'ready'].includes(status)) {
+  if (['merged', 'failed', 'cancelled', 'ready', 'changes_requested'].includes(status)) {
     r.endedAt = ts;
+    // A review run merged its pull request: it can no longer be reviewed.
+    const pull = r.kind === 'review' && status === 'merged' ? mockPulls[r.repo]?.find((p) => p.number === r.prNumber) : undefined;
+    if (pull) pull.state = 'merged';
     const issue = db.issues[r.repo]?.find((i) => i.number === r.issueNumber);
     if (issue) {
       issue.activeRunId = null;
@@ -921,10 +928,12 @@ function runStage(r: Run, role: StageRole, round: number, plan: Plan, startMs: n
   const p = new Player(live ? 'live' : 'instant', live ? Date.now() : startMs);
   const prevBuilder = [...r.stages].reverse().find((x) => x.role === 'builder' && x.sessionId);
   // A fix round is a new session that resumes the previous builder's conversation (--resume).
+  // Like the backend: a review run's sessions are titled with its pull request; they belong to no issue.
+  const review = r.kind === 'review';
   const s = newSession(r.repo, role, owner, {
     runId: r.id,
-    issueNumber: r.issueNumber,
-    title: `${role} · #${r.issueNumber}${round > 0 ? ` · round ${round}` : ''}`,
+    issueNumber: review ? null : r.issueNumber,
+    title: `${role} · ${review ? `PR #${r.prNumber}` : `#${r.issueNumber}`}${round > 0 ? ` · round ${round}` : ''}`,
     parentSessionId: role === 'builder' && round > 0 ? prevBuilder?.sessionId ?? null : null,
   }, p.endMs);
   const stage = r.stages.find((x) => x.role === role && x.round === round && x.status === 'pending') ?? pendingStage(r, role, round);
@@ -988,7 +997,7 @@ function runStage(r: Run, role: StageRole, round: number, plan: Plan, startMs: n
     summary = upd ? `Merged ${upd.target} and resolved the ${upd.migrations.length ? 'migration clash' : 'conflict'}; tests green.` : round > 0 ? 'Addressed review findings; tests green.' : 'Implemented the spec; 9 tests added, all green.';
   } else if (role === 'approver') {
     verdict = plan.approver;
-    steps = approverScript(plan.approver, `${r.issueTitle} (#${r.issueNumber})`);
+    steps = approverScript(plan.approver, `${r.issueTitle} (${review ? `PR #${r.prNumber}` : `#${r.issueNumber}`})`);
     summary = plan.approver === 'APPROVE'
       ? 'All reviewers pass; merging.\n\n- **Security:** cart ownership is checked in `CartRoutes.kt`.\n- **Code:** quantity handling now lives in `mergeQuantities()`.\n- **Tests:** `./gradlew build` is green.'
       : 'New payment-provider dependency not covered by the spec. A human should confirm.';
@@ -1123,6 +1132,125 @@ function pipeline(r: Run, plan: Plan, owner: User, startMs: number) {
   spec();
 }
 
+// ---------------------------------------------------------------- review runs (docs/ARCHITECTURE.md §6 "Review runs")
+
+/** A pull request a person opened on GitHub, as the mock's review runs read it. Title, author and refs are untrusted. */
+type MockPull = { number: number; title: string; author: string; headRef: string; baseRef: string; linkedIssue: number | null; state: 'open' | 'merged' };
+
+/** The pull requests people opened, per repository (the mock has no other source of them). */
+const mockPulls: Record<string, MockPull[]> = {
+  'web-shop': [
+    // Its review run is seeded and merges it.
+    { number: 118, title: 'Show delivery estimates on the product page', author: 'dana-k', headRef: 'feature/delivery-estimates', baseRef: 'main', linkedIssue: null, state: 'open' },
+    { number: 124, title: 'Remember the chosen currency across visits', author: 'mikkel', headRef: 'currency-cookie', baseRef: 'main', linkedIssue: 65, state: 'open' },
+    { number: 131, title: 'Add a size guide to the product pages', author: 'dana-k', headRef: 'size-guide', baseRef: 'main', linkedIssue: null, state: 'open' },
+  ],
+};
+
+/** The summary of a review run's spec-writer and builder, like the server's. */
+const REVIEW_SKIPPED = 'Skipped (external pull request)';
+
+/** Like the server's `POST /api/projects/{repo}/review-runs`: the same refusals, codes and messages (those the mock can meet). */
+export function startReviewRun(repo: string, prNumber: number, owner: User, plan?: Partial<Plan>, createdMs = Date.now()): Run {
+  if (!Number.isInteger(prNumber) || prNumber < 1) throw new MockError(400, 'bad_request', 'prNumber must be a pull request number (1 or more)');
+  const all = [...db.runs.values()].filter((x) => x.repo === repo);
+  const pull = mockPulls[repo]?.find((p) => p.number === prNumber);
+  if (!pull) throw new MockError(404, 'not_found', `Pull request #${prNumber} not found`);
+  if (pull.state !== 'open') throw new MockError(409, 'pull_request_not_open', `Pull request #${prNumber} is ${pull.state}; only open pull requests can be reviewed.`);
+  if (all.some((x) => x.kind !== 'review' && x.prNumber === prNumber))
+    throw new MockError(409, 'pull_request_own', `Pull request #${prNumber} was opened by Agern; it is reviewed by its own run.`);
+  const active = all.find((x) => x.kind === 'review' && x.prNumber === prNumber && ACTIVE_RUN_STATUSES.includes(x.status));
+  if (active) throw new MockError(409, 'active_run_exists', `Pull request #${prNumber} already has an active run (run ${active.id}, ${active.status}). Cancel it or wait for it to end.`);
+  const id = uid();
+  const r: Run = {
+    id,
+    repo,
+    issueNumber: 0,
+    issueTitle: pull.title,
+    issueKind: 'task',
+    status: 'queued',
+    round: 0,
+    maxRounds: 0,
+    updateRounds: 0,
+    maxUpdateRounds: 0,
+    // Local only: Agern never pushes for a review run.
+    branch: `factory/review-${prNumber}-${id.replace(/[^a-z0-9]/gi, '').slice(0, 8).toLowerCase()}`,
+    prNumber,
+    prUrl: `https://github.com/${ORG}/${repo}/pull/${prNumber}`,
+    owner: ownerOf(owner),
+    startedBySessionId: null,
+    error: null,
+    createdAt: iso(createdMs),
+    updatedAt: iso(createdMs),
+    endedAt: null,
+    stages: [],
+    sandbox: runSandboxFor(repo),
+    sandboxVm: null,
+    projectFiles: null,
+    releaseId: null,
+    baseBranch: pull.baseRef,
+    conversation: { sessionId: null, review: 'none', followUpFrom: null },
+    mergePolicy: policyOf(repo),
+    mergedOnGitHub: false,
+    mergedBy: null,
+    checkReruns: [],
+    kind: 'review',
+    review: { author: pull.author, headRef: pull.headRef, headSha: fakeSha(), baseRef: pull.baseRef, linkedIssue: pull.linkedIssue },
+  };
+  for (const role of ['spec-writer', 'builder'] as StageRole[]) {
+    Object.assign(pendingStage(r, role, 0), { status: 'skipped', summary: REVIEW_SKIPPED, startedAt: r.createdAt, endedAt: r.createdAt });
+  }
+  for (const role of [...reviewers, 'approver'] as StageRole[]) pendingStage(r, role, 0);
+  db.runs.set(r.id, r);
+  touchRun(r, iso(createdMs));
+  const full: Plan = { changes: {}, approver: 'APPROVE', liveFrom: () => true, ...plan };
+  if (createdMs < Date.now() - 1000) reviewPipeline(r, full, owner, createdMs);
+  else setTimeout(() => reviewPipeline(r, full, owner, Date.now()), 900);
+  return r;
+}
+
+/** A review run's pipeline: the four reviewers, then the approver and the merge; any CHANGES ends it `changes_requested`. */
+function reviewPipeline(r: Run, plan: Plan, owner: User, startMs: number) {
+  const fail = () => r.status === 'cancelled';
+  setRunStatus(r, 'reviewing', iso(startMs));
+  let pending = reviewers.length;
+  let end = startMs;
+  for (const role of reviewers) {
+    runStage(r, role, 0, plan, startMs, owner, (t) => {
+      end = Math.max(end, t);
+      if (--pending > 0 || fail()) return;
+      const asking = r.stages.filter((x) => reviewers.includes(x.role) && x.verdict === 'CHANGES').map((x) => x.role);
+      if (asking.length) {
+        for (const st of r.stages) if (st.role === 'approver' && st.status === 'pending') Object.assign(st, { status: 'skipped', endedAt: iso(end) });
+        r.error = `Reviewers request changes: ${asking.join(', ')}. The review was posted on pull request #${r.prNumber}; start a new review run when the author has pushed fixes.`;
+        dropSandbox(r.id);
+        setRunStatus(r, 'changes_requested', iso(end));
+        return;
+      }
+      dropSandbox(r.id);
+      setRunStatus(r, 'approving', iso(end + 400));
+      runStage(r, 'approver', 0, plan, end + 400, owner, (t2, stage) => {
+        if (fail()) return;
+        if (r.mergePolicy === 'github') {
+          r.error = null;
+          setRunStatus(r, 'ready', iso(t2 + 1500));
+          return;
+        }
+        if (stage.verdict === 'ESCALATE') r.error = `The approver escalated: ${stage.summary}`;
+        else if (r.mergePolicy === 'owner_approves') {
+          r.error = `The approver recommends merging: ${stage.summary} This project requires the run owner's approval before every merge.`;
+        }
+        setRunStatus(r, stage.verdict === 'APPROVE' && r.mergePolicy !== 'owner_approves' ? 'merged' : 'needs_human', iso(t2 + 1500));
+      });
+    });
+  }
+}
+
+/** Like the server: what a review run refuses (it never changes its pull request). */
+function refuseReviewRun(r: Run, what: string) {
+  if (r.kind === 'review') throw new MockError(409, 'review_run', `A review run cannot be ${what}; start a new review run on the pull request instead.`);
+}
+
 // ---------------------------------------------------------------- update and merge (docs/ARCHITECTURE.md §6 "Retrying a run")
 
 const targetOf = (r: Run) => r.baseBranch ?? 'main';
@@ -1178,6 +1306,7 @@ function refuseMerge(r: Run, kind: 'migration' | 'conflict', ts: string) {
 /** Like the server's "Update from base branch": the same round as "Update and merge", or a clean one on demand. */
 export function updateRunFromBase(r: Run, by: User): Run {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can update it');
+  refuseReviewRun(r, 'updated from its base branch');
   if (!by.claudeCredentialKind) throw new MockError(422, 'claude_credential_required', 'Register a Claude credential in Settings first');
   if (!updatableOnDemand(r)) throw new MockError(409, 'update_unavailable', 'Cannot update this run from its base branch');
   if (updatable(r)) return updateRun(r, by);
@@ -1186,6 +1315,7 @@ export function updateRunFromBase(r: Run, by: User): Run {
 
 export function updateRun(r: Run, by: User, trigger: RunUpdate['trigger'] = 'owner', instantAt?: number, onDemand = false): Run {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can update and merge it');
+  refuseReviewRun(r, 'updated and merged');
   if (!by.claudeCredentialKind) throw new MockError(422, 'claude_credential_required', 'Register a Claude credential in Settings first');
   if (!onDemand && !updatable(r)) throw new MockError(409, 'retry_mode_unavailable', 'Cannot update and merge this run');
   if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'The changes from the conversation are being reviewed; update when the reviews are in');
@@ -1860,6 +1990,7 @@ export function setRunPartial(r: Run, by: User, partial: boolean) {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can change whether it is a partial delivery');
   if (r.releaseId || r.kind === 'sync')
     throw new MockError(409, 'partial_not_supported', "A release run's issue is closed by its release; partial delivery does not apply.");
+  if (r.kind === 'review') throw new MockError(409, 'partial_not_supported', 'A review run belongs to no issue; partial delivery does not apply.');
   if (r.status !== 'needs_human') throw new MockError(409, 'run_not_waiting', `Run is ${r.status}, not needs_human`);
   if (!!r.partial === partial) return;
   r.partial = partial;
@@ -1878,9 +2009,10 @@ export function approveRun(r: Run, by: User, closeIssue?: boolean) {
   }
   if (r.status !== 'needs_human') throw new MockError(409, 'conflict', 'Run is not waiting for a human.');
   if (closeIssue !== undefined) {
+    if (!closeIssue && r.kind === 'review') throw new MockError(409, 'partial_not_supported', 'A review run belongs to no issue; partial delivery does not apply.');
     if (!closeIssue && (r.releaseId || r.kind === 'sync'))
       throw new MockError(409, 'partial_not_supported', "A release run's issue is closed by its release; partial delivery does not apply.");
-    if (!r.releaseId && r.kind !== 'sync') setRunPartial(r, by, !closeIssue);
+    if (!r.releaseId && r.kind !== 'sync' && r.kind !== 'review') setRunPartial(r, by, !closeIssue);
   }
   const adv = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
   if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'Changes from the conversation are being reviewed; wait for the reviews.');
@@ -1935,6 +2067,7 @@ const shortSha = () => Math.random().toString(16).slice(2, 9).padEnd(7, '0');
 /** Like the backend: the owner's message to the run's advisor while it needs a human. Same checks and codes. */
 export function talkToRun(r: Run, text: string, by: User): { status: 'accepted'; sessionId: string } {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can talk to its agent');
+  refuseReviewRun(r, 'talked to');
   if (r.status !== 'needs_human') throw new MockError(409, 'run_not_waiting', `Run is ${r.status}; the agent can only be talked to while the run needs a human`);
   if (!text.trim()) throw new MockError(400, 'bad_request', 'text must not be empty');
   if (text.length > 100_000) throw new MockError(400, 'bad_request', 'text is too long');
@@ -2008,6 +2141,7 @@ function followUpReview(r: Run, owner: User) {
 /** Like the backend's "Review again". */
 export function reviewRun(r: Run, by: User) {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can review it again');
+  refuseReviewRun(r, 'reviewed again');
   if (r.status !== 'needs_human') throw new MockError(409, 'run_not_waiting', `Run is ${r.status}; the agent can only be talked to while the run needs a human`);
   if (r.conversation.review === 'running') throw new MockError(409, 'review_in_progress', 'Changes from the conversation are being reviewed; wait for the reviews.');
   const s = r.conversation.sessionId ? db.sessions.get(r.conversation.sessionId) : undefined;
@@ -2843,6 +2977,7 @@ function checkMode(opts: RetryOptions, mode: RetryMode | undefined): RetryMode {
 
 export function retryRun(r: Run, mode: RetryMode | undefined, by: User): Run {
   if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can retry it');
+  refuseReviewRun(r, 'retried');
   if (r.releaseId) throw new MockError(409, 'release_run', "This run builds an issue of a release; retry the issue on the release's page");
   if (r.status === 'needs_human') {
     const opts = retryOptionsFor(r);
@@ -3415,6 +3550,37 @@ function seed() {
       base: 'main',
     },
   });
+  // Review runs of pull requests people opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"): PR #118 was reviewed and
+  // merged; PR #124's code reviewer asked for changes, so the run ended `changes_requested` (the pull request stays open).
+  startReviewRun('web-shop', 118, alice, { changes: {}, liveFrom: never }, Date.now() - 55 * 60_000);
+  startReviewRun('web-shop', 124, alice, {
+    changes: {}, liveFrom: never,
+    structured: {
+      code: [
+        {
+          verdict: 'CHANGES',
+          headline: 'The currency cookie is read without validation and the new code has no tests.',
+          summary: 'Remembering the currency works in the happy path, but an unknown currency code from the cookie breaks the price formatting, and nothing tests the cookie.',
+          checked: ['The cookie is set with `SameSite=Lax` and `Secure`', 'Prices still come from `PriceService`'],
+          findings: [
+            {
+              severity: 'major', file: 'src/main/kotlin/shop/currency/CurrencyCookie.kt', line: 18, endLine: 27, detail: '',
+              problem: 'The currency code from the cookie is used as it is.',
+              impact: 'A cookie with an unknown code makes every price on the page fail to format.',
+              reproduce: ['Set the cookie `currency=XYZ`', 'Open any product page: the prices are empty'],
+              fix: 'Fall back to the shop\'s default currency when the code is not one of the supported ones.',
+            },
+            {
+              severity: 'minor', file: 'src/test/kotlin/shop/currency/CurrencyCookieTest.kt', line: 1, detail: '',
+              problem: 'No test covers reading or writing the cookie.',
+              impact: 'A regression in the cookie handling ships unnoticed.',
+              fix: 'Add tests for a valid code, an unknown code and a missing cookie.',
+            },
+          ],
+        },
+      ],
+    },
+  }, Date.now() - 20 * 60_000);
   // Finished, but its migration clashes with one that landed on main meanwhile: "Update and merge" is offered.
   startRun('data-pipeline', 3, alice, null, { changes: {}, liveFrom: never, refuseMerge: 'migration' }, Date.now() - 30 * 60_000);
   // Updated once after a merge conflict, then merged (history).

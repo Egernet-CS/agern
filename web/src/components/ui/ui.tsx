@@ -63,6 +63,8 @@ const RUN_TONE: Record<RunStatus, string> = {
   cancelled: 'idle',
   // Passed every reviewer; the pull request waits on GitHub (merge policy `github`). An existing tone, no new colour.
   ready: 'pass',
+  // A review run whose reviewers asked for changes: the warning tone of needs_human, no new colour.
+  changes_requested: 'escalate',
 };
 /** [kind] `sync`: a merged run that brought a release up to date reads "up to date" (it merged nothing). */
 export function RunStatusPill({ status, kind }: { status: RunStatus; kind?: string }) {

@@ -293,6 +293,23 @@ class FakeGitOps : GitOps {
         worktrees += "$branch <- ${startFrom ?: baseBranch}"
         return "origin/$baseBranch"
     }
+    /** Every review worktree created, as `"<branch> <- pull/<n> @ <headSha>"`. */
+    val reviewWorktrees = CopyOnWriteArrayList<String>()
+    /** When set, [createReviewWorktree] throws it (e.g. a [dk.egernet.factory.git.PullHeadMismatch]). */
+    @Volatile var reviewWorktreeError: Exception? = null
+    override fun createReviewWorktree(
+        id: AgentIdentity, mainDir: Path, worktree: Path, branch: String, baseBranch: String, prNumber: Int, headSha: String,
+        headRef: String, home: Path,
+    ): String {
+        reviewWorktreeError?.let { throw it }
+        Files.createDirectories(worktree)
+        afterWorktree(worktree)
+        reviewWorktrees += "$branch <- pull/$prNumber @ $headSha"
+        return "origin/$baseBranch"
+    }
+    /** What [authors] answers. */
+    @Volatile var commitAuthors: List<String> = emptyList()
+    override fun authors(worktree: Path, baseRef: String, home: Path, max: Int) = commitAuthors.take(max)
     override fun commitsAhead(worktree: Path, baseRef: String, home: Path) = commits
     /** What [head] answers; tests move it to simulate a commit. */
     @Volatile var headSha = "0000000000000000000000000000000000000001"

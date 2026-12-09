@@ -175,6 +175,23 @@ reached, or the server restarts while it runs. The run page shows the error in r
 
 \screenshot{35-run-retry-desktop}{Retrying a failed run.}{run-retry}
 
+\section{Review a pull request someone opened}\label{sec:review-run}
+
+A pull request that a person opened on GitHub, not Agern, can go through the same reviewers, approver
+and merge as a run, in a \emph{review run}. There is no spec-writer and no builder: the four reviewers
+read the change, and the approver judges it against the pull request's description and the issue it
+links (\texttt{Closes \#12}). Start one with \cmd{/factory review 123} in the project chat, where 123
+is the pull request's number (the chat agent and the HTTP API can start one too). The pull request
+must be open, not a draft, and come from a branch of the project's own repository; pull requests from
+forks are not supported yet.
+
+Agern never changes the pull request: it does not push, rebase or update it. When a reviewer asks for
+changes, Agern posts all verdicts as one comment on the pull request and the run ends as
+\ui{changes requested}; once the author has pushed fixes, start a new review run. When all pass, the
+merge policy decides as for any run. Agern merges exactly the commit it reviewed: if new commits arrive
+before the merge, it comments and stops, and a new review run is needed. Nothing is commented on an
+issue, and no issue is closed by Agern.
+
 \section{The merged result}\label{sec:merged}
 
 A run that the approver (or you) approved ends as \ui{merged} (figure~\ref{fig:run-merged}). The

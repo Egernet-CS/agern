@@ -698,7 +698,10 @@ data class RunDto(
     val checks: RunChecksDto? = null,
     /** Set while the run sleeps before retrying an operation that failed for lack of network; null otherwise. */
     val waiting: RunWaitDto? = null,
-    /** [RunKind]: `issue`, or `sync` for a run that brings a release up to date (it has no issue: [issueNumber] is 0). */
+    /**
+     * [RunKind]: `issue`, `sync` for a run that brings a release up to date, or `review` for a review run of a pull request
+     * a person opened (both have no issue: [issueNumber] is 0).
+     */
     val kind: String = RunKind.ISSUE,
     /** A sync run: the commit it last pushed to its release branch; null before (and for every other run). */
     val syncPushedSha: String? = null,
@@ -725,6 +728,8 @@ data class RunDto(
     val projectFiles: RunProjectFilesDto? = null,
     /** The failed checks Agern re-ran before the merge, oldest first (docs/ARCHITECTURE.md §6 "Automatic re-run"). */
     val checkReruns: List<RunCheckRerunDto> = emptyList(),
+    /** A review run: the pull request it reviews (docs/ARCHITECTURE.md §6 "Review runs"); null for every other kind. */
+    val review: RunReviewDto? = null,
 )
 
 /**
@@ -809,6 +814,30 @@ object RunKind {
     const val ISSUE = "issue"
     /** Merges the default branch into a release branch; belongs to no issue. */
     const val SYNC = "sync"
+    /**
+     * Reviews and merges a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"); belongs to no
+     * issue (its issue number is 0) and never changes the pull request.
+     */
+    const val REVIEW = "review"
+}
+
+/**
+ * What a review run reviews (docs/ARCHITECTURE.md §6 "Review runs"). All of it comes from GitHub (untrusted, plain text):
+ * the pull request's [author], its head branch [headRef] at the reviewed commit [headSha], its base [baseRef] and the
+ * issue its description links ([linkedIssue], e.g. `Fixes #12`).
+ */
+@Serializable
+data class RunReviewDto(
+    val author: String, val headRef: String, val headSha: String, val baseRef: String, val linkedIssue: Int? = null,
+)
+
+/** [RunReviewDto] as stored on the run: also the commit authors kept as `Co-authored-by` lines in the squash commit. */
+@Serializable
+data class RunReviewInfo(
+    val author: String, val headRef: String, val headSha: String, val baseRef: String, val linkedIssue: Int? = null,
+    val coAuthors: List<String> = emptyList(),
+) {
+    fun toDto() = RunReviewDto(author, headRef, headSha, baseRef, linkedIssue)
 }
 
 /**
@@ -1227,6 +1256,9 @@ data class RunningSandboxDto(
     val slots: Int = 0,
     /** The memory all of the run's containers may use together: [memory] × (command containers + services, of both sandboxes). */
     val memoryTotal: String = memory,
+    /** The run's [RunKind] and pull request, so a review run is named by its pull request (it has no issue). */
+    val kind: String = RunKind.ISSUE,
+    val prNumber: Int? = null,
 )
 
 /**
@@ -1501,8 +1533,13 @@ object RunStatus {
      * (docs/ARCHITECTURE.md §6 "Checks before a merge"). Survives a restart, like [NEEDS_HUMAN].
      */
     const val WAITING_FOR_CHECKS = "waiting_for_checks"
+    /**
+     * A review run whose reviewers asked for changes, or whose pull request must be updated before it can be merged: the
+     * review was posted on the pull request (docs/ARCHITECTURE.md §6 "Review runs"). Terminal.
+     */
+    const val CHANGES_REQUESTED = "changes_requested"
     val ACTIVE = setOf(QUEUED, SPEC, BUILDING, REVIEWING, APPROVING, WAITING_FOR_CHECKS, NEEDS_HUMAN)
-    val TERMINAL = setOf(MERGED, FAILED, CANCELLED, READY)
+    val TERMINAL = setOf(MERGED, FAILED, CANCELLED, READY, CHANGES_REQUESTED)
     val ALL = ACTIVE + TERMINAL
 }
 

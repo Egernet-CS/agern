@@ -9,6 +9,7 @@ const SECTIONS = [
   'Seeing projects in the organization',
   'Chat, issues and labels',
   'Runs: branches and pull requests',
+  'Review runs: pull requests opened by a person',
   'Changing .github/workflows/*',
   'Checks before a merge',
   'Re-running failed checks',

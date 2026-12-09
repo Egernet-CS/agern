@@ -112,7 +112,14 @@ data class GhComment(val user: GhLogin? = null, val body: String? = null, @Seria
 
 @Serializable data class GhPull(val number: Int, @SerialName("html_url") val htmlUrl: String, val state: String = "open")
 
-@Serializable data class GhRef(val ref: String = "", val sha: String = "")
+/**
+ * A pull request's head or base: branch [ref] at commit [sha], in repository [repo] (null when GitHub reports none, e.g.
+ * the head of a pull request whose fork was deleted).
+ */
+@Serializable data class GhRef(val ref: String = "", val sha: String = "", val repo: GhHeadRepo? = null)
+
+/** The repository of a pull request's head or base: `owner/name`. */
+@Serializable data class GhHeadRepo(@SerialName("full_name") val fullName: String = "")
 
 /** A GitHub release ([GitHubClient.releaseByTag], [GitHubClient.createRelease]): its page. */
 @Serializable data class GhRelease(@SerialName("html_url") val htmlUrl: String = "")
@@ -139,6 +146,10 @@ data class GhPullInfo(
     /** Its title and description (untrusted text; GitHub sends a null body for an empty description). */
     val title: String = "",
     val body: String? = null,
+    /** A draft pull request (not ready for review). */
+    val draft: Boolean = false,
+    /** Who opened it. */
+    val user: GhLogin? = null,
 )
 
 /**
@@ -510,9 +521,10 @@ interface GitHubClient {
     fun createPull(org: String, repo: String, head: String, base: String, title: String, body: String): GhPull
     /**
      * Squash-merges a pull request. [expectedHeadSha], when given, makes GitHub refuse (409) if the head branch moved
-     * since it was read; refusals surface as [GitHubException].
+     * since it was read; [message], when given, is the squash commit's message (e.g. `Co-authored-by` lines); refusals
+     * surface as [GitHubException].
      */
-    fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String? = null)
+    fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String? = null, message: String? = null)
     /** A file's raw content on [ref] (a branch name), or null when it does not exist there. */
     fun getFile(org: String, repo: String, path: String, ref: String): String?
     /** A file's raw bytes on [ref], at most [maxBytes] of them (the rest is not read); null when the file does not exist. */
@@ -908,10 +920,11 @@ class HttpGitHub(
             }
         }
 
-        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?) {
+        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?, message: String?) {
             ok(send("PUT", "/repos/${enc(org)}/${enc(repo)}/pulls/$number/merge",
                 buildJsonObject {
                     put("merge_method", "squash"); put("commit_title", title)
+                    if (message != null) put("commit_message", message)
                     if (expectedHeadSha != null) put("sha", expectedHeadSha)
                 }), "merge pull request")
         }

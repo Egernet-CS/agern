@@ -97,6 +97,10 @@ class McpServer(
         Tool("factory_start_run", "Start a pipeline run (spec → build → 4 reviews → approval → merge) for an issue of this project. " +
             "Runs with the credentials of the user who owns this chat.",
             schema(Triple("issueNumber", "integer", "Issue number"), required = listOf("issueNumber"))),
+        Tool("factory_start_review_run", "Start a review run on an open pull request of this project that a person opened on GitHub: " +
+            "4 reviews → approval → merge, without spec or build. Agern never changes the pull request. Runs with the credentials " +
+            "of the user who owns this chat.",
+            schema(Triple("prNumber", "integer", "Pull request number"), required = listOf("prNumber"))),
         Tool("factory_list_runs", "List pipeline runs of this project, newest first.",
             schema(Triple("activeOnly", "boolean", "Only runs that are not finished"))),
         Tool("factory_get_run", "Get a pipeline run with its stages, verdicts and findings.",
@@ -410,6 +414,10 @@ class McpServer(
                     val r = factory.startRun(owner, repo, int("issueNumber") ?: return toolError("issueNumber is required"), grant.sessionId)
                     "Started run ${r.id} for #${r.issueNumber} (${r.status}). Follow it with factory_get_run." +
                         dk.egernet.factory.FactoryService.overlapSentence(r)
+                }
+                "factory_start_review_run" -> {
+                    val r = factory.startReviewRun(owner, repo, int("prNumber") ?: return toolError("prNumber is required"), grant.sessionId)
+                    dk.egernet.factory.FactoryService.reviewStartedReply(r)
                 }
                 "factory_list_runs" -> AppJson.encodeToString(runs,
                     factory.listRuns(owner, repo, args["activeOnly"]?.jsonPrimitive?.contentOrNull == "true").map { it.copy(stages = emptyList()) })

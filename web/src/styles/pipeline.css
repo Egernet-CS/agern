@@ -143,6 +143,11 @@
   font-size: 11.5px;
   fill: var(--text-3);
 }
+/* Why a node is in its state, on the line below it: "(external pull request)" fits the narrowest box. */
+.pn-state-note {
+  font-size: 10px;
+  fill: var(--text-3);
+}
 /* The merge node's target (a branch name): in its own case, without letter-spacing, so long names fit. */
 .pn-target {
   font-size: 11.5px;

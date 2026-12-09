@@ -412,6 +412,10 @@ class FactoryService(
     suspend fun startRun(user: UserRecord, repo: String, issueNumber: Int, startedBySession: UUID?): RunDto =
         runs.toDto(orchestrator.start(user, repo, issueNumber, startedBySession))
 
+    /** Starts a review run of pull request [prNumber] as [user] (docs/ARCHITECTURE.md §6 "Review runs"). */
+    suspend fun startReviewRun(user: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?): RunDto =
+        runs.toDto(orchestrator.startReview(user, repo, prNumber, startedBySession))
+
     /** Visibility-checked run lookup. */
     suspend fun visibleRun(user: UserRecord, runId: UUID): RunRecord {
         val r = runs.get(runId) ?: throw notFound("Run not found")
@@ -589,10 +593,14 @@ class FactoryService(
                 val run = startRun(owner, repo, n, session.id)
                 "Started run ${run.id} for #$n \"${run.issueTitle}\" (status ${run.status})." + overlapSentence(run)
             }
+            "review" -> {
+                val n = parts.getOrNull(1)?.removePrefix("#")?.toIntOrNull() ?: return "Usage: /factory review <pull request number>"
+                reviewStartedReply(startReviewRun(owner, repo, n, session.id))
+            }
             "status" -> {
                 val list = runs.list(repo, activeOnly = false, limit = 10)
                 if (list.isEmpty()) "No runs in $repo yet." else list.joinToString("\n", "Runs in $repo (newest first):\n") {
-                    "• ${it.id}  ${if (it.isSync) "sync" else "#${it.issueNumber}"} ${it.issueTitle} — ${it.status}" +
+                    "• ${it.id}  ${runRef(it)} ${it.issueTitle} — ${it.status}" +
                         (if (it.round > 0) " (fix round ${it.round}/${it.maxRounds})" else "") +
                         (it.prUrl?.let { u -> " $u" } ?: "") + (it.error?.let { e -> "\n    $e" } ?: "")
                 }
@@ -617,7 +625,7 @@ class FactoryService(
                         0 -> return "None of your runs in $repo is waiting for approval."
                         1 -> candidates.first().id
                         else -> return "Several runs wait for approval; give the run id:\n" +
-                            candidates.joinToString("\n") { "• ${it.id}  #${it.issueNumber} ${it.issueTitle}" }
+                            candidates.joinToString("\n") { "• ${it.id}  ${runRef(it)} ${it.issueTitle}" }
                     }
                 }
                 if (update) return retryCommand(owner, repo, listOf(id.toString(), "update"))
@@ -687,6 +695,7 @@ class FactoryService(
         val run = visibleRun(owner, id)
         if (run.repo != repo) throw notFound("Run not found in this project")
         if (run.isSync) throw dk.egernet.factory.pipeline.Orchestrator.syncNotRetried()
+        if (run.isReview) return dk.egernet.factory.pipeline.Orchestrator.reviewRunText(run, "retrying")
         val mode = when (args.getOrNull(1)?.lowercase()) {
             null -> null
             "update" -> RetryMode.UPDATE
@@ -764,6 +773,18 @@ class FactoryService(
         }
 
         /** The reply to a run's approval (`/factory approve`, `factory_approve_run`). */
+        /** How chat replies name a run: `#<issue>`, `PR #<n>` for a review run, `sync` for a sync run. */
+        fun runRef(r: RunRecord): String = when {
+            r.isSync -> "sync"
+            r.isReview -> "PR #${r.prNumber}"
+            else -> "#${r.issueNumber}"
+        }
+
+        /** The reply of `/factory review` and `factory_start_review_run`. */
+        fun reviewStartedReply(r: RunDto): String =
+            "Started review run ${r.id} for pull request #${r.prNumber} \"${r.issueTitle}\" by @${r.review?.author ?: "unknown"} " +
+                "(${r.status}). Follow it with factory_get_run."
+
         fun approvedRunReply(r: RunDto): String {
             val u = r.updates.lastOrNull()
             if (r.status == RunStatus.BUILDING && u != null && u.status == dk.egernet.factory.db.UpdateStatus.RUNNING) {
@@ -920,6 +941,7 @@ class FactoryService(
         val HELP = """
             |Factory commands (handled by Agern, not sent to Claude):
             |  /factory run <issue>       start a pipeline run for an issue in this project
+            |  /factory review <pr>      review and merge a pull request a person opened on GitHub
             |  /factory status            list recent runs in this project
             |  /factory approve [runId] [update] [keep-open|close]   merge a run that waits for a human (owner only; not when
             |                             the project merges on GitHub); keep-open: merge and keep the issue open (partial

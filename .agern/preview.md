@@ -52,6 +52,14 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   ignores lower case" needs a human for failed checks while Agern keeps watching its commit, and issue #82
   "Lazy-load the product gallery" needs a human while its checks run again on GitHub ("Waiting: checks were
   re-run on GitHub").
+- Review runs (a run that reviews and merges a pull request a person opened on GitHub): `/p/web-shop`, "Runs",
+  has two, named "Review of PR #<n> <title>" with "by @<author>": "Review of PR #124 Remember the chosen currency
+  across visits" (`changes requested`: the code reviewer asked for changes with two findings; approver, merge and
+  needs-human skipped; the "Changes requested:" banner) and "Review of PR #118 Show delivery estimates on the product
+  page" (`merged`). On their run pages the spec-writer and builder nodes read "skipped (external pull request)", and the
+  first node (`PR #<n>`) opens the pull request detail. In a chat, `/factory review 131` starts a new one (PR #131 is
+  open; `/factory review 124` works too, as its earlier run has ended). In `window.__agernMock.runs('web-shop')` they
+  have `kind: 'review'`, `issueNumber: 0` and their `prNumber`.
 - Sandboxes: `web-shop` has an approved sandbox. Its merged run of issue #47 shows "review sandbox ✓"
   in the run page's sandbox line; the `ux` stage's transcript has a command block with the `review`
   chip (the app started in the read-only review sandbox). `/p/web-shop/sandbox` shows the build row

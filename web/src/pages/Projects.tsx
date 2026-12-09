@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, isRunWorking, isSessionActive, type Project } from '../api';
+import { api, isReviewRun, isRunWorking, isSessionActive, runLabel, type Project } from '../api';
 import { NewProjectDialog, tokenCanCreate } from '../components/ui/NewProjectDialog';
 import { Art, Empty, ErrorBox, Loading, Notice, ProjectIcon, TokenHelpLink } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
@@ -102,7 +102,15 @@ export function ProjectsPage() {
           {waiting.map((r) => (
             <Link key={r.id} to={`/p/${r.repo}/runs/${r.id}`} className="strip-item strip-item--warn">
               <span className="strip-k">needs human</span>
-              <span className="mono">{r.repo}{r.kind === 'sync' ? ' · sync' : `#${r.issueNumber}`}</span> {r.issueTitle}
+              {isReviewRun(r) ? (
+                <>
+                  <span className="mono">{r.repo}</span> {runLabel(r)}
+                </>
+              ) : (
+                <>
+                  <span className="mono">{r.repo}{r.kind === 'sync' ? ' · sync' : `#${r.issueNumber}`}</span> {r.issueTitle}
+                </>
+              )}
               <span className="muted"> · {r.owner.username}</span>
             </Link>
           ))}

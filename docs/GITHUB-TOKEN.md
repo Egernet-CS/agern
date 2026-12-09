@@ -53,6 +53,16 @@ A run writes a spec, builds on its own branch, opens a pull request, gets it rev
 - **Fine-grained:** Repository permissions: **Contents**: read & write, **Issues**: read & write, **Pull requests**: read & write, **Metadata**: read. Organization permissions: none. Requesting team reviewers (merge policy) may additionally need the organization permission **Members**: read; this is not verified.
 - **If missing:** The run fails at its push step, or when it opens or merges the pull request, with GitHub’s refusal as the reason.
 
+## Review runs: pull requests opened by a person
+
+*In Agern: `/help/github-token#review-runs`*
+
+A review run reads a pull request someone opened on GitHub, fetches its head commit, reads the issue it links, gets it reviewed and merges it; Agern comments on and labels only the pull request and never pushes to it.
+
+- **Classic:** `repo`.
+- **Fine-grained:** Repository permissions: **Contents**: read & write, **Issues**: read, **Pull requests**: read & write, **Metadata**: read. Organization permissions: none. The same as a run’s reviews and merge, plus reading pull requests: **Contents** to fetch the pull request’s head and merge it, **Issues**: read for the issue it links. The merge also needs the permissions for checks before a merge.
+- **If missing:** Starting the review run fails with GitHub’s refusal (or `Pull request #… not found` when the token cannot read it); without write access, commenting on or merging the pull request is refused by GitHub, and the run shows the refusal.
+
 ## Changing `.github/workflows/*`
 
 *In Agern: `/help/github-token#workflows`*

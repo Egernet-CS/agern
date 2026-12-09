@@ -211,6 +211,7 @@ export const httpApi: Api = {
 
   projectRuns: (repo) => get(`/api/projects/${enc(repo)}/runs`),
   startRun: (repo, issueNumber) => post(`/api/projects/${enc(repo)}/runs`, { issueNumber }),
+  startReviewRun: (repo, prNumber) => post(`/api/projects/${enc(repo)}/review-runs`, { prNumber }),
   createMemberLabels: (repo) => post(`/api/projects/${enc(repo)}/workspace/labels`, {}),
   runs: (filter = {}) => {
     const q = new URLSearchParams();

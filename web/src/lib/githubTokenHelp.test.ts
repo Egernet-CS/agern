@@ -16,7 +16,7 @@ test('unknown scopes (fine-grained, unknown kind, no token) give no verdict', ()
 });
 
 test('repo and read:org cover runs, checks and new projects', () => {
-  for (const id of ['projects', 'chat', 'runs', 'checks', 'rerun-checks', 'releases', 'new-project']) {
+  for (const id of ['projects', 'chat', 'runs', 'review-runs', 'checks', 'rerun-checks', 'releases', 'new-project']) {
     assert.deepEqual(featureCoverage(feature(id), ['read:org', 'repo']), { state: 'covered', missing: [], missingRecommended: [] }, id);
   }
 });
@@ -70,7 +70,7 @@ test('other errors link nowhere', () => {
 test('every feature is complete and the ids are unique', () => {
   const ids = FEATURES.map((f) => f.id);
   assert.equal(new Set(ids).size, ids.length);
-  for (const id of ['projects', 'chat', 'runs', 'workflows', 'checks', 'rerun-checks', 'releases', 'new-project']) assert.ok(ids.includes(id), id);
+  for (const id of ['projects', 'chat', 'runs', 'review-runs', 'workflows', 'checks', 'rerun-checks', 'releases', 'new-project']) assert.ok(ids.includes(id), id);
   for (const f of FEATURES) {
     assert.ok(f.title.trim() && f.what.trim() && f.ifMissing.trim(), f.id);
     assert.ok(f.classic.required.length, f.id);

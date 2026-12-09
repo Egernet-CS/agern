@@ -310,6 +310,12 @@ export interface Api {
 
   projectRuns(repo: string): Promise<Run[]>;
   startRun(repo: string, issueNumber: number): Promise<Run>;
+  /**
+   * Starts a review run of an open pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"). 400
+   * `bad_request`, 404 `not_found`, 409 `pull_request_not_open` / `pull_request_draft` / `pull_request_own` /
+   * `fork_not_supported` / `pull_request_unsupported` / `active_run_exists`, 422 `claude_credential_required`.
+   */
+  startReviewRun(repo: string, prNumber: number): Promise<Run>;
   /** Creates the missing member labels of a workspace project with the caller's token (403 `labels_forbidden`). */
   createMemberLabels(repo: string): Promise<MemberLabelsResult>;
   /** `active`: not finished (incl. needs_human). `status`: only these statuses. Both given: both apply. */

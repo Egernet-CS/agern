@@ -31,7 +31,14 @@ export type NodeView = {
   head: string | null;
   /** The merge node's target line (a branch, "release", "GitHub"); null on other nodes. `title` is `${head} ${target}`. */
   target: string | null;
+  /** Why the node is in its state, said with the state ("skipped (external pull request)"); null on most nodes. */
+  stateNote: string | null;
 };
+
+/** The state text of [n] as the diagram shows and announces it: `skipped (external pull request)`. */
+export const stateText = (n: Pick<NodeView, 'state' | 'stateNote'>) => `${STATE_TEXT[n.state]}${n.stateNote ? ` (${n.stateNote})` : ''}`;
+
+export const STATE_TEXT: Record<NodeState, string> = { pending: 'pending', running: 'running', done: 'done', failed: 'failed', skipped: 'skipped', stale: 'waiting' };
 
 export const ROLE_TITLE: Record<NodeId, string> = {
   issue: 'issue',
@@ -116,16 +123,26 @@ export function stagesFor(run: Run, role: StageRole): Stage[] {
 
 const TERMINAL_FAIL = ['failed', 'cancelled'];
 
+/** Why a review run's spec-writer and builder are skipped (docs/ARCHITECTURE.md §6 "Review runs"). */
+export const EXTERNAL_PR = 'external pull request';
+
 export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Record<NodeId, NodeView> {
   const modelFor = (st: Stage | null, role: StageRole) => st?.model || (st?.sessionId && sessions.get(st.sessionId)?.model) || DEFAULT_MODELS[role];
   const nodes = {} as Record<NodeId, NodeView>;
-  const base = (id: NodeId): NodeView => ({ id, title: ROLE_TITLE[id], sub: null, model: null, state: 'pending', verdict: null, tone: null, stage: null, startedAt: null, endedAt: null, note: null, round: null, head: null, target: null });
+  const base = (id: NodeId): NodeView => ({ id, title: ROLE_TITLE[id], sub: null, model: null, state: 'pending', verdict: null, tone: null, stage: null, startedAt: null, endedAt: null, note: null, round: null, head: null, target: null, stateNote: null });
 
   const sync = run.kind === 'sync';
-  // A sync run belongs to no issue: its first node is the release branch it brings up to date.
+  const reviewRun = run.kind === 'review';
+  // A review run ends `changes_requested` without the approver, a merge or a human (docs/ARCHITECTURE.md §6 "Review runs").
+  const changesRequested = run.status === 'changes_requested';
+  const ended = TERMINAL_FAIL.includes(run.status) || changesRequested;
+  // A sync run belongs to no issue: its first node is the release branch it brings up to date. A review run's first node is
+  // the pull request a person opened, with its author.
   nodes.issue = sync
     ? { ...base('issue'), title: 'sync', sub: run.issueTitle, state: 'done', note: run.baseBranch, startedAt: run.createdAt }
-    : { ...base('issue'), title: `#${run.issueNumber}`, sub: run.issueTitle, state: 'done', note: run.issueKind, startedAt: run.createdAt };
+    : reviewRun
+      ? { ...base('issue'), title: run.prNumber ? `PR #${run.prNumber}` : 'pull request', sub: run.issueTitle, state: 'done', note: run.review ? `by @${run.review.author}` : null, startedAt: run.createdAt }
+      : { ...base('issue'), title: `#${run.issueNumber}`, sub: run.issueTitle, state: 'done', note: run.issueKind, startedAt: run.createdAt };
 
   // Run.round counts fix rounds: 0 is the initial build, 1..maxRounds are fix rounds.
   const currentRound = Math.max(run.round, latestStage(run, 'builder')?.round ?? 0);
@@ -154,7 +171,13 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
         if (prev) n.note = `${roundName(prev.round, run)}: ${prev.verdict}`;
       }
       if (st.status === 'running' && TERMINAL_FAIL.includes(run.status)) n.state = 'failed';
-    } else if (TERMINAL_FAIL.includes(run.status)) n.state = 'skipped';
+      if (st.status === 'pending' && changesRequested) n.state = 'skipped';
+    } else if (ended) n.state = 'skipped';
+    // A review run never writes a spec or builds: the pull request is the person's.
+    if (reviewRun && (role === 'spec-writer' || role === 'builder')) {
+      n.state = 'skipped';
+      n.stateNote = EXTERNAL_PR;
+    }
     if (role === 'builder' && st && st.round > 0) {
       const u = updateOf(st.round, run);
       n.note = u ? `update round ${u.number}/${u.maxRounds}` : `fix round ${st.round}/${run.maxRounds}`;
@@ -169,7 +192,7 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
   const started = cur.some((s) => s && s.status !== 'pending');
   nodes.gate = {
     ...base('gate'),
-    state: doneCount === 4 ? 'done' : started ? (TERMINAL_FAIL.includes(run.status) ? 'failed' : 'running') : TERMINAL_FAIL.includes(run.status) ? 'skipped' : 'pending',
+    state: doneCount === 4 ? 'done' : started ? (ended ? 'failed' : 'running') : ended ? 'skipped' : 'pending',
     sub: `${doneCount}/4 in`,
     verdict: doneCount === 4 ? (anyChanges ? 'CHANGES' : 'ALL PASS') : null,
     tone: doneCount === 4 ? (anyChanges ? 'changes' : 'pass') : null,
@@ -195,7 +218,7 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
     title: `${head} ${target}`,
     head,
     target,
-    state: run.status === 'merged' ? 'done' : TERMINAL_FAIL.includes(run.status) ? 'skipped' : 'pending',
+    state: run.status === 'merged' ? 'done' : ended ? 'skipped' : 'pending',
     sub: mergedOnGitHub ? 'merged on GitHub' : run.status === 'ready' ? `${prSub ?? 'PR'} · waiting on GitHub` : prSub,
     tone: run.status === 'merged' ? 'pass' : null,
     verdict: run.status === 'merged' ? 'MERGED' : null,
@@ -230,8 +253,8 @@ export function buildNodes(run: Run, sessions: Map<string, AgentSession>): Recor
   }
   nodes.human = {
     ...base('human'),
-    state: run.status === 'needs_human' ? 'running' : approvedByHuman ? 'done' : sync || TERMINAL_FAIL.includes(run.status) || run.status === 'merged' || run.status === 'ready' ? 'skipped' : 'pending',
-    sub: run.status === 'needs_human' ? waitingSub : approvedByHuman ? 'approved by owner' : sync || run.status === 'merged' || run.status === 'ready' ? 'not needed' : onGitHub ? 'review on GitHub' : '/factory approve',
+    state: run.status === 'needs_human' ? 'running' : approvedByHuman ? 'done' : sync || ended || run.status === 'merged' || run.status === 'ready' ? 'skipped' : 'pending',
+    sub: run.status === 'needs_human' ? waitingSub : approvedByHuman ? 'approved by owner' : sync || changesRequested || run.status === 'merged' || run.status === 'ready' ? 'not needed' : onGitHub ? 'review on GitHub' : '/factory approve',
     tone: run.status === 'needs_human' ? 'escalate' : approvedByHuman ? 'pass' : null,
     verdict: run.status === 'needs_human' ? 'WAITING' : approvedByHuman ? 'APPROVED' : null,
   };
@@ -277,8 +300,11 @@ export const roundName = (round: number, run?: RoundsOf): string => {
   return round === 0 ? 'build' : `fix round ${round}`;
 };
 
-/** The run's selectable conversation node: while it needs a human, or once it has a conversation. */
-export const humanSelectable = (run: Run) => run.status === 'needs_human' || run.conversation.sessionId !== null;
+/**
+ * The run's selectable conversation node: while it needs a human, or once it has a conversation. A review run has no
+ * conversation (talking to the agent is refused).
+ */
+export const humanSelectable = (run: Run) => run.kind !== 'review' && (run.status === 'needs_human' || run.conversation.sessionId !== null);
 
 export function rounds(run: Run): { round: number; stages: Stage[] }[] {
   const by = new Map<number, Stage[]>();

@@ -838,6 +838,16 @@ class ReleaseStore(private val db: Db) {
     ) == 1
 
     /** The base branch recorded for member repository [repo] of release [id], or null. */
+    /**
+     * Whether a release recorded pull request [prNumber] of [repo] as its own (the release pull request of the project
+     * repository, or of a member repository): Agern opened it (docs/ARCHITECTURE.md §6 "Review runs").
+     */
+    fun ownsPull(repo: String, prNumber: Int): Boolean = (db.queryOne(
+        """SELECT (SELECT count(*) FROM releases WHERE repo = ? AND pr_number = ?) +
+                  (SELECT count(*) FROM release_repos WHERE repo = ? AND pr_number = ?) AS n""",
+        repo, prNumber, repo, prNumber,
+    ) { it.getInt("n") } ?: 0) > 0
+
     fun repoBase(id: UUID, repo: String): String? =
         db.queryOne("SELECT base_branch FROM release_repos WHERE release_id = ? AND repo = ?", id, repo) { it.getString("base_branch") }
 

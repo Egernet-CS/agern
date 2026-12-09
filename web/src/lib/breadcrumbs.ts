@@ -23,8 +23,8 @@ export const projectPageCrumbs = (repo: string, label: string): Crumb[] => [...p
 /** A release page; `releaseName` undefined while it loads (or when it is not found). */
 export const releaseCrumbs = (repo: string, releaseName?: string): Crumb[] => [...releasesCrumbs(repo), { label: releaseName || RELEASE_FALLBACK }];
 
-/** The run fields the run trail needs. */
-export type RunCrumbSource = { id: string; issueNumber: number; kind?: RunKind; releaseId?: string | null };
+/** The run fields the run trail needs (`prNumber`: a review run is named `PR #<n>`). */
+export type RunCrumbSource = { id: string; issueNumber: number; kind?: RunKind; prNumber?: number | null; releaseId?: string | null };
 
 /**
  * A run page. A run in a release (its `releaseId`, never the browser history) gets the release and the releases
