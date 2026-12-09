@@ -339,6 +339,7 @@ class Services(
                 FakeGitHub.seeded(cfg.githubOrg).apply {
                     filesDir = cfg.dataDir.resolve("fake-github")
                     checksDir = cfg.dataDir.resolve("fake-github-checks")
+                    pullsDir = cfg.dataDir.resolve("fake-github-pulls")
                 }
             } else {
                 HttpGitHub(cfg.githubApiUrl, gitHost.trimEnd('/'), health)
