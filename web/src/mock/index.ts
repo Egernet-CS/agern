@@ -106,6 +106,7 @@ import {
   MockError,
   ORG,
   issueMembers,
+  startReviewRun,
   startRun,
   stopSession,
   workspaceOf,
@@ -680,6 +681,12 @@ export const mockApi: Api = {
   adminDeleteProjectFiles: (repo) => ok(() => projectFiles.adminDelete(repo, me())),
 
   projectRuns: (repo) => ok(() => (project(repo), [...db.runs.values()].filter((r) => r.repo === repo).sort(byNewest))),
+  startReviewRun: (repo, prNumber) =>
+    ok(() => {
+      project(repo);
+      needClaude();
+      return startReviewRun(repo, prNumber, me());
+    }),
   createMemberLabels: (repo) => ok(() => (project(repo), { created: [], missing: [] })),
   startRun: (repo, n) =>
     ok(() => {
@@ -940,8 +947,16 @@ export const mockApi: Api = {
 };
 
 
-/** A run as the screenshot tour's hook lists it. */
-type MockRunRef = { id: string; issueNumber: number; issueTitle: string; status: Run['status']; createdAt: string };
+/** A run as the screenshot tour's hook lists it. A review run has `issueNumber` 0 and its pull request in `prNumber`. */
+type MockRunRef = {
+  id: string;
+  kind: NonNullable<Run['kind']>;
+  issueNumber: number;
+  prNumber: number | null;
+  issueTitle: string;
+  status: Run['status'];
+  createdAt: string;
+};
 /** A release as the screenshot tour's hook lists it. */
 type MockReleaseRef = { id: string; name: string; status: Release['status'] };
 
@@ -963,7 +978,15 @@ window.__agernMock = {
     [...db.runs.values()]
       .filter((r) => r.repo === repo)
       .sort(byNewest)
-      .map((r) => ({ id: r.id, issueNumber: r.issueNumber, issueTitle: r.issueTitle, status: r.status, createdAt: r.createdAt })),
+      .map((r) => ({
+        id: r.id,
+        kind: r.kind ?? 'issue',
+        issueNumber: r.issueNumber,
+        prNumber: r.prNumber,
+        issueTitle: r.issueTitle,
+        status: r.status,
+        createdAt: r.createdAt,
+      })),
   releases: (repo) => releasesOf(repo).map((r) => ({ id: r.id, name: r.name, status: r.status })),
   addRuns: (repo, count) => addExtraRuns(repo, count),
 };

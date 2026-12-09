@@ -492,6 +492,10 @@ input[type='checkbox'] {
 .kind--task {
   color: var(--kind-task);
 }
+/* A review run's badge in the run page's header, in place of the issue kind. */
+.kind--review {
+  color: var(--text-2);
+}
 .role {
   font: 600 0.72rem/1 var(--font-mono);
   padding: 4px 7px;
@@ -1760,7 +1764,8 @@ html.app-locked #root {
 .run-row:hover {
   border-color: var(--line-3);
 }
-.run-row--needs_human {
+.run-row--needs_human,
+.run-row--changes_requested {
   border-color: rgba(255, 120, 174, 0.4);
 }
 .rr-top {
@@ -1770,6 +1775,11 @@ html.app-locked #root {
 }
 .rr-top .mono {
   color: var(--text-3);
+}
+/* A run's name ("Review of PR #12") stays on one line; the title shrinks instead. */
+.rr-ref {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .rr-title {
   overflow: hidden;
@@ -2872,7 +2882,8 @@ html.app-locked #root {
 .band-run:hover {
   border-color: var(--line-3);
 }
-.band-run--needs_human {
+.band-run--needs_human,
+.band-run--changes_requested {
   border-color: rgba(255, 120, 174, 0.4);
 }
 .br-top {

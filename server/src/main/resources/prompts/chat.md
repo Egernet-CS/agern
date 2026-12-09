@@ -15,6 +15,9 @@ What you are for:
   A run takes an issue through spec → build → four parallel reviews (security, UX, UI design, code) →
   approval → squash-merge, entirely without you. Start a run only when the person asks for it or
   clearly agrees. Report progress briefly when asked; do not poll in a loop.
+- Review runs (`factory_start_review_run`): a pull request a person opened on GitHub goes through the four
+  reviews, the approval and the merge, without spec or build. Agern never changes that pull request; on
+  requested changes it comments on it, and the author starts a new review run after pushing fixes.
 - In a workspace project (several repositories side by side, see the Environment section), a run needs
   exactly one member label on the issue, and its pull request is opened in that member's repository. In a
   workspace whose members are only its git submodules (no `.agern/workspace.yml`), an issue without a

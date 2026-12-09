@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunUpdate, Stage, Verdict } from '../../api/types';
-import { approverEscalation, buildNodes, findingStatuses, fitChars, isFollowUp, middle, openBlockers, roundName } from './model.ts';
+import { approverEscalation, buildNodes, findingStatuses, fitChars, humanSelectable, isFollowUp, middle, openBlockers, roundName, stateText } from './model.ts';
 
 const approver = (round: number, verdict: Verdict | null, summary: string | null) =>
   ({ role: 'approver', round, verdict, summary, status: 'done' }) as unknown as Stage;
@@ -79,6 +79,85 @@ test('a sync run: spec-writer and approver skipped, nothing approved by a human,
   assert.equal(buildNodes({ ...r, baseBranch: null }, new Map()).merge.title, 'push release branch');
   assert.equal(buildNodes({ ...r, baseBranch: null }, new Map()).merge.target, 'release branch');
   assert.equal(n.merge.verdict, 'UP TO DATE');
+});
+
+// Review runs (docs/ARCHITECTURE.md §6 "Review runs")
+const reviewStage = (role: string, status: string, verdict: Verdict | null = null, summary: string | null = null) =>
+  ({ id: role, role, round: 0, status, verdict, summary, model: 'm', sessionId: null, startedAt: null, endedAt: null, findings: [] }) as unknown as Stage;
+const reviewRun = (status: Run['status'], reviews: Verdict[], approver: Stage | null, extra: Partial<Run> = {}) =>
+  ({
+    id: 'r', repo: 'demo-app', issueNumber: 0, issueTitle: 'Remember the chosen currency', issueKind: 'task', status, kind: 'review',
+    round: 0, maxRounds: 0, prNumber: 124, prUrl: 'https://github.com/o/demo-app/pull/124', baseBranch: 'main', targetRepo: null,
+    releaseId: null, mergePolicy: 'automatic', createdAt: '', endedAt: null, failureKind: null, checks: null,
+    review: { author: 'mikkel', headRef: 'currency-cookie', headSha: 'abcdef0123456789', baseRef: 'main', linkedIssue: 65 },
+    conversation: { sessionId: null, review: 'none', followUpFrom: null },
+    stages: [
+      reviewStage('spec-writer', 'skipped', null, 'Skipped (external pull request)'),
+      reviewStage('builder', 'skipped', null, 'Skipped (external pull request)'),
+      ...['security', 'ux', 'ui-design', 'code'].map((x, i) => reviewStage(x, 'done', reviews[i])),
+      ...(approver ? [approver] : []),
+    ],
+    ...extra,
+  }) as unknown as Run;
+
+test('a review run: the pull request first, spec-writer and builder skipped for the external pull request', () => {
+  const n = buildNodes(reviewRun('merged', ['PASS', 'PASS', 'PASS', 'PASS'], reviewStage('approver', 'done', 'APPROVE')), new Map());
+  assert.equal(n.issue.title, 'PR #124');
+  assert.equal(n.issue.sub, 'Remember the chosen currency');
+  assert.equal(n.issue.note, 'by @mikkel');
+  for (const role of ['spec-writer', 'builder'] as const) {
+    assert.equal(n[role].state, 'skipped');
+    assert.equal(n[role].stateNote, 'external pull request');
+    assert.equal(stateText(n[role]), 'skipped (external pull request)');
+  }
+  // Nothing else says why it is in its state.
+  assert.equal(stateText(n.security), 'done');
+  assert.equal(n.gate.verdict, 'ALL PASS');
+  assert.equal(n.approver.verdict, 'APPROVE');
+  assert.equal(n.merge.title, 'merge to main');
+  assert.equal(n.merge.state, 'done');
+  assert.equal(n.merge.sub, 'PR #124');
+  assert.equal(n.human.state, 'skipped');
+  // Never named like an issue or a sync run.
+  for (const v of Object.values(n)) {
+    assert.ok(!`${v.title} ${v.sub ?? ''} ${v.note ?? ''}`.includes('#0'), v.id);
+    assert.notEqual(v.title, 'sync');
+  }
+});
+
+test('a review run whose reviewers asked for changes: gate CHANGES, approver, merge and needs-human skipped', () => {
+  for (const approver of [null, reviewStage('approver', 'pending'), reviewStage('approver', 'skipped')]) {
+    const n = buildNodes(reviewRun('changes_requested', ['PASS', 'PASS', 'PASS', 'CHANGES'], approver), new Map());
+    assert.equal(n.gate.state, 'done');
+    assert.equal(n.gate.verdict, 'CHANGES');
+    assert.equal(n.gate.tone, 'changes');
+    assert.equal(n.code.verdict, 'CHANGES');
+    assert.equal(n.approver.state, 'skipped');
+    assert.equal(n.merge.state, 'skipped');
+    assert.equal(n.merge.verdict, null);
+    assert.equal(n.human.state, 'skipped');
+    assert.equal(n.human.sub, 'not needed');
+    assert.equal(n['spec-writer'].state, 'skipped');
+  }
+});
+
+test('a review run merges on GitHub under policy github, and has no conversation', () => {
+  const ready = reviewRun('ready', ['PASS', 'PASS', 'PASS', 'PASS'], reviewStage('approver', 'done', 'APPROVE'), { mergePolicy: 'github' });
+  assert.equal(buildNodes(ready, new Map()).merge.title, 'merge on GitHub');
+  const waiting = reviewRun('needs_human', ['PASS', 'PASS', 'PASS', 'PASS'], reviewStage('approver', 'done', 'ESCALATE', 'Needs a look'));
+  const n = buildNodes(waiting, new Map());
+  assert.equal(n.human.state, 'running');
+  assert.equal(n.human.verdict, 'WAITING');
+  assert.equal(humanSelectable(waiting), false);
+  assert.equal(humanSelectable({ ...waiting, kind: 'issue' } as Run), true);
+});
+
+test('an issue run never shows the external pull request text', () => {
+  const r = { ...reviewRun('merged', ['PASS', 'PASS', 'PASS', 'PASS'], reviewStage('approver', 'done', 'APPROVE')), kind: 'issue', issueNumber: 5 } as Run;
+  const n = buildNodes(r, new Map());
+  assert.equal(n.issue.title, '#5');
+  assert.equal(n['spec-writer'].stateNote, null);
+  assert.equal(stateText(n.builder), 'skipped');
 });
 
 // Merge policy (ARCHITECTURE §6 "Merge policy")

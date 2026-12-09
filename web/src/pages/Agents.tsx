@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, isRunActive, isSessionActive, type AgentSession } from '../api';
+import { api, isReviewRun, isRunActive, isSessionActive, runLabel, type AgentSession } from '../api';
 import { Empty, ErrorBox, Loading, RoleBadge, RunStatusPill, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
@@ -54,15 +54,16 @@ export function AgentsPage() {
           {runs.map((r) => (
             <Link key={r.id} to={`/p/${r.repo}/runs/${r.id}`} className={`band-run band-run--${r.status}`}>
               <div className="br-top">
-                <span className="mono br-repo">{r.repo}{r.kind === 'sync' ? ' · sync' : `#${r.issueNumber}`}</span>
+                <span className="mono br-repo">{r.repo}{r.kind === 'sync' ? ' · sync' : isReviewRun(r) ? '' : `#${r.issueNumber}`}</span>
                 <RunStatusPill status={r.status} kind={r.kind} />
               </div>
-              <div className="br-title">{r.issueTitle}</div>
+              {/* A review run is named with its pull request: "Review of PR #12 <title>". */}
+              <div className="br-title">{isReviewRun(r) ? runLabel(r) : r.issueTitle}</div>
               <div className="br-line">
                 <ConveyorMini run={r} />
                 <span className="muted small">{runStageLine(r)}</span>
               </div>
-              <div className="br-meta muted small">{r.owner.username} · {between(r.createdAt, null, now)}</div>
+              <div className="br-meta muted small">{r.review && <>by @{r.review.author} · </>}{r.owner.username} · {between(r.createdAt, null, now)}</div>
             </Link>
           ))}
         </section>
@@ -97,7 +98,7 @@ export function AgentsPage() {
                       <SessionStatusPill status={s.status} />
                     </div>
                   </td>
-                  <td data-label="project"><Link to={`/p/${s.repo}`}>{s.repo}</Link>{s.issueNumber && <span className="muted"> #{s.issueNumber}</span>}</td>
+                  <td data-label="project"><Link to={`/p/${s.repo}`}>{s.repo}</Link>{s.issueNumber ? <span className="muted"> #{s.issueNumber}</span> : null}</td>
                   <td data-label="owner">{s.owner.username === me.username ? <strong>you</strong> : s.owner.displayName || s.owner.username}</td>
                   <td data-label="doing" className="col-doing mono">
                     <span className="doing" title={s.lastActivity ?? ''}>{s.lastActivity ?? (s.kind === 'chat' || (s.kind === 'advisor' && s.status === 'idle') ? 'waiting for input' : 'starting…')}</span>

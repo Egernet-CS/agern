@@ -9,6 +9,9 @@ import java.util.concurrent.TimeUnit
 
 open class GitException(message: String) : RuntimeException(message)
 
+/** The head commit fetched for a pull request is not the one GitHub reported ([GitOps.createReviewWorktree]). */
+class PullHeadMismatch(message: String) : GitException(message)
+
 /**
  * [GitOps.push] or [GitOps.pushFastForward] was refused because the branch on the remote is not an ancestor of what was
  * pushed (it moved meanwhile). Nothing on the remote changed. [output] is git's output.
@@ -137,6 +140,23 @@ interface GitOps {
      * on [baseBranch]; null when the branch is found neither locally nor on the remote. Never throws.
      */
     fun branchCommits(id: AgentIdentity?, mainDir: Path, branch: String, baseBranch: String, home: Path): Int? = null
+    /**
+     * Creates a review run's worktree (docs/ARCHITECTURE.md §6 "Review runs") on the new local [branch] at the head commit
+     * of pull request [prNumber]: fetches [baseBranch] and `refs/pull/<prNumber>/head` from origin (never another remote)
+     * and refuses ([GitException]) when the fetched commit is not [headSha], the head GitHub reported. Returns the base ref.
+     * In fake-GitHub mode (no remote) the worktree starts at the local branch [headRef] when it exists, else at
+     * [baseBranch]. Nothing from the pull request is ever used as a git option or remote.
+     */
+    fun createReviewWorktree(
+        id: AgentIdentity, mainDir: Path, worktree: Path, branch: String, baseBranch: String, prNumber: Int, headSha: String,
+        headRef: String, home: Path,
+    ): String = createWorktree(id, mainDir, worktree, branch, baseBranch, home)
+    /**
+     * The distinct commit authors of `<baseRef>..HEAD` in [worktree] as `Name <email>`, in order of first appearance, at
+     * most [max]; names and emails without control characters, `<`, `>` or line breaks, each at most 200 characters;
+     * authors without an email are left out. Empty when it cannot be told.
+     */
+    fun authors(worktree: Path, baseRef: String, home: Path, max: Int = 50): List<String> = emptyList()
     fun commitsAhead(worktree: Path, baseRef: String, home: Path): Int
     /** The commit the worktree has checked out (`git rev-parse HEAD`). */
     fun head(worktree: Path, home: Path): String
@@ -376,6 +396,8 @@ class CliGitOps(
         /** The mode of a gitlink (a submodule pointer) in a tree. */
         const val GITLINK_MODE = "160000"
         val SHA_RE = Regex("[0-9a-f]{40}|[0-9a-f]{64}")
+        /** A pull request's head ref Agern may look up as a local branch (fake-GitHub mode only). */
+        val REVIEW_REF_RE = Regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
         /** The git commands that talk to the remote and are recorded (docs/ARCHITECTURE.md §6 "GitHub status"). */
         val RECORDED_COMMANDS = setOf("clone", "fetch", "push")
         /** What git and the servers say when a fetched commit does not exist there (as opposed to a remote it cannot reach). */
@@ -538,6 +560,59 @@ class CliGitOps(
         Files.createDirectories(worktree.parent)
         git(mainDir, home, id, "worktree", "add", "-B", branch, worktree.toString(), start)
         return base
+    }
+
+    override fun createReviewWorktree(
+        id: AgentIdentity, mainDir: Path, worktree: Path, branch: String, baseBranch: String, prNumber: Int, headSha: String,
+        headRef: String, home: Path,
+    ): String {
+        require(prNumber > 0) { "Invalid pull request number" }
+        require(baseBranch.isNotBlank() && !baseBranch.startsWith("-")) { "Invalid branch name" }
+        require(branch.isNotBlank() && !branch.startsWith("-")) { "Invalid branch name" }
+        val start: String
+        val base: String
+        if (localOnly) {
+            if (runCatching { git(mainDir, home, id, "rev-parse", "--verify", "--quiet", "refs/heads/$baseBranch") }.isFailure) {
+                git(mainDir, home, id, "branch", baseBranch, "HEAD")
+            }
+            base = baseRef(baseBranch)
+            val headOk = REVIEW_REF_RE.matches(headRef) && ".." !in headRef && !headRef.startsWith("-") &&
+                gitStatus(mainDir, home, null, "rev-parse", "--verify", "--quiet", "refs/heads/$headRef^{commit}", timeoutSec = 60).first == 0
+            start = if (headOk) "refs/heads/$headRef" else "refs/heads/$baseBranch"
+        } else {
+            if (!SHA_RE.matches(headSha)) throw GitException("Invalid head commit of pull request #$prNumber")
+            git(mainDir, home, id, "fetch", "origin", baseBranch)
+            base = baseRef(baseBranch)
+            git(mainDir, home, id, "fetch", "--no-tags", "origin", "refs/pull/$prNumber/head")
+            val fetched = git(mainDir, home, null, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeoutSec = 60).trim()
+            if (fetched != headSha) {
+                throw PullHeadMismatch("Pull request #$prNumber is at ${fetched.take(12)} on origin, not at ${headSha.take(12)} as GitHub reported")
+            }
+            start = headSha
+        }
+        Files.createDirectories(worktree.parent)
+        git(mainDir, home, id, "worktree", "add", "-B", branch, worktree.toString(), start)
+        return base
+    }
+
+    override fun authors(worktree: Path, baseRef: String, home: Path, max: Int): List<String> = try {
+        require(baseRef.isNotBlank() && !baseRef.startsWith("-")) { "Invalid ref" }
+        val out = git(worktree, home, null, "log", "--reverse", "--format=%aN%x00%aE%x00", "$baseRef..HEAD", "--", timeoutSec = 120)
+        fun clean(s: String) = s.filter { !it.isISOControl() && it != '<' && it != '>' }.trim().take(200)
+        val parts = out.split('\u0000')
+        val seen = LinkedHashSet<String>()
+        var i = 0
+        while (i + 1 < parts.size && seen.size < max) {
+            val name = clean(parts[i])
+            val email = clean(parts[i + 1])
+            i += 2
+            if (email.isEmpty()) continue
+            seen += if (name.isEmpty()) "<$email>" else "$name <$email>"
+        }
+        seen.toList()
+    } catch (e: Exception) {
+        log.warn("Listing the commit authors in {} failed: {}", worktree, e.message)
+        emptyList()
     }
 
     /** `refs/heads/<branch>` when it exists, else `refs/remotes/origin/<branch>` (fetched first when [id] is given), else null. */
