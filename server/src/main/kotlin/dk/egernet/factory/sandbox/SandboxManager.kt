@@ -1354,6 +1354,7 @@ class SandboxManager(
                 containers = containers, platforms = d.platforms.map { it.name },
                 slots = (b?.slotsHeld?.get() ?: 0) + (r?.slotsHeld?.get() ?: 0),
                 memoryTotal = SandboxConfig.formatMemory(d.memoryBytes * (containers.size + services).coerceAtLeast(1)),
+                kind = run.kind, prNumber = run.prNumber,
             )
         }.sortedBy { it.createdAt }
         val prepared = preparedImages()
