@@ -1,5 +1,5 @@
 // In-memory simulation of the Agern backend. Only loaded when VITE_MOCK=1.
-import { ACTIVE_RUN_STATUSES, PROJECT_ICON_MAX_BYTES, PROJECT_ICON_TYPES, STEERABLE_ROLES } from '../api/types';
+import { ACTIVE_RUN_STATUSES, MAX_BUILDING_RELEASES, MIN_BUILDING_RELEASES, PROJECT_ICON_MAX_BYTES, PROJECT_ICON_TYPES, STEERABLE_ROLES, isReleaseHeld } from '../api/types';
 import type {
   AgentMessage,
   AgentSession,
@@ -16,6 +16,7 @@ import type {
   GitHubReleaseMode,
   MergePolicy,
   Release,
+  ReleaseBuilding,
   ReleaseChecks,
   ReleasePull,
   ReleasePullChecks,
@@ -1591,7 +1592,11 @@ export function setProjectSettings(repo: string, body: Partial<ProjectSettings>)
   const pattern = validTagPattern(body.releaseTagPattern);
   if ('error' in pattern) throw new MockError(400, 'bad_request', pattern.error);
   const rerunChecks = body.rerunChecks ?? true;
-  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch, releaseTag, releaseTagPattern: pattern.pattern, githubRelease, rerunChecks };
+  const maxBuildingReleases = body.maxBuildingReleases ?? 1;
+  if (!Number.isInteger(maxBuildingReleases) || maxBuildingReleases < MIN_BUILDING_RELEASES || maxBuildingReleases > MAX_BUILDING_RELEASES) {
+    throw new MockError(400, 'bad_request', `maxBuildingReleases must be between ${MIN_BUILDING_RELEASES} and ${MAX_BUILDING_RELEASES}`);
+  }
+  p.settings = { mergePolicy: body.mergePolicy, reviewers, teamReviewers, baseBranch, releaseTag, releaseTagPattern: pattern.pattern, githubRelease, rerunChecks, maxBuildingReleases };
   for (const r of db.releases.values()) if (r.repo === repo) touchRelease(r);
 }
 
@@ -2224,7 +2229,7 @@ const RELEASE_NAME_RULE =
 function settingsOf(repo: string): ProjectSettings {
   return (
     db.projects.find((x) => x.name === repo)?.settings ?? {
-      mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true,
+      mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true, maxBuildingReleases: 1,
     }
   );
 }
@@ -2456,13 +2461,10 @@ export function assignIssues(repo: string, numbers: number[], releaseId: string 
       throw new MockError(409, 'release_issue_started', `Issue #${n} is ${state} in release "${source.name}"; only waiting, held or skipped issues can be taken out`);
     return [{ n, source }];
   });
-  // A ready release builds again for new issues: it needs the project's building slot.
+  // A ready release builds again for new issues: it needs a free building slot of the project.
   const adds = target ? nums.filter((n) => !target!.issues.some((x) => x.number === n)) : [];
   const pullAdds = target ? pulls.filter((n) => !target!.issues.some((x) => x.number === n)) : [];
-  if (target && target.status === 'ready' && adds.length + pullAdds.length) {
-    const other = releasesOf(repo).find((x) => x.id !== target!.id && isActiveRelease(x));
-    if (other) throw slotTaken();
-  }
+  if (target && target.status === 'ready' && adds.length + pullAdds.length) requireSlot(target);
   for (const { n, source } of moving) {
     source.issues = source.issues.filter((i) => i.number !== n);
     changed.add(source);
@@ -2520,7 +2522,8 @@ function releaseDue(id: string) {
   const r = db.releases.get(id);
   if (!r || r.status !== 'scheduled' || !r.scheduledAt) return;
   if (Date.parse(r.scheduledAt) > Date.now()) return armSchedule(r);
-  const busy = releasesOf(r.repo).find((x) => x.id !== r.id && (x.status === 'building' || x.status === 'paused'));
+  // Waits while every building slot is occupied, naming the oldest release in one; a held release never makes it wait.
+  const busy = slotHoldersWhenFull(r)[0];
   if (busy) {
     if (r.waitingFor?.id !== busy.id) {
       r.waitingFor = { id: busy.id, name: busy.name };
@@ -2784,8 +2787,100 @@ function evaluateRelease(r: Release) {
   if (owner) finishRelease(r, owner, true);
 }
 
-const slotTaken = () =>
-  new MockError(409, 'release_already_building', 'Another release of this project is building; it must finish before this one can build again');
+// Building slots (docs/ARCHITECTURE.md §6 "Building slots"), as the server's ReleaseStore: a release occupies one while
+// building or paused for a reason that resumes by itself; one paused by a person or for a credential is held.
+
+const occupiesSlot = (r: Release) => r.status === 'building' || (r.status === 'paused' && !isReleaseHeld(r));
+
+/** The releases of [repo] other than [exceptId] that occupy a building slot, oldest started first. */
+function slotHolders(repo: string, exceptId: string | null): Release[] {
+  return releasesOf(repo)
+    .filter((x) => x.id !== exceptId && occupiesSlot(x))
+    .sort((a, b) => (a.startedAt ?? '').localeCompare(b.startedAt ?? '') || a.id.localeCompare(b.id));
+}
+
+/** The releases occupying the slots when none is free for [r]; empty when one is. */
+function slotHoldersWhenFull(r: Release): Release[] {
+  const holders = slotHolders(r.repo, r.id);
+  return holders.length >= settingsOf(r.repo).maxBuildingReleases ? holders : [];
+}
+
+const SELF_RESUMING: Record<string, string> = { usage_limit: 'usage limit', network: 'network', upgrade: 'Agern upgrade' };
+
+/** 409 `release_already_building` with the server's text: the limit, the releases in the slots and the setting. */
+function noBuildingSlot(limit: number, holders: Release[]): MockError {
+  const list = holders
+    .map((h) => {
+      const held = h.issues.filter((i) => i.state === 'held').length;
+      const why = h.status === 'paused'
+        ? `paused: ${SELF_RESUMING[h.pause?.reason ?? ''] ?? h.pause?.reason ?? 'no reason'}, resumes by itself`
+        : held > 0 ? `building; ${held} held` : 'building';
+      return `"${h.name}" (${why})`;
+    })
+    .join(', ');
+  const m = holders.length;
+  return new MockError(
+    409, 'release_already_building',
+    `This project builds at most ${limit} ${limit === 1 ? 'release' : 'releases'} at once, and ${m} ${m === 1 ? 'is' : 'are'} in progress: ${list}. ` +
+      'Wait for one to finish, pause one, or have an admin raise "Releases building at once" in the project settings (⚙ on the project page).',
+  );
+}
+
+/**
+ * The file paths each mock run's spec names (the server reads them from the spec with `Overlaps.paths`). Seeded by the
+ * `parallel-releases` scenario; other runs name none.
+ */
+export const runSpecPaths = new Map<string, string[]>();
+
+/**
+ * `GET /api/releases/{id}/building` for [viewer]: the other building or paused releases of [r]'s project, the limit, the
+ * slots in use, and the files each shares with [r] (only between runs of the same member, members [viewer] can read).
+ */
+export function releaseBuildingOf(r: Release, viewer: User): ReleaseBuilding {
+  const active = releasesOf(r.repo)
+    .filter((x) => x.status === 'building' || x.status === 'paused')
+    .sort((a, b) => (a.startedAt ?? '').localeCompare(b.startedAt ?? '') || a.id.localeCompare(b.id));
+  const compare = r.status !== 'planning' && r.status !== 'scheduled' && r.status !== 'released' && r.status !== 'cancelled';
+  const members = db.workspaces[r.repo]?.members ?? [];
+  const readable = (repo: string | null) => {
+    const m = repo ? members.find((x) => x.repository === repo) : undefined;
+    return !m || canRead(m, viewer);
+  };
+  const filesOf = (x: Release) => {
+    const out = new Map<string, Set<string>>();
+    for (const i of x.issues) {
+      const run = i.runId ? db.runs.get(i.runId) : undefined;
+      if (!run || !readable(run.targetRepo ?? null)) continue;
+      const key = run.targetRepo ?? '';
+      const set = out.get(key) ?? new Set<string>();
+      for (const path of runSpecPaths.get(run.id) ?? []) set.add(path);
+      out.set(key, set);
+    }
+    return out;
+  };
+  const mine = compare ? filesOf(r) : new Map<string, Set<string>>();
+  return {
+    limit: settingsOf(r.repo).maxBuildingReleases,
+    inProgress: active.filter(occupiesSlot).length,
+    others: active
+      .filter((x) => x.id !== r.id)
+      .map((x) => {
+        const theirs = compare ? filesOf(x) : new Map<string, Set<string>>();
+        const shared = new Set<string>();
+        for (const [key, paths] of mine) for (const path of paths) if (theirs.get(key)?.has(path)) shared.add(path);
+        return {
+          id: x.id, name: x.name, status: x.status as 'building' | 'paused', pauseReason: x.pause?.reason ?? null, held: isReleaseHeld(x),
+          owner: x.owner?.username ?? null, files: [...shared].sort().slice(0, 20),
+        };
+      }),
+  };
+}
+
+/** Throws [noBuildingSlot] unless a building slot of [r]'s project is free for it. */
+function requireSlot(r: Release) {
+  const holders = slotHoldersWhenFull(r);
+  if (holders.length) throw noBuildingSlot(settingsOf(r.repo).maxBuildingReleases, holders);
+}
 
 const conflictOf = (r: Release) =>
   new MockError(409, 'release_not_ready', `Release is ${r.status === 'planning' ? 'in preparation' : RELEASE_STATUS_TEXT[r.status]}, not ready to release`);
@@ -2991,8 +3086,7 @@ function startReleaseAs(r: Release, by: User, from: 'planning' | 'scheduled') {
   if (!by.hasClaudeCredential) throw new MockError(422, 'claude_credential_required', 'Register a Claude credential in Settings first');
   if (!by.hasGithubToken) throw new MockError(403, 'forbidden', 'Register a GitHub token in Settings first');
   if (r.issues.length === 0) throw new MockError(409, 'release_empty', 'Add an issue before starting the release');
-  const other = releasesOf(r.repo).find((x) => x.id !== r.id && isActiveRelease(x));
-  if (other) throw new MockError(409, 'release_already_building', `Release "${other.name}" is already ${other.status} in this project; only one release at a time can build`);
+  requireSlot(r);
   const branch = `release/${r.name}`;
   if (releaseBranches.has(`${r.repo}:${branch}`)) throw new MockError(409, 'release_branch_exists', `The branch ${branch} already exists on GitHub`);
   releaseBranches.add(`${r.repo}:${branch}`);
@@ -3016,6 +3110,8 @@ export function resumeRelease(r: Release, by: User) {
   guardRelease(r, by, 'owner');
   if (r.status !== 'paused') throw new MockError(409, 'release_not_paused', `Release "${r.name}" is not paused`);
   if (!by.hasClaudeCredential) throw new MockError(422, 'claude_credential_required', 'Register a Claude credential in Settings first');
+  // A held release occupies no slot: it needs a free one to build again. Other pauses kept theirs.
+  if (isReleaseHeld(r)) requireSlot(r);
   r.status = 'building';
   r.pause = null;
   touchRelease(r);
@@ -3122,7 +3218,10 @@ export function retryReleaseIssue(r: Release, n: number, by: User, mode?: RetryM
     if (r.status === 'released') notEditable(r);
     guardRelease(r, by, 'owner');
     if (held.state !== 'held') throw new MockError(409, 'release_issue_not_held', `Issue #${n} is ${held.state}; only held or skipped issues can be retried`);
-    if (r.status === 'ready') Object.assign(r, { status: 'building', readyAt: null });
+    if (r.status === 'ready') {
+      requireSlot(r);
+      Object.assign(r, { status: 'building', readyAt: null });
+    }
     Object.assign(held, { state: 'waiting', note: `Retry: updates run ${oldRun.id} with \`${targetOf(oldRun)}\` and merges it`, retryMode: 'update' });
     touchRelease(r);
     advanceRelease(r);
@@ -3146,7 +3245,7 @@ function retryReleaseIssueOver(r: Release, n: number, by: User) {
   if (!it) throw new MockError(404, 'not_found', `Issue #${n} is not in release "${r.name}"`);
   if (it.state !== 'held' && it.state !== 'skipped') throw new MockError(409, 'release_issue_not_held', `Issue #${n} is ${it.state}; only held or skipped issues can be retried`);
   if (r.status === 'ready') {
-    if (releasesOf(r.repo).some((x) => x.id !== r.id && isActiveRelease(x))) throw slotTaken();
+    requireSlot(r);
     Object.assign(r, { status: 'building', readyAt: null });
   }
   const run = it.runId ? db.runs.get(it.runId) : undefined;
@@ -3197,7 +3296,7 @@ function seed() {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true, maxBuildingReleases: 1 },
   });
   db.projects = [
     proj('web-shop', 'Storefront and checkout for egernet.dk', 'Kotlin', 9, 4),
@@ -3919,6 +4018,36 @@ function seed() {
     Object.assign(it, { state: 'held', note: 'Cancelled with the release' });
   }
   Object.assign(promo, { status: 'cancelled', endedAt: ago(3 * 1440), updatedAt: ago(3 * 1440) });
+
+  // `?mock=parallel-releases` (docs/ARCHITECTURE.md §6 "Building slots"): web-shop builds two releases at once, the
+  // second one's specs name two files that 1.3's specs name too, and a third release is paused by alice (held).
+  if (scenario === 'parallel-releases') {
+    const shop = db.projects.find((x) => x.name === 'web-shop')!;
+    shop.settings = { ...shop.settings, maxBuildingReleases: 2 };
+    db.issues['web-shop'].push(
+      issue('web-shop', 90, 'feature', 'Express checkout for returning customers', 'bob', 2),
+      issue('web-shop', 91, 'task', 'Split the cart service into reads and writes', 'bob', 3),
+      issue('web-shop', 92, 'feature', 'Store pickup as a delivery option', 'alice', 4),
+      issue('web-shop', 93, 'task', 'Pickup slots in the order e-mail', 'alice', 4),
+    );
+    const runOf = (r: Release, n: number) => r.issues.find((i) => i.number === n)?.runId ?? null;
+    const paths = (r: Release, n: number, list: string[]) => {
+      const id = runOf(r, n);
+      if (id) runSpecPaths.set(id, list);
+    };
+    paths(building, 53, ['gradle/libs.versions.toml', 'src/main/kotlin/shop/Application.kt']);
+    paths(building, 58, ['src/main/kotlin/shop/coupon/CouponRoutes.kt', 'src/main/kotlin/shop/cart/CartService.kt']);
+    // Held: alice paused it; it waits for her and occupies no building slot.
+    const pickup = finished('pickup', 'Store pickup.', alice, [[92, {}]], 120);
+    pickup.issues.push(planned('web-shop', 93));
+    Object.assign(pickup, { status: 'paused', pause: { reason: 'manual', note: 'Paused by alice', resumeAt: null }, updatedAt: ago(90) });
+    // Building next to 1.3 (bob's): one issue merged, the next one running.
+    const checkout = finished('checkout', 'Express checkout.', bob, [[90, {}]], 30);
+    checkout.issues.push(planned('web-shop', 91));
+    paths(checkout, 90, ['src/main/kotlin/shop/Application.kt', 'src/main/kotlin/shop/cart/CartService.kt', 'web/src/checkout/Express.tsx']);
+    advanceRelease(checkout);
+    paths(checkout, 91, ['src/main/kotlin/shop/cart/CartService.kt', 'src/main/kotlin/shop/cart/CartReads.kt']);
+  }
 
   db.softwareRequests = [
     { id: uid(), name: 'imagemagick', reason: 'Generate product thumbnails in the image pipeline tests', repo: 'web-shop', requestedBy: 'bob', sessionId: null, status: 'pending', note: null, createdAt: ago(90), resolvedAt: null },

@@ -150,6 +150,7 @@ export const httpApi: Api = {
   releases: (repo) => get(`/api/projects/${enc(repo)}/releases`),
   release: (id) => get(`/api/releases/${enc(id)}`),
   releaseTotals: (id) => get(`/api/releases/${enc(id)}/totals`),
+  releaseBuilding: (id) => get(`/api/releases/${enc(id)}/building`),
   createRelease: (repo, body) => post(`/api/projects/${enc(repo)}/releases`, body),
   updateRelease: (id, body) => put(`/api/releases/${enc(id)}`, body),
   deleteRelease: (id) => del(`/api/releases/${enc(id)}`),

@@ -195,7 +195,7 @@ class ReleaseScheduler(
     /** Why the start of [r] failed with [e], for the recorded start failure; null when it is not one (wait instead). */
     private suspend fun startFailureReason(r: ReleaseRecord, e: Exception): String? = when (e) {
         is ApiException -> {
-            // Another release took the project's building slot in the meantime ("start now"): wait behind it instead.
+            // Another release took the last building slot of the project in the meantime ("start now"): wait instead.
             if (e.code == "release_already_building" && current(r).status == ReleaseStatus.SCHEDULED) null else e.message
         }
         else -> {

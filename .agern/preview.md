@@ -20,7 +20,15 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   `default`, `fresh` (new user, nothing set up), `noclaude`, `observer` (logged in as `bob`),
   `loggedout` (the login page: a known user such as `alice`, any password, any six-digit code but
   `000000`), `nosandbox`,
-  `usage-none`, `usage-high`, `usage-limit`, `upgrade-failed`, `upgrade-none`.
+  `usage-none`, `usage-high`, `usage-limit`, `upgrade-failed`, `upgrade-none`, `parallel-releases`.
+- Releases building at once (issue #202): `?mock=parallel-releases` is `default` plus: `web-shop` builds up to 2
+  releases at once (⚙ popover on `/p/web-shop`: "Releases building at once: 2", with "Change" and its dialog for
+  `alice`); a second building release `checkout` (bob's) whose specs name two files that release `1.3`'s specs name
+  too; and a release `pickup` paused by alice (held: it uses no building slot). The release page of `1.3` shows
+  "Also building in this project (2 of 2 building slots in use)" with `pickup` and `checkout`, and the warning
+  "Release "checkout" names the same files". In `default` (limit 1) the same page has no such section, and starting
+  the planned release `1.4` of `web-shop` is refused with "This project builds at most 1 release at once, and 1 is in
+  progress: "1.3" (building; 1 held). …". As `?mock=observer` the row has no "Change".
 - Automatic upgrades: `/admin` has the "Upgrades" card first. `default`: version 0.1.1 is available
   and waits for one run and two agents; `upgrade-failed`: the upgrade to 0.1.1 failed (error notice)
   and release `1.3` of `web-shop` is paused for it (the notice links to it; its release page shows the

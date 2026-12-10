@@ -81,7 +81,16 @@ export type ProjectSettings = {
    * failed on infrastructure (ARCHITECTURE §6 "Checks before a merge"). Default true.
    */
   rerunChecks: boolean;
+  /**
+   * How many releases of the project may occupy a building slot at once, 1 to 10 (ARCHITECTURE §6 "Building slots").
+   * A release paused by a person or for a missing credential occupies none. Default 1.
+   */
+  maxBuildingReleases: number;
 };
+
+/** The bounds of [ProjectSettings.maxBuildingReleases]. */
+export const MIN_BUILDING_RELEASES = 1;
+export const MAX_BUILDING_RELEASES = 10;
 
 export type GitHubReleaseMode = 'off' | 'agern' | 'workflow';
 
@@ -473,8 +482,18 @@ export type ReleaseSync = {
   error?: string | null;
 };
 
-/** Building or paused: at most one per project. */
+/**
+ * Building or paused: started and not yet ready. Not every one occupies a building slot of its project: one paused by a
+ * person or for a missing credential is held and does not ([isReleaseHeld]).
+ */
 export const isReleaseActive = (r: Release) => r.status === 'building' || r.status === 'paused';
+
+/** Pause reasons that wait for a person: such a release is held and occupies no building slot. */
+export const HELD_PAUSE_REASONS: readonly string[] = ['manual', 'credentials'];
+
+/** Paused by a person or for a missing credential: occupies no building slot (ARCHITECTURE §6 "Building slots"). */
+export const isReleaseHeld = (r: Pick<Release, 'status' | 'pause'>) =>
+  r.status === 'paused' && HELD_PAUSE_REASONS.includes(r.pause?.reason ?? '');
 
 /** Released or cancelled: kept as history. */
 export const isReleaseFinished = (r: Release) => r.status === 'released' || r.status === 'cancelled';
@@ -1629,6 +1648,30 @@ export type RunTotals = { runId: string; time: TotalsTime; cost: Cost; byRole: T
 export type IssueTotals = { number: number; runs: number; time: TotalsTime; cost: Cost };
 
 /** `GET /api/releases/{id}/totals`: `issues` in build order; the rest covers every run of the release. */
+/**
+ * `GET /api/releases/{id}/building` (ARCHITECTURE §6 "Building slots"): the project's limit of releases building at once,
+ * how many occupy a slot now (this one included when it does), and the other releases that are building or paused,
+ * oldest started first.
+ */
+export type ReleaseBuilding = {
+  limit: number;
+  inProgress: number;
+  others: ReleaseBuildingOther[];
+};
+
+export type ReleaseBuildingOther = {
+  id: string;
+  name: string;
+  status: 'building' | 'paused';
+  pauseReason: string | null;
+  /** Paused by a person or for a missing credential: occupies no building slot. */
+  held: boolean;
+  /** Username of its owner. */
+  owner: string | null;
+  /** Paths both releases' linked runs' specs name; sorted, at most 20. Empty while this release is not started. */
+  files: string[];
+};
+
 export type ReleaseTotals = {
   releaseId: string;
   time: TotalsTime;

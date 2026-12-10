@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleasePull, type ReleaseRepo } from '../api';
+import { api, ApiError, isReleaseActive, isReleaseFinished, releaseReadiness, type Release, type ReleaseBuilding, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleasePull, type ReleaseRepo } from '../api';
 import { Inline } from '../components/chat/Markdown';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
@@ -16,7 +16,8 @@ import { gateStatusLine, pendingNames, type StatusTone } from '../lib/releaseGat
 import { issueWaitNote, networkBlockedIssue, releaseNetworkLine, runningWaitLine } from '../lib/networkWait';
 import { useFeed, useFeedReconnects, useLiveRelease, useProjectReleases } from '../lib/realtime';
 import { maxUsd } from '../lib/totals';
-import { useReleaseTotals } from '../lib/useTotals';
+import { useReleaseBuilding, useReleaseTotals } from '../lib/useTotals';
+import { HELD_NOTE, OVERLAP_HINT, overlapFiles, overlapTitle, slotsLine } from '../lib/releaseBuilding';
 import { useNow } from '../lib/useNow';
 import { IssueTotalsFigure, ReleaseTotalsCard } from '../components/ui/Totals';
 
@@ -86,6 +87,8 @@ export function ReleasePage() {
   const totals = useReleaseTotals(release && release.status !== 'planning' && release.status !== 'scheduled' ? release : null);
   const issueTotals = useMemo(() => new Map((totals.data?.issues ?? []).map((i) => [i.number, i])), [totals.data]);
   const costiest = useMemo(() => maxUsd(totals.data?.issues ?? []), [totals.data]);
+  // The other releases building in the project (docs/ARCHITECTURE.md §6 "Building slots"): not for a finished release.
+  const alsoBuilding = useReleaseBuilding(release && !isReleaseFinished(release) ? release : null, all.releases);
 
   if (deleted && !deletedByMe.current)
     return (
@@ -421,6 +424,7 @@ export function ReleasePage() {
           ) : (
             status === 'planning' && <p className="muted small">This release is a plan. Nothing is built until it is started.</p>
           )}
+          {!released && status !== 'cancelled' && alsoBuilding.data && <AlsoBuilding repo={repo} building={alsoBuilding.data} />}
           {!released && status !== 'cancelled' && (
             <ReleaseModeField release={release} isOwner={isOwner} isAdmin={me.isAdmin} busy={busy} onChange={setMode} />
           )}
@@ -800,6 +804,53 @@ export function ReleasePage() {
 }
 
 /** "at 14:05" today, else with the date. */
+/**
+ * "Also building in this project": the other building or paused releases of the project with the slots in use, and a
+ * warning for each that names the same files (docs/ARCHITECTURE.md §6 "Building slots"). Nothing when there are none.
+ * Names and paths are untrusted text and are rendered as text only.
+ */
+function AlsoBuilding({ repo, building }: { repo: string; building: ReleaseBuilding }) {
+  if (building.others.length === 0) return null;
+  return (
+    <section className="release-also" aria-labelledby="release-also-head">
+      <h2 id="release-also-head" className="release-also-head">
+        Also building in this project <span className="release-also-slots">{slotsLine(building)}</span>
+      </h2>
+      <ul className="release-also-list">
+        {building.others.map((o) => (
+          <li key={o.id}>
+            <Link to={`/p/${repo}/releases/${o.id}`}>{o.name}</Link>
+            <ReleaseStatusPill status={o.status} />
+            <span className="muted small">
+              {[o.owner && `started by ${o.owner}`, o.held && HELD_NOTE].filter(Boolean).join(' · ')}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {building.others
+        .filter((o) => o.files.length > 0)
+        .map((o) => {
+          const f = overlapFiles(o.files);
+          return (
+            <Notice key={o.id} tone="warn" title={overlapTitle(o.name)}>
+              <p>
+                {f.lead}
+                {f.shown.map((path, i) => (
+                  <span key={path}>
+                    {i > 0 && ', '}
+                    <code>{path}</code>
+                  </span>
+                ))}
+                {f.more && ` ${f.more}`}.
+              </p>
+              <p>{OVERLAP_HINT}</p>
+            </Notice>
+          );
+        })}
+    </section>
+  );
+}
+
 function clockTime(isoTs: string): string {
   const d = new Date(isoTs);
   const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });

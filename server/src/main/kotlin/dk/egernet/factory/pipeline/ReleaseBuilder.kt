@@ -190,7 +190,7 @@ class ReleaseBuilder(
      * `continue` — its active run (if any) is cancelled first, then it waits with the run linked and is built by a new run
      * that continues from that run's commits; `step` — it waits with the run linked and that run's failed step is retried
      * on the same run. Either way it is built in its turn ([advance]), so order and one-at-a-time hold. A `ready` release
-     * builds again for it (409 `release_already_building` while another release of the project holds the slot).
+     * builds again for it (409 `release_already_building` while no building slot of the project is free).
      */
     suspend fun retry(owner: UserRecord, id: UUID, number: Int, requested: String? = null) {
         val (current, before) = io { retryable(id, number) }

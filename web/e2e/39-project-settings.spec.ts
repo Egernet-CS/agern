@@ -2,12 +2,12 @@ import { expect, test, type Page } from 'playwright/test';
 import { BASE, login, userContext } from './support';
 
 // The project header's settings popover (issue #192): a gear in the meta line discloses the merge policy, base branch,
-// release tag and failed-checks rows. It changes no settings and checks the labels only, since earlier specs change
-// the values.
+// release tag, releases building at once (issue #202) and failed-checks rows. It changes no settings and checks the
+// labels only, since earlier specs change the values.
 test.describe.configure({ mode: 'serial' });
 
-const ROWS = ['.ph-policy', '.ph-base', '.ph-release-tag', '.ph-rerun-checks'];
-const LABELS = ['Merge policy:', 'Base branch:', 'Release tag:', 'Failed checks:'];
+const ROWS = ['.ph-policy', '.ph-base', '.ph-release-tag', '.ph-release-limit', '.ph-rerun-checks'];
+const LABELS = ['Merge policy:', 'Base branch:', 'Release tag:', 'Releases building at once:', 'Failed checks:'];
 
 const gear = (page: Page) => page.getByRole('button', { name: 'Project settings' });
 const pop = (page: Page) => page.locator('.ph-settings-pop');
@@ -23,7 +23,7 @@ test('an admin opens and closes the popover by clicking, Escape and a click outs
   await expect(g).toBeVisible();
   await expect(g).toHaveAttribute('title', 'Project settings');
   await expect(g).toHaveAttribute('aria-expanded', 'false');
-  expect(await rowCounts(page)).toEqual([0, 0, 0, 0]);
+  expect(await rowCounts(page)).toEqual([0, 0, 0, 0, 0]);
 
   await g.click();
   await expect(g).toHaveAttribute('aria-expanded', 'true');
@@ -32,12 +32,12 @@ test('an admin opens and closes the popover by clicking, Escape and a click outs
   await expect(pop(page)).toHaveAttribute('aria-label', 'Project settings');
   await expect(g).toHaveAttribute('aria-controls', (await pop(page).getAttribute('id')) ?? 'missing');
   const rows = pop(page).locator(':scope > div');
-  await expect(rows).toHaveCount(4);
-  for (let i = 0; i < 4; i++) {
+  await expect(rows).toHaveCount(5);
+  for (let i = 0; i < 5; i++) {
     await expect(rows.nth(i)).toHaveClass(ROWS[i].slice(1));
     await expect(rows.nth(i)).toContainText(LABELS[i]);
   }
-  await expect(pop(page).getByRole('button', { name: /^Change/ })).toHaveCount(4);
+  await expect(pop(page).getByRole('button', { name: /^Change/ })).toHaveCount(5);
 
   await page.keyboard.press('Escape');
   await expect(pop(page)).toHaveCount(0);
@@ -54,7 +54,7 @@ test('an admin opens and closes the popover by clicking, Escape and a click outs
   await expect(pop(page)).toBeVisible();
   await page.locator('.ph-title h1').click();
   await expect(pop(page)).toHaveCount(0);
-  expect(await rowCounts(page)).toEqual([0, 0, 0, 0]);
+  expect(await rowCounts(page)).toEqual([0, 0, 0, 0, 0]);
 });
 
 test('keyboard only: a dialog opened from the popover closes on its own, then the popover', async ({ page }) => {
@@ -90,21 +90,21 @@ test('keyboard only: a dialog opened from the popover closes on its own, then th
   await expect(pop(page)).toHaveCount(0);
   await page.keyboard.press('Enter');
   await expect(pop(page)).toBeVisible();
-  for (let i = 0; i < 4; i++) await page.keyboard.press('Tab');
+  for (let i = 0; i < 5; i++) await page.keyboard.press('Tab');
   await expect(page.locator('.ph-rerun-checks').getByRole('button')).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(pop(page)).toHaveCount(0);
 });
 
-test('a non-admin sees the gear and the four settings read-only', async ({ browser }) => {
+test('a non-admin sees the gear and the five settings read-only', async ({ browser }) => {
   const bob = await userContext(browser, 'bob');
   await bob.page.goto(`${BASE()}/p/demo-app`);
   await expect(gear(bob.page)).toBeVisible();
   await gear(bob.page).click();
   await expect(pop(bob.page)).toBeVisible();
   const rows = pop(bob.page).locator(':scope > div');
-  await expect(rows).toHaveCount(4);
-  for (let i = 0; i < 4; i++) await expect(rows.nth(i)).toContainText(LABELS[i]);
+  await expect(rows).toHaveCount(5);
+  for (let i = 0; i < 5; i++) await expect(rows.nth(i)).toContainText(LABELS[i]);
   await expect(pop(bob.page).getByRole('button')).toHaveCount(0);
   await bob.context.close();
 });

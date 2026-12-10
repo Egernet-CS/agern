@@ -5,6 +5,7 @@ import type {
   Attachment,
   ClaudeUsage,
   ReleaseTotals,
+  ReleaseBuilding,
   RunTotals,
   ClientConfig,
   CreatedMcpToken,
@@ -127,6 +128,11 @@ export interface Api {
   release(id: string): Promise<Release>;
   /** Time and cost of the release, in total, per issue and broken down (anyone who can see it; 404 otherwise). */
   releaseTotals(id: string): Promise<ReleaseTotals>;
+  /**
+   * The other releases of the project that are building or paused, the project's limit of releases building at once and
+   * the slots in use, with the files each shares with this release (anyone who can see it; 404 otherwise).
+   */
+  releaseBuilding(id: string): Promise<ReleaseBuilding>;
   /** 400 invalid name or description, 409 `release_name_taken`. */
   createRelease(repo: string, body: { name: string; description: string; mode?: ReleaseMode }): Promise<Release>;
   updateRelease(id: string, body: { name: string; description: string }): Promise<Release>;
@@ -134,7 +140,8 @@ export interface Api {
   deleteRelease(id: string): Promise<void>;
   /**
    * Puts open issues into a release (moving them from another), or takes them out with `releaseId` null. All-or-nothing:
-   * 409 `issue_closed`, 404 for an unknown issue. Answers all releases of the project after the change.
+   * 409 `issue_closed`, 404 for an unknown issue; 409 `release_already_building` when a `ready` release would build again
+   * and no building slot of the project is free. Answers all releases of the project after the change.
    */
   /** `pullNumbers`: open pull requests against a started release's branch (docs/ARCHITECTURE.md §6 "External pull requests"). */
   assignIssues(repo: string, issueNumbers: number[], releaseId: string | null, pullNumbers?: number[]): Promise<Release[]>;
@@ -142,13 +149,17 @@ export interface Api {
   reorderRelease(id: string, issueNumbers: number[]): Promise<Release>;
   /**
    * Starts building a planned release with the caller's credentials; the caller becomes its owner. 409
-   * `release_not_planning` / `release_empty` / `release_already_building` / `release_branch_exists`, 422
+   * `release_not_planning` / `release_empty` / `release_branch_exists`, `release_already_building` (no building slot of
+   * the project is free; the message names the releases in them and the setting), 422
    * `claude_credential_required` / `github_push_denied`.
    */
   startRelease(id: string): Promise<Release>;
   /** Owner or admin; 409 `release_not_building`. The running issue finishes, no further one starts. */
   pauseRelease(id: string): Promise<Release>;
-  /** Owner only; 409 `release_not_paused`, 422 `claude_credential_required`. */
+  /**
+   * Owner only; 409 `release_not_paused`, 422 `claude_credential_required`; 409 `release_already_building` when the
+   * release is held (paused by a person or for a credential) and no building slot of the project is free.
+   */
   resumeRelease(id: string): Promise<Release>;
   /**
    * Owner or admin; 409 `release_not_waiting_for_network` unless paused with reason `network`. Holds the issue that could
@@ -160,7 +171,7 @@ export interface Api {
   /**
    * Owner only: a held or skipped issue is built again — `mode` omitted = start over (as before retry modes), `continue`
    * from its run's commits or the run's failed `step`, in its turn. 409 `release_not_building` / `release_issue_not_held` /
-   * `retry_mode_unavailable`.
+   * `retry_mode_unavailable`; `release_already_building` when a `ready` release would build again with no slot free.
    */
   retryReleaseIssue(id: string, issueNumber: number, mode?: RetryMode): Promise<Release>;
   /** How a held or skipped issue can be retried (from its linked run). */
