@@ -1001,6 +1001,10 @@ private fun Route.releaseRoutes(s: Services) {
         }
         call.respond(totals)
     }
+    get("/releases/{id}/building") {
+        val u = call.requireUser(s)
+        call.respond(s.releases.building(u, uuidParam("id")))
+    }
     put("/releases/{id}") {
         val u = call.requireUser(s)
         val id = uuidParam("id")

@@ -111,6 +111,39 @@ class ReleaseScheduledStartTest {
     }
 
     @Test
+    fun `a due release waits only while every building slot is occupied, never behind a held release`() {
+        val first = release("first", listOf(issue("First work")), by = bob)
+        runBlocking { s.releases.start(bob, first.id) }
+        // Held: paused by a person, it occupies no slot.
+        runBlocking { s.releases.pause(bob, first.id) }
+        val n = issue("Due work")
+        val r = release("1.4", listOf(n))
+        schedule(r)
+        clock.advance(Duration.ofHours(2))
+        tick()
+        assertEquals(ReleaseStatus.BUILDING, get(r).status, "a held release does not make it wait")
+        assertNull(get(r).waitingForId)
+
+        // Limit 2: a third release starts while one builds, a fourth waits behind the oldest of the two.
+        s.projectSettings.put("demo-app", ProjectSettingsDto(maxBuildingReleases = 2), alice.id)
+        val third = release("third", listOf(issue("Third work")))
+        schedule(third)
+        val fourth = release("fourth", listOf(issue("Fourth work")))
+        schedule(fourth)
+        clock.advance(Duration.ofHours(2))
+        tick()
+        assertEquals(ReleaseStatus.BUILDING, get(third).status)
+        assertEquals(ReleaseStatus.SCHEDULED, get(fourth).status)
+        assertEquals(r.id, get(fourth).waitingForId, "it names the oldest release in a slot")
+        assertNull(get(fourth).startFailedReason)
+
+        runBlocking { s.releases.cancel(alice, r.id) }
+        tick()
+        assertEquals(ReleaseStatus.BUILDING, get(fourth).status)
+        assertNull(get(fourth).waitingForId)
+    }
+
+    @Test
     fun `a start that fails for lack of network stays scheduled and starts at a later tick`() {
         val n = issue("Flaky network")
         val r = release("1.6", listOf(n))
@@ -155,6 +188,6 @@ class ReleaseScheduledStartTest {
         assertNull(t.startedAt)
         assertTrue(s.runs.list("demo-app", activeOnly = false).none { it.releaseId == t.id || it.releaseId == e.id })
         // Nothing holds the project's building slot afterwards.
-        assertNull(s.releaseStore.activeIn("demo-app"))
+        assertTrue(s.releaseStore.slotHoldersWhenFull("demo-app", java.util.UUID.randomUUID()).isEmpty())
     }
 }

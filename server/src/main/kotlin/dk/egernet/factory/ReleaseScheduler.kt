@@ -130,8 +130,8 @@ class ReleaseScheduler(
         val now = clock.instant()
         if (r.status != ReleaseStatus.SCHEDULED || r.scheduledAt == null || r.scheduledAt.isAfter(now)) return
 
-        // 1. Waiting behind a release of the same project that is still building.
-        val other = io { store.activeIn(r.repo) }?.takeIf { it.id != r.id }
+        // 1. Waiting while every building slot of the project is occupied; it names the oldest release in one.
+        val other = io { store.slotHoldersWhenFull(r.repo, r.id) }.firstOrNull()
         if (other != null) {
             if (io { store.setWaitingFor(r.id, other.id) }) publish(r)
             return
