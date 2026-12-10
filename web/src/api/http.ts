@@ -153,7 +153,8 @@ export const httpApi: Api = {
   createRelease: (repo, body) => post(`/api/projects/${enc(repo)}/releases`, body),
   updateRelease: (id, body) => put(`/api/releases/${enc(id)}`, body),
   deleteRelease: (id) => del(`/api/releases/${enc(id)}`),
-  assignIssues: (repo, issueNumbers, releaseId) => post(`/api/projects/${enc(repo)}/releases/assign`, { issueNumbers, releaseId }),
+  assignIssues: (repo, issueNumbers, releaseId, pullNumbers) =>
+    post(`/api/projects/${enc(repo)}/releases/assign`, pullNumbers?.length ? { issueNumbers, releaseId, pullNumbers } : { issueNumbers, releaseId }),
   reorderRelease: (id, issueNumbers) => put(`/api/releases/${enc(id)}/issues/order`, { issueNumbers }),
   startRelease: (id) => post(`/api/releases/${enc(id)}/start`),
   pauseRelease: (id) => post(`/api/releases/${enc(id)}/pause`),

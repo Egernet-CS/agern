@@ -2661,8 +2661,20 @@ repository.
 - **Fake-GitHub mode** (development and e2e only): each `<dataDir>/fake-github-pulls/<repo>/<name>.json`
   (`{ "number", "head", "base"?, "title", "body"?, "author"?, "draft"?, "headRepo"? }`) is opened once, as a pull request
   Agern did not open, on the next pull request read of that repository.
+- **Release-linked review runs** (§6 "External pull requests"): a pull request someone opened against a started
+  release's branch can be an item of the release's order; at its turn the release starts a review run of it with
+  `release_id` set, as the release owner, with merge policy `automatic` (as release issue runs), and 409
+  `pull_request_wrong_base` when the pull request no longer targets the release branch
+  (`Orchestrator.startReleaseReview`). Otherwise it is the review run above: same checks, pipeline and comments on the
+  pull request, no issue comment, no "release run" prompt text, never an update round, and no branch-name change. It
+  differs from an unlinked one only in its policy, its `release_id`, the `onReleaseRunSettled` callback (which settles
+  the item) and cancellation with the release (`activeByRelease`). Every publication of a review run also goes to
+  `Orchestrator.onReviewRunChanged`, which publishes (and on a terminal status refreshes) the release whose branch it
+  targets. The release clean-up never closes the pull request of a review run (`unmergedReleasePulls` takes issue runs
+  only).
 - **Not built:** pull requests from forks (refused with `fork_not_supported`), the project page's pull request picker
-  (`GET /api/projects/{repo}/pulls`), and pull requests of a workspace's member repositories.
+  (`GET /api/projects/{repo}/pulls`), and pull requests of a workspace's member repositories (the release page lists
+  them, §6 "External pull requests", but cannot review or order them).
 
 ### Base branch
 
@@ -3939,6 +3951,99 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   enforces them without answering them, as classic branch protection would); approvals per pull request, and a count
   of merge calls per pull request.
 
+#### External pull requests
+
+Issue #198, on top of review runs (#197). A pull request a person opened on GitHub against `release/<name>` is invisible
+to the build order by itself; Agern lists such pull requests on the release page and reviews and merges each through a
+review run (§6 "Review runs"), either at once ("Review") or in its turn as an item of the order.
+
+- **What is listed.** An *external pull request* of a release is an open, merged or closed pull request whose base is
+  the release's branch, in the project repository or in a member repository with a `release_repos` row, that Agern
+  did not open. "Opened by Agern" is the rule of §6 "Review runs" (`Orchestrator.openedByAgern`, shared with
+  `startReview`): a run that is no review run recorded its number for that repository (`RunStore.ownPullNumbers`), a
+  release recorded it as its release pull request (`ReleaseStore.ownPullNumbers`), or its head ref starts with
+  `factory/` in the same repository. Forks and deleted forks are listed (`fork: true`).
+- **Model** (V44). `release_pulls` (`release_id` → `releases` `ON DELETE CASCADE`, `repo`, `pr_number`, `title`, `url`,
+  `author`, `head_ref`, `head_sha`, `head_repo` (the fork's `owner/name`), `fork`, `draft`, `state` `open` | `merged` |
+  `closed` (checked), `checks_state`, `checks_detail`, `checks_sha`, `checks_at`, `first_seen_at`; key `(release_id,
+  repo, pr_number)`): what Agern last saw, so merged and closed ones stay visible after the branch is gone.
+  `release_issues.pull` marks a **pull item**: a row of the order whose `issue_number` is the pull request's number,
+  `issue_title` its title (≤ 500 characters) and `issue_kind` `task`. Issues and pull requests of one repository share
+  one number sequence on GitHub, so a pull item cannot collide with an issue; only pull requests of the project
+  repository can be ordered. `ReleaseDto.pulls` (§8) carries the stored rows: open ones by ascending number, then at
+  most 50 merged and closed ones by descending number, each with its checks, the newest review run of that pull request
+  (release-linked or not, read live from `runs`; none for a member repository), `ordered`, and `reviewBlocked` (null
+  when "Review" can start a run or the pull request is not open; else the first of: member repository, fork, draft, an
+  active run). A viewer who cannot read a member repository gets none of its pull requests (`ReleaseDto.forViewer`).
+- **Refreshing** (`pipeline/ReleasePulls`; GitHub sends no webhook). A refresh applies to a `building`, `paused` or
+  `ready` release with a branch whose owner has a GitHub token, and uses the owner's token for every call. Per
+  repository of the release whose branch is not deleted it lists `GET /repos/{o}/{r}/pulls?base=<branch>&state=all`
+  (newest updated first, at most 3 pages of 100), drops Agern's own and upserts the rest. A failed listing is logged
+  and changes nothing for that repository (it never marks anything closed). A stored `open` row the listing no longer
+  returns is read once (`getPull`): merged → `merged`; closed or not found → `closed`; open with another base → stored
+  `closed`. Then the checks of open pull requests are read (`ChecksSummary.read` with the release branch as base, at
+  most 20 per repository per round, ordered items first, then by number) when the head differs from `checks_sha`, the
+  stored state is null, `pending` or `unknown`, or the last read is older than 5 minutes; a refused read stores
+  `unknown` with "Could not read the checks: <message>". There is no settle period. Then the pull items are reconciled
+  (below). A refresh that changed any row or item publishes the release once (a `release` frame); one that changed
+  nothing publishes nothing. It runs from a ticker every 60 s (`intervalMillis`), in the background after `GET
+  /api/releases/{id}` (at most once per 15 s per release, never delaying the answer), and forced after a review run
+  whose base is the release branch ends; one refresh per release at a time. Cost: one listing call per repository and
+  minute per refreshable release, plus a `getPull` per vanished open pull request and the checks reads (three to five
+  calls each). Planned, released and cancelled releases are never refreshed; their rows stay. A review run whose base
+  is a started release's branch publishes that release on each status change, so its row's review state is live.
+  After a refresh of a `building` release with nothing running whose first waiting item is a pull item (or whose items
+  changed), and of a `ready` release whose items changed, the builder's `advance` runs.
+- **"Review"** on an open row calls `POST /api/projects/{repo}/review-runs` unchanged: an ordinary, unlinked review run
+  with the caller's credentials and the project's merge policy. Everyone who can see the project sees the button; it
+  is disabled, with the reason as visible text tied by `aria-describedby`, when `reviewBlocked` is set.
+- **Adding to the order** (`POST /api/projects/{repo}/releases/assign` with `pullNumbers`; `factory_assign_issues
+  { pullNumbers }`; `/factory release add <name> pr#<n>`). `issueNumbers` and `pullNumbers` may each be empty, not both,
+  together at most 100. The rules of the target apply as for issues (owner only once started, admins refused,
+  `release_closed`, `release_not_editable`, `release_partially_merged`, all or nothing with the issues of the same
+  request, a `ready` release builds again). Each pull request is read with the caller's token: 409
+  `release_not_started` ("Pull requests can only be put into the order of a started release.") for a release that is
+  not started or has no branch; 404 "Pull request #<n> not found"; 409 `pull_request_not_open`; 409
+  `pull_request_wrong_base` (``Pull request #<n> targets `<base>`, not `<branch>`.``); 409 `pull_request_own`; 409
+  `fork_not_supported`. Drafts are accepted. The `release_pulls` row is written from the same read. Removing
+  (`releaseId: null`) takes rows out by number from either list under the usual rules; reorder names every item.
+- **Its turn** (`ReleaseBuilder.advance`). For a pull item the pull request is read with the owner's token (instead of
+  the issue skip check): not found → `skipped` "Not found on GitHub"; closed → `skipped` "Closed on GitHub without being
+  merged"; merged → `merged` (no run) "Merged on GitHub[ by @<login>]"; another base → `skipped` ``No longer targets
+  `<branch>` ``; a draft → stays `waiting` with "Waiting: draft. It is reviewed when the pull request is marked ready
+  for review on GitHub." and the build **waits here** (nothing later starts, the release does not become `ready`);
+  an active run outside the release has it → waits likewise ("Waiting: run <id> outside the release is reviewing this
+  pull request."); otherwise its release-linked review run starts and the item is `running`. A waiting note is written
+  (and published) only when it changes, and cleared when the item leaves `waiting`; the next refresh calls `advance`
+  again. Upgrade, credential and network pauses and "could not start a run" holds apply as for an issue.
+- **Outcomes** (`settle`): `merged` → `merged`; `changes_requested` → `held` with the run's error; `needs_human` →
+  `held` (never an automatic update round); `failed`/`cancelled` → `held`, or back to `waiting` with a pause on the
+  usage limit or a rejected credential (reviewed again from the start). After a restart a `running` pull item whose run
+  is `changes_requested` becomes `held`; an interrupted review run is started again.
+- **Held pull item.** The owner may approve its `needs_human` run (it merges and the item becomes `merged`), take it out,
+  or retry it (`POST /api/releases/{id}/issues/{number}/retry`, "Review again"): always from the start (waiting, run
+  link cleared, an active linked run cancelled). `mode` `update`, `step` or `continue` answers 409
+  `retry_mode_unavailable` ("A pull request is reviewed again from the start."); `GET …/retry` offers `start_over`
+  only. A `skipped` pull item can be retried the same way.
+- **Reconciliation** at every refresh, under the release's mutex (`ReleaseBuilder.reconcilePulls`): a `waiting`,
+  `held` or `skipped` pull item whose pull request is now merged becomes `merged` ("Merged on GitHub"); a `waiting` or
+  `held` one whose pull request was closed becomes `skipped` ("Closed on GitHub without being merged") and an active
+  linked run is cancelled. `running` items are settled only by their run.
+- **Ready and releasing.** A waiting or running pull item keeps the release `building`; a held one makes a `ready`
+  release incomplete (no release pull request, approval 409 `release_incomplete` "<N> item(s) are held: #a, PR #b. …");
+  a skipped one never blocks; a merged one counts as merged and belongs to the project repository. Open pull requests
+  that are not in the order never block: the release page and the approve dialog show them as a warning, and
+  `/factory releases` lists them. The release pull request body names a merged pull item `- #<n> <title> (external pull
+  request by @<author>)`; the "ready with held issues" comment of a pull item goes on the pull request; after the
+  release is merged nothing is commented on or closed for a pull item (the GitHub release notes keep its line).
+- **Fake-GitHub mode.** `listPulls` answers from the fake's pull requests (seed files of
+  `<dataDir>/fake-github-pulls/<repo>/` included, §6 "Review runs"); `listPullsFailure` fails it; a review run of a
+  release branch works locally because `createReviewWorktree` creates a missing base branch from `HEAD`.
+- **Not built:** reviewing or ordering forks and pull requests of member repositories (listed with the reason);
+  closing, retargeting or commenting on external pull requests still open when the release is merged or cancelled;
+  time and cost per pull item (its review runs count among the release's other runs); `release_events` entries for
+  pull request events.
+
 ### Time and cost
 
 How long a run or a release took and what its agents cost (`Totals.kt`, loaded by `db/TotalsStore.kt`), served by
@@ -4307,7 +4412,10 @@ Release tools (§6 "Releases"), chat agents only; the three mutating ones also r
 `factory_list_releases {}` (the `/factory releases` text, with release ids), `factory_create_release
 { name, description? }`, `factory_assign_issues { release, issueNumbers }` (`release`: a name — case-insensitive —
 or id of a release of this project; `issueNumbers`: an array of integers, `"#5"` accepted; assigns or moves) and
-`factory_unassign_issues { issueNumbers }`. `factory_list_issues` appends ` [release <name>]` to assigned issues,
+`factory_unassign_issues { issueNumbers }`. Both also take `pullNumbers` (§6 "External pull requests": open pull
+requests against a started release's branch go into, or out of, its order); at least one of the two lists must be
+non-empty, and the refusals of the HTTP endpoint are tool errors with its texts. `factory_list_releases` also lists
+pull items and the external pull requests (below). `factory_list_issues` appends ` [release <name>]` to assigned issues,
 and for a workspace project ` [member <directory>]`, ` [no member label]` or ` [several member labels]` to every
 issue (§6 "Workspace runs"); `factory_start_run`, `/factory run`, `factory_assign_issues` and `/factory release add`
 report the routing refusals as their message, including the `gh issue edit … --add-label` hint.
@@ -4340,17 +4448,21 @@ what `/factory retry <runId> update` does; `keep-open` / `close` (case-insensiti
 `/factory retry <runId> [update|step|continue|over|recommended]` (owner only; without a mode it lists the options, the
 recommendation and its reason; a release run is retried through its release: "Release "<name>": #n is waiting to be
 updated and merged."; a single run answers "Run <id>: updating with <target> and merging (update round k of max)."),
-`/factory releases`, `/factory release create <name> [description…]`, `/factory release add <name> <issue>…`,
-`/factory release remove <issue>…`, `/factory release approve <name>`, `/factory release sync <name>`,
+`/factory releases`, `/factory release create <name> [description…]`, `/factory release add <name> <issue|pr#n>…`,
+`/factory release remove <issue|pr#n>…`, `/factory release approve <name>`, `/factory release sync <name>`,
 `/factory release mode <name> manual|automatic`, `/factory help`. The reply is appended to the transcript as a `system` event.
 Release commands act in the chat's project as its owner: `releases` lists each release with its status ("in
 preparation" with the issue count, plus " (scheduled start failed: <reason>)" after a failed scheduled start;
 "scheduled for <ISO time, UTC> by <owner>" plus ", waiting for release "<name>"" when due and waiting; for started ones "building", "paused" or "cancelled", "k of n merged", the owner
 and the branch, and a paused release's note) and the issues in order (`#n title`, with ` — <state>` when not
-`waiting`, plus the note for held and skipped issues); starting, scheduling, pausing, resuming, cancelling and retrying are
+`waiting`, plus the note for held and skipped issues; a pull item is `    PR #<n> <title> (by @<author>)` with the same
+suffix, and its waiting note; then, when there are any, `    Open pull requests not in the release order: PR #<n>
+"<title>" by @<author>[, draft][, fork][, checks <state>][, review <status>]; …` and `    Other pull requests against
+<branch>: PR #<n> merged; PR #<m> closed`, each list at most 20 entries, then `… and <k> more`); starting, scheduling, pausing, resuming, cancelling and retrying are
 web-only in this step; `add` assigns or moves and says what happened (e.g. `Release "1.4": added
-#5, #6 (now 4 issues).`, plus issues moved from another release); `remove` takes issues out of whatever release
-they are in. The state is `in preparation` (plus ` (scheduled start failed: <reason>)` after a failed scheduled
+#5, #6 (now 4 issues).`, plus issues moved from another release; pull requests are named `PR #<n>` and the count is
+`(now <N> items)` when the release contains a pull item); `remove` takes issues out of whatever release
+they are in (pull requests named `PR #<n>`). A token `pr#<n>` (any case) is a pull request, `#<n>` or `<n>` an issue. The state is `in preparation` (plus ` (scheduled start failed: <reason>)` after a failed scheduled
 start), `scheduled for <ISO time, UTC> by <username>` (plus `, waiting for release "<name>"`), or the raw status
 (`building`, `paused`). Scheduling has no command or tool. Issue tokens accept `5`, `#5` and `#5,`; an unknown release name gets a reply naming the existing
 ones; a missing or invalid argument gets a one-line usage reply. Renaming, deleting and reordering are web-only.
@@ -4461,7 +4573,18 @@ type ReleaseIssue = { number: number; title: string; kind: IssueKind;   // title
   targetRepo: string | null; targetDir: string | null;  // the member its run targets; null: project repository / no run
   waiting: RunWait | null;                  // while running and its run waits for the network (§6 "Transient failures")
   openBlockers: number | null;              // open blockers of its run's structured escalation while that run needs a human
-  screenshots: number };                    // screenshots its run's reviewers attached (the row links to them)
+  screenshots: number;                      // screenshots its run's reviewers attached (the row links to them)
+  pull: boolean };                          // a pull item: number/title are the pull request's, runId its review run
+                                            //   (§6 "External pull requests")
+type ReleasePull = { repo: string; number: number;   // a pull request against the release branch Agern did not open
+  title: string; url: string | null;        // url only https://; title, author, headRef, checks.detail are untrusted
+  author: string; headRef: string;
+  fork: boolean; headRepo: string | null;   // the fork's owner/name; null: same repository or a deleted fork
+  draft: boolean; state: 'open' | 'merged' | 'closed';
+  checks: { state: 'passed' | 'failed' | 'pending' | 'none' | 'unknown'; detail: string | null } | null;
+  review: { runId: string; status: RunStatus } | null;   // its newest review run; null: none, or a member repository
+  ordered: boolean;                         // an item of this release's order
+  reviewBlocked: string | null };           // why "Review" cannot start now; null: it can, or not open
 type RunWait = { reason: 'network'; since: string; nextAttemptAt: string;  // ISO instants
   attempt: number;                          // failed attempts of the current streak (≥ 1)
   detail: string };                         // what failed (≤ 500 characters)
@@ -4515,7 +4638,8 @@ type Release = { id: string; repo: string; name: string; description: string;
   behindBy: number | null;                  // commits on targetBranch not on the release branch, as last compared
   migrationConflict: boolean;               // its migrations collide with targetBranch's (last evaluation)
   syncNeeded: boolean;                      // "Bring up to date" is offered (§6 "Bringing a release up to date")
-  sync: ReleaseSync | null };               // its latest sync run
+  sync: ReleaseSync | null;                 // its latest sync run
+  pulls: ReleasePull[] };                   // external pull requests: open by number, then ≤ 50 merged/closed, newest first
 
 type ReleaseChecks = { state: 'unknown' | 'awaiting' | 'none' | 'pending' | 'passed' | 'failed';
   detail: string | null; sha: string | null;
@@ -5027,7 +5151,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/projects/{repo}/issues` | `{ title, body, kind }` → `Issue` | |
 | `GET /api/projects/{repo}/releases` | → `Release[]` | newest first (`createdAt` desc), each with its issues in order |
 | `POST /api/projects/{repo}/releases` | `{ name, description?, mode? }` → 201 `Release` | 400 invalid name, description or mode (`manual` default, `automatic`); 409 `release_name_taken`; 409 `release_mode_not_allowed` (the project's merge policy is not `automatic`, §6 "Merge policy"). Starts nothing |
-| `GET /api/releases/{id}` | → `Release` | 404 unknown or invisible |
+| `GET /api/releases/{id}` | → `Release` | 404 unknown or invisible; refreshes its external pull requests in the background (at most once per 15 s per release, §6 "External pull requests"), a change arrives as a `release` frame |
 | `GET /api/releases/{id}/totals` | → `ReleaseTotals` | time and cost of the release, in total, per issue and broken down (§6 "Time and cost"); anyone who can see the release (not only the owner or admins), 404 unknown or invisible. A fixed number of SQL statements, whatever the number of runs |
 | `PUT /api/releases/{id}` | `{ name, description }` → `Release` | rename or edit; same validation as create. Started: owner or admin, and a different name → 409 `release_name_locked`; released: 409 `release_not_editable`. Editing a ready release updates its pull request's body |
 | `DELETE /api/releases/{id}` | → 204 | removes the plan and its assignments; the issues are untouched on GitHub. `scheduled` → 409 `release_scheduled`; `building`/`paused`/`ready` → 409 `release_active`; `released` → 409 `release_not_editable`; `cancelled`: owner or admin, the branch stays and its runs keep existing with `releaseId` null |
@@ -5045,9 +5169,9 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/releases/{id}/tag` | → `Release` | "Try again" on the tag and GitHub release (§6 "Tag and GitHub release"): 404 when not visible, then the release owner only (403, admins too); 409 `release_not_released` unless released; 409 `release_tag_nothing_to_do` unless the tag is `conflict`, `failed` or `pending` or the GitHub release `failed` or `pending`. Uses the stored tag name and mode, under the release's mutex; publishes the release |
 | `POST /api/releases/{id}/check` | → `Release` | owner only; `ready` only (409 `release_not_ready`): re-reads the pull request (opens it when the release is complete and has none, replaces one closed without merging, finishes the release when it was merged on GitHub) and its mergeability |
 | `GET /api/releases/{id}/issues/{number}/retry` | → `RetryOptions` | anyone who can see the release; the issue must be `held`/`skipped` (409 `release_issue_not_held`); the options of its linked run, or only `start_over` when it has none |
-| `POST /api/releases/{id}/issues/{number}/retry` | `{ mode?: … }` (body optional) → `Release` | no body or no mode = `start_over`, as before; `continue`/`step`/`update`/`recommended` as in §6 "Retrying a run" (409 `retry_mode_unavailable`); owner only; release `building`/`paused`/`ready` (else 409 `release_not_building`; released: 409 `release_not_editable`), issue `held`/`skipped` (else 409 `release_issue_not_held`); it is built again (a `ready` release builds again: 409 `release_already_building` while another release of the project builds); a partly released release: 409 `release_partially_merged` |
-| `POST /api/projects/{repo}/releases/assign` | `{ issueNumbers: number[], releaseId: string \| null }` → `Release[]` | assigns or moves the issues to that release of `{repo}` (404 otherwise), or takes them out with `releaseId: null` (numbers in no release are ignored, no GitHub calls). 1–100 positive numbers, duplicates collapsed (400 otherwise; an invalid `releaseId` is 400). Every issue is fetched with the caller's token: unknown → 404 "Issue #n not found", closed → 409 `issue_closed`; in a workspace project routed as a run (409 `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible`); all-or-nothing; a partly released target: 409 `release_partially_merged`. Target `building`/`paused`/`ready`: owner only, appended as `waiting` (a `ready` target builds again: 409 `release_already_building` while another release of the project builds); target `cancelled`: 409 `release_closed`; target `released`: 409 `release_not_editable`. An issue leaving a `building`/`paused`/`ready` release: owner or admin, and only `waiting`, `held` or `skipped` (else 409 `release_issue_started`); leaving a `cancelled` one: owner or admin; leaving a `released` one: 409 `release_not_editable`. A still active run of an issue that leaves is cancelled. Answers all releases of the project after the change |
-| `PUT /api/releases/{id}/issues/order` | `{ issueNumbers: number[] }` → `Release` | the new complete order; anything but exactly the current issues → 409 `release_issues_changed`, nothing changes. `building`/`paused`/`ready`: owner only, and every issue that is not `waiting` keeps its index (409 `release_issue_started`); `cancelled`: 409 `release_closed`; `released`: 409 `release_not_editable` |
+| `POST /api/releases/{id}/issues/{number}/retry` | `{ mode?: … }` (body optional) → `Release` | no body or no mode = `start_over`, as before; a pull item is always reviewed again from the start (`update`/`step`/`continue` → 409 `retry_mode_unavailable`, §6 "External pull requests"); `continue`/`step`/`update`/`recommended` as in §6 "Retrying a run" (409 `retry_mode_unavailable`); owner only; release `building`/`paused`/`ready` (else 409 `release_not_building`; released: 409 `release_not_editable`), issue `held`/`skipped` (else 409 `release_issue_not_held`); it is built again (a `ready` release builds again: 409 `release_already_building` while another release of the project builds); a partly released release: 409 `release_partially_merged` |
+| `POST /api/projects/{repo}/releases/assign` | `{ issueNumbers?: number[], releaseId: string \| null, pullNumbers?: number[] }` → `Release[]` | assigns or moves the issues to that release of `{repo}` (404 otherwise), or takes them out with `releaseId: null` (numbers in no release are ignored, no GitHub calls; pull items are taken out by number from either list). `pullNumbers` puts open pull requests against a started release's branch into its order (§6 "External pull requests"): 409 `release_not_started`, 404 "Pull request #n not found", 409 `pull_request_not_open`, `pull_request_wrong_base`, `pull_request_own`, `fork_not_supported`. 1–100 positive numbers in both lists together (either may be empty, not both), duplicates collapsed (400 otherwise; an invalid `releaseId` is 400). Every issue is fetched with the caller's token: unknown → 404 "Issue #n not found", closed → 409 `issue_closed`; in a workspace project routed as a run (409 `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible`); all-or-nothing; a partly released target: 409 `release_partially_merged`. Target `building`/`paused`/`ready`: owner only, appended as `waiting` (a `ready` target builds again: 409 `release_already_building` while another release of the project builds); target `cancelled`: 409 `release_closed`; target `released`: 409 `release_not_editable`. An issue leaving a `building`/`paused`/`ready` release: owner or admin, and only `waiting`, `held` or `skipped` (else 409 `release_issue_started`); leaving a `cancelled` one: owner or admin; leaving a `released` one: 409 `release_not_editable`. A still active run of an issue that leaves is cancelled. Answers all releases of the project after the change |
+| `PUT /api/releases/{id}/issues/order` | `{ issueNumbers: number[] }` → `Release` | the new complete order (pull items are named by their number too); anything but exactly the current issues → 409 `release_issues_changed`, nothing changes. `building`/`paused`/`ready`: owner only, and every issue that is not `waiting` keeps its index (409 `release_issue_started`); `cancelled`: 409 `release_closed`; `released`: 409 `release_not_editable` |
 | `GET /api/projects/{repo}/sandbox` | → `SandboxStatus` | anyone who can see the project; the file is read with the caller's token from the default branch |
 | `POST /api/projects/{repo}/sandbox/approval` | `{ sha256 }` → `SandboxStatus` | admin (403 otherwise; 404 when the admin cannot see the project or there is no file). Approves exactly the content with that hash, replacing the project's earlier approval; 400 malformed hash, 409 `sandbox_definition_changed` when the file now has another hash, 422 `sandbox_definition_invalid` |
 | `DELETE /api/projects/{repo}/sandbox/approval` | → `SandboxStatus` | admin; removes the project's approval (also when there is none). Runs already started keep their decision |

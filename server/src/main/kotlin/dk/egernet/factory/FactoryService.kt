@@ -646,7 +646,7 @@ class FactoryService(
 
     /** `/factory release create|add|remove …` (docs/ARCHITECTURE.md §7). */
     private suspend fun releaseCommand(owner: UserRecord, repo: String, args: List<String>): String {
-        val usage = "Usage: /factory release create <name> [description] | add <name> <issue>… | remove <issue>… | " +
+        val usage = "Usage: /factory release create <name> [description] | add <name> <issue|pr#n>… | remove <issue|pr#n>… | " +
             "approve <name> | sync <name> | mode <name> manual|automatic"
         return when (args.firstOrNull()?.lowercase()) {
             "mode" -> {
@@ -669,17 +669,19 @@ class FactoryService(
                 "Created release \"${r.name}\"."
             }
             "add" -> {
-                val name = args.getOrNull(1) ?: return "Usage: /factory release add <name> <issue> [<issue>…]"
-                val numbers = parseIssueTokens(args.drop(2)) ?: return "Usage: /factory release add <name> <issue> [<issue>…]"
+                val addUsage = "Usage: /factory release add <name> <issue|pr#n> [<issue|pr#n>…]"
+                val name = args.getOrNull(1) ?: return addUsage
+                val (issues, pulls) = parseItemTokens(args.drop(2)) ?: return addUsage
                 val target = releases.find(owner, repo, name)
-                val out = releases.assign(owner, repo, numbers, target.id)
+                val out = releases.assign(owner, repo, issues, target.id, pulls)
                 assignReply(target.name, out)
             }
             "remove" -> {
-                val numbers = parseIssueTokens(args.drop(1)) ?: return "Usage: /factory release remove <issue> [<issue>…]"
-                val out = releases.assign(owner, repo, numbers, null)
-                if (out.removed.isEmpty()) "None of ${numbers.joinToString(", ") { "#$it" }} is in a release."
-                else "Removed ${out.removed.joinToString(", ") { "#$it" }} from ${if (out.removed.size == 1) "its release" else "their releases"}."
+                val (issues, pulls) = parseItemTokens(args.drop(1)) ?: return "Usage: /factory release remove <issue|pr#n> [<issue|pr#n>…]"
+                val out = releases.assign(owner, repo, issues, null, pulls)
+                fun ref(n: Int) = if (n in out.pulls || (n in pulls && n !in out.removed)) "PR #$n" else "#$n"
+                if (out.removed.isEmpty()) "None of ${(issues + pulls).joinToString(", ") { ref(it) }} is in a release."
+                else "Removed ${out.removed.joinToString(", ") { ref(it) }} from ${if (out.removed.size == 1) "its release" else "their releases"}."
             }
             else -> usage
         }
@@ -758,6 +760,25 @@ class FactoryService(
             val nums = tokens.flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
                 .map { t -> t.removePrefix("#").toIntOrNull()?.takeIf { it > 0 } ?: return null }
             return nums.ifEmpty { null }
+        }
+
+        private val PR_TOKEN = Regex("(?i)^pr#(\\d+)$")
+
+        /**
+         * Issues and pull requests (docs/ARCHITECTURE.md §6 "External pull requests"): `pr#12` (any case) is a pull
+         * request, `5`, `#5` and `#5,` are issues; null when there is none or one is neither.
+         */
+        fun parseItemTokens(tokens: List<String>): Pair<List<Int>, List<Int>>? {
+            val items = tokens.flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
+            if (items.isEmpty()) return null
+            val issues = mutableListOf<Int>()
+            val pulls = mutableListOf<Int>()
+            for (t in items) {
+                val pr = PR_TOKEN.matchEntire(t)
+                if (pr != null) pulls += pr.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                else issues += t.removePrefix("#").toIntOrNull()?.takeIf { it > 0 } ?: return null
+            }
+            return issues to pulls
         }
 
         /**
@@ -844,13 +865,19 @@ class FactoryService(
                 "checks on its pull request have passed, Agern merges it with the owner's GitHub token."
             else "Release \"${r.name}\" waits for its owner's approval once it is ready (manual)."
 
-        /** E.g. `Release "1.4": added #5, #6 (now 4 issues).` plus moves from other releases. */
+        /**
+         * E.g. `Release "1.4": added #5, #6 (now 4 issues).` plus moves from other releases; pull requests are named
+         * `PR #n`, and the count is of items when the release contains a pull request.
+         */
         fun assignReply(name: String, out: ReleaseService.AssignOutcome): String {
-            val total = out.release?.issues?.size ?: 0
-            val now = "now $total issue${if (total == 1) "" else "s"}"
-            if (out.added.isEmpty()) return "Release \"$name\": nothing changed, the issues are already in it ($now)."
+            val items = out.release?.issues.orEmpty()
+            val total = items.size
+            val word = if (items.any { it.pull }) "item" else "issue"
+            val now = "now $total $word${if (total == 1) "" else "s"}"
+            fun ref(n: Int) = if (n in out.pulls) "PR #$n" else "#$n"
+            if (out.added.isEmpty()) return "Release \"$name\": nothing changed, the ${word}s are already in it ($now)."
             return buildString {
-                append("Release \"$name\": added ${out.added.joinToString(", ") { "#$it" }} ($now).")
+                append("Release \"$name\": added ${out.added.joinToString(", ") { ref(it) }} ($now).")
                 out.movedFrom.forEach { (from, nums) -> append(" Moved ${nums.joinToString(", ") { "#$it" }} from release \"$from\".") }
             }
         }
@@ -952,8 +979,9 @@ class FactoryService(
             |                             without a mode: the options
             |  /factory releases          list the releases planned in this project
             |  /factory release create <name> [description]   plan a new release
-            |  /factory release add <name> <issue>…            put issues into a release (moves them from another)
-            |  /factory release remove <issue>…                take issues out of their release
+            |  /factory release add <name> <issue|pr#n>…       put issues into a release (moves them from another), or
+            |                                                  open pull requests against a started release's branch
+            |  /factory release remove <issue|pr#n>…           take issues or pull requests out of their release
             |  /factory release approve <name>                 merge a release that is ready to release (owner only)
             |  /factory release sync <name>                    bring a ready release up to date with the default branch (owner or admin)
             |  /factory release mode <name> manual|automatic   release it on approval (default) or automatically when green

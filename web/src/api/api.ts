@@ -136,7 +136,8 @@ export interface Api {
    * Puts open issues into a release (moving them from another), or takes them out with `releaseId` null. All-or-nothing:
    * 409 `issue_closed`, 404 for an unknown issue. Answers all releases of the project after the change.
    */
-  assignIssues(repo: string, issueNumbers: number[], releaseId: string | null): Promise<Release[]>;
+  /** `pullNumbers`: open pull requests against a started release's branch (docs/ARCHITECTURE.md §6 "External pull requests"). */
+  assignIssues(repo: string, issueNumbers: number[], releaseId: string | null, pullNumbers?: number[]): Promise<Release[]>;
   /** The new complete order; 409 `release_issues_changed` when it is not exactly the release's current issues. */
   reorderRelease(id: string, issueNumbers: number[]): Promise<Release>;
   /**

@@ -17,6 +17,8 @@ import type {
   MergePolicy,
   Release,
   ReleaseChecks,
+  ReleasePull,
+  ReleasePullChecks,
   ReleaseEvent,
   ReleaseGate,
   ReleaseMode,
@@ -913,8 +915,48 @@ function setRunStatus(r: Run, status: Run['status'], ts: string) {
   }
   r.updateOnDemand = updatableOnDemand(r);
   touchRun(r, ts);
-  if (r.releaseId && ['merged', 'needs_human', 'failed', 'cancelled'].includes(status)) releaseRunEnded(r);
+  if (r.releaseId && ['merged', 'needs_human', 'failed', 'cancelled', 'changes_requested'].includes(status)) releaseRunEnded(r);
+  else touchPullRelease(r);
 }
+
+/** A review run against a release's branch changed: the release shows its state (docs/ARCHITECTURE.md §6 "External pull requests"). */
+function touchPullRelease(run: Run) {
+  if (run.kind !== 'review' || !run.baseBranch?.startsWith('release/')) return;
+  const r = releasesOf(run.repo).find((x) => x.branch === run.baseBranch && x.status !== 'planning' && x.status !== 'scheduled');
+  if (r) touchRelease(r);
+}
+
+/** The external pull requests of a started release, as the server stores and lists them. */
+function releasePulls(r: Release): ReleasePull[] {
+  if (!r.branch) return [];
+  const pulls = (mockPulls[r.repo] ?? []).filter((p) => p.baseRef === r.branch);
+  const review = (n: number) =>
+    [...db.runs.values()].filter((x) => x.repo === r.repo && x.kind === 'review' && x.prNumber === n).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const rows = pulls.map((p): ReleasePull => {
+    const latest = review(p.number);
+    const blocked =
+      p.state !== 'open'
+        ? null
+        : p.headRepo
+          ? 'Review runs for pull requests from forks are not supported yet.'
+          : p.draft
+            ? 'This pull request is a draft. Mark it ready for review on GitHub first.'
+            : latest && ACTIVE_RUN_STATUSES.includes(latest.status)
+              ? 'A review run of this pull request is active.'
+              : null;
+    return {
+      repo: r.repo, number: p.number, title: p.title, url: `https://github.com/${ORG}/${r.repo}/pull/${p.number}`, author: p.author,
+      headRef: p.headRef, fork: !!p.headRepo, headRepo: p.headRepo ?? null, draft: !!p.draft, state: p.state,
+      checks: p.state === 'open' ? (p.checks ?? { state: 'none', detail: 'No checks' }) : (p.checks ?? null),
+      review: latest ? { runId: latest.id, status: latest.status } : null,
+      ordered: r.issues.some((i) => i.pull && i.number === p.number), reviewBlocked: blocked,
+    };
+  });
+  return [...rows.filter((p) => p.state === 'open').sort((a, b) => a.number - b.number), ...rows.filter((p) => p.state !== 'open').sort((a, b) => b.number - a.number)];
+}
+
+/** The note of a pull item whose pull request is a draft at its turn (as the server's). */
+const DRAFT_NOTE = 'Waiting: draft. It is reviewed when the pull request is marked ready for review on GitHub.';
 
 /** Like the backend: stages exist as `pending` before they run (round 0 at creation, fix rounds when they start). */
 function pendingStage(r: Run, role: StageRole, round: number): Stage {
@@ -1134,8 +1176,14 @@ function pipeline(r: Run, plan: Plan, owner: User, startMs: number) {
 
 // ---------------------------------------------------------------- review runs (docs/ARCHITECTURE.md §6 "Review runs")
 
-/** A pull request a person opened on GitHub, as the mock's review runs read it. Title, author and refs are untrusted. */
-type MockPull = { number: number; title: string; author: string; headRef: string; baseRef: string; linkedIssue: number | null; state: 'open' | 'merged' };
+/**
+ * A pull request a person opened on GitHub, as the mock's review runs read it. Title, author and refs are untrusted.
+ * `headRepo`: the fork it comes from; `checks`: what a release page shows (docs/ARCHITECTURE.md §6 "External pull requests").
+ */
+type MockPull = {
+  number: number; title: string; author: string; headRef: string; baseRef: string; linkedIssue: number | null; state: 'open' | 'merged' | 'closed';
+  draft?: boolean; headRepo?: string | null; checks?: ReleasePullChecks;
+};
 
 /** The pull requests people opened, per repository (the mock has no other source of them). */
 const mockPulls: Record<string, MockPull[]> = {
@@ -1144,6 +1192,14 @@ const mockPulls: Record<string, MockPull[]> = {
     { number: 118, title: 'Show delivery estimates on the product page', author: 'dana-k', headRef: 'feature/delivery-estimates', baseRef: 'main', linkedIssue: null, state: 'open' },
     { number: 124, title: 'Remember the chosen currency across visits', author: 'mikkel', headRef: 'currency-cookie', baseRef: 'main', linkedIssue: 65, state: 'open' },
     { number: 131, title: 'Add a size guide to the product pages', author: 'dana-k', headRef: 'size-guide', baseRef: 'main', linkedIssue: null, state: 'open' },
+    // Against release/1.3 (docs/ARCHITECTURE.md §6 "External pull requests"): reviewable, a draft, a fork, merged, closed,
+    // and one in the release order. A title containing `fake:changes` makes its reviewers ask for changes.
+    { number: 140, title: 'Fix rounding of VAT on mixed carts', author: 'dana-k', headRef: 'fix/vat-rounding', baseRef: 'release/1.3', linkedIssue: null, state: 'open', checks: { state: 'passed', detail: '4 checks passed' } },
+    { number: 141, title: 'Translate the checkout into Swedish', author: 'mikkel', headRef: 'i18n-sv', baseRef: 'release/1.3', linkedIssue: null, state: 'open', draft: true, checks: { state: 'pending', detail: 'Pending: e2e' } },
+    { number: 142, title: 'Faster product image thumbnails', author: 'outside-dev', headRef: 'thumbs', baseRef: 'release/1.3', linkedIssue: null, state: 'open', headRepo: 'outside-dev/web-shop', checks: { state: 'failed', detail: 'Failed: lint (failure)' } },
+    { number: 143, title: 'Typo on the order confirmation page', author: 'dana-k', headRef: 'typo-confirm', baseRef: 'release/1.3', linkedIssue: null, state: 'open', checks: { state: 'passed', detail: '4 checks passed' } },
+    { number: 144, title: 'Experiment: one-page checkout', author: 'mikkel', headRef: 'one-page', baseRef: 'release/1.3', linkedIssue: null, state: 'closed', checks: { state: 'none', detail: 'No checks' } },
+    { number: 145, title: 'Keep the basket when logging in', author: 'dana-k', headRef: 'keep-basket', baseRef: 'release/1.3', linkedIssue: null, state: 'open', checks: { state: 'passed', detail: '4 checks passed' } },
   ],
 };
 
@@ -1151,12 +1207,17 @@ const mockPulls: Record<string, MockPull[]> = {
 const REVIEW_SKIPPED = 'Skipped (external pull request)';
 
 /** Like the server's `POST /api/projects/{repo}/review-runs`: the same refusals, codes and messages (those the mock can meet). */
-export function startReviewRun(repo: string, prNumber: number, owner: User, plan?: Partial<Plan>, createdMs = Date.now()): Run {
+export function startReviewRun(
+  repo: string, prNumber: number, owner: User, plan?: Partial<Plan>, createdMs = Date.now(), release: Release | null = null,
+): Run {
   if (!Number.isInteger(prNumber) || prNumber < 1) throw new MockError(400, 'bad_request', 'prNumber must be a pull request number (1 or more)');
   const all = [...db.runs.values()].filter((x) => x.repo === repo);
   const pull = mockPulls[repo]?.find((p) => p.number === prNumber);
   if (!pull) throw new MockError(404, 'not_found', `Pull request #${prNumber} not found`);
   if (pull.state !== 'open') throw new MockError(409, 'pull_request_not_open', `Pull request #${prNumber} is ${pull.state}; only open pull requests can be reviewed.`);
+  if (pull.draft) throw new MockError(409, 'pull_request_draft', `Pull request #${prNumber} is a draft. Mark it ready for review on GitHub first.`);
+  if (pull.headRepo)
+    throw new MockError(409, 'fork_not_supported', `Pull request #${prNumber} comes from the fork \`${pull.headRepo}\`. Review runs for pull requests from forks are not supported yet.`);
   if (all.some((x) => x.kind !== 'review' && x.prNumber === prNumber))
     throw new MockError(409, 'pull_request_own', `Pull request #${prNumber} was opened by Agern; it is reviewed by its own run.`);
   const active = all.find((x) => x.kind === 'review' && x.prNumber === prNumber && ACTIVE_RUN_STATUSES.includes(x.status));
@@ -1187,10 +1248,11 @@ export function startReviewRun(repo: string, prNumber: number, owner: User, plan
     sandbox: runSandboxFor(repo),
     sandboxVm: null,
     projectFiles: null,
-    releaseId: null,
+    // A release-linked review run of a pull item merges into its release branch: policy automatic, as release runs.
+    releaseId: release?.id ?? null,
     baseBranch: pull.baseRef,
     conversation: { sessionId: null, review: 'none', followUpFrom: null },
-    mergePolicy: policyOf(repo),
+    mergePolicy: release ? 'automatic' : policyOf(repo),
     mergedOnGitHub: false,
     mergedBy: null,
     checkReruns: [],
@@ -1203,6 +1265,7 @@ export function startReviewRun(repo: string, prNumber: number, owner: User, plan
   for (const role of [...reviewers, 'approver'] as StageRole[]) pendingStage(r, role, 0);
   db.runs.set(r.id, r);
   touchRun(r, iso(createdMs));
+  touchPullRelease(r);
   const full: Plan = { changes: {}, approver: 'APPROVE', liveFrom: () => true, ...plan };
   if (createdMs < Date.now() - 1000) reviewPipeline(r, full, owner, createdMs);
   else setTimeout(() => reviewPipeline(r, full, owner, Date.now()), 900);
@@ -2180,6 +2243,7 @@ function touchRelease(r: Release) {
     if (text) addReleaseEvent(r, 'approval_withdrawn', null, text);
   }
   if (r.status !== 'ready') r.gate = null;
+  r.pulls = releasePulls(r);
   const now = Date.now();
   r.updatedAt = iso(Math.max(now, Date.parse(r.updatedAt) + 1));
   feed({ type: 'release', repo: r.repo, release: r });
@@ -2346,8 +2410,12 @@ export function deleteRelease(r: Release, by: User) {
 }
 
 /** Assigns (moving from other releases) or, with `releaseId` null, unassigns. All-or-nothing. */
-export function assignIssues(repo: string, numbers: number[], releaseId: string | null, by: User) {
-  if (!numbers.length || numbers.length > 100 || numbers.some((n) => !Number.isInteger(n) || n <= 0)) throw new MockError(400, 'bad_request', 'Give 1 to 100 issue numbers');
+export function assignIssues(repo: string, numbers: number[], releaseId: string | null, by: User, pullNumbers: number[] = []) {
+  const total = numbers.length + pullNumbers.length;
+  if (!total || total > 100 || [...numbers, ...pullNumbers].some((n) => !Number.isInteger(n) || n <= 0)) throw new MockError(400, 'bad_request', 'Give 1 to 100 issue numbers');
+  // Taking out works by number, whichever list names it.
+  if (releaseId === null) numbers = [...numbers, ...pullNumbers];
+  const pulls = releaseId === null ? [] : [...new Set(pullNumbers)];
   const nums = [...new Set(numbers)];
   const changed = new Set<Release>();
   const sourceOf = (n: number) => releasesOf(repo).find((r) => r.issues.some((i) => i.number === n));
@@ -2358,6 +2426,17 @@ export function assignIssues(repo: string, numbers: number[], releaseId: string 
     if (target.status === 'cancelled') throw new MockError(409, 'release_closed', `Release "${target.name}" is cancelled; it takes no more issues`);
     if (target.status === 'released') notEditable(target);
     guardRelease(target, by, 'owner');
+    // Pull requests against the release branch (docs/ARCHITECTURE.md §6 "External pull requests"), as the server checks them.
+    if (pulls.length && (!target.branch || !isStartedOpen(target)))
+      throw new MockError(409, 'release_not_started', 'Pull requests can only be put into the order of a started release.');
+    for (const n of pulls) {
+      const p = mockPulls[repo]?.find((x) => x.number === n);
+      if (!p) throw new MockError(404, 'not_found', `Pull request #${n} not found`);
+      if (p.state !== 'open') throw new MockError(409, 'pull_request_not_open', `Pull request #${n} is ${p.state}; only open pull requests can be put into the release order.`);
+      if (p.baseRef !== target.branch) throw new MockError(409, 'pull_request_wrong_base', `Pull request #${n} targets \`${p.baseRef}\`, not \`${target.branch}\`.`);
+      if (p.headRepo)
+        throw new MockError(409, 'fork_not_supported', `Pull request #${n} comes from the fork \`${p.headRepo}\`. Review runs for pull requests from forks are not supported yet.`);
+    }
   }
   // Check everything before changing anything.
   const moving = nums.flatMap((n) => {
@@ -2379,7 +2458,8 @@ export function assignIssues(repo: string, numbers: number[], releaseId: string 
   });
   // A ready release builds again for new issues: it needs the project's building slot.
   const adds = target ? nums.filter((n) => !target!.issues.some((x) => x.number === n)) : [];
-  if (target && target.status === 'ready' && adds.length) {
+  const pullAdds = target ? pulls.filter((n) => !target!.issues.some((x) => x.number === n)) : [];
+  if (target && target.status === 'ready' && adds.length + pullAdds.length) {
     const other = releasesOf(repo).find((x) => x.id !== target!.id && isActiveRelease(x));
     if (other) throw slotTaken();
   }
@@ -2397,7 +2477,12 @@ export function assignIssues(repo: string, numbers: number[], releaseId: string 
       });
       changed.add(target);
     }
-    if (adds.length && target.status === 'ready') Object.assign(target, { status: 'building', readyAt: null });
+    for (const n of pullAdds) {
+      const p = mockPulls[repo]!.find((x) => x.number === n)!;
+      target.issues.push({ number: n, title: p.title, kind: 'task', state: 'waiting', runId: null, note: null, prNumber: null, prUrl: null, targetRepo: null, targetDir: null, pull: true });
+      changed.add(target);
+    }
+    if (adds.length + pullAdds.length && target.status === 'ready') Object.assign(target, { status: 'building', readyAt: null });
   }
   changed.forEach(touchRelease);
   // New issues are built; a source may have nothing left to build, a ready one may be complete now.
@@ -2547,6 +2632,34 @@ function advanceRelease(r: Release) {
   let started = false;
   for (const it of r.issues) {
     if (it.state !== 'waiting') continue;
+    if (it.pull) {
+      // A pull item at its turn (docs/ARCHITECTURE.md §6 "External pull requests").
+      const p = mockPulls[r.repo]?.find((x) => x.number === it.number);
+      if (!p || p.state === 'closed' || p.baseRef !== r.branch) {
+        Object.assign(it, { state: 'skipped', note: !p ? 'Not found on GitHub' : p.state === 'closed' ? 'Closed on GitHub without being merged' : `No longer targets \`${r.branch}\`` });
+        changed = true;
+        continue;
+      }
+      if (p.state === 'merged') {
+        Object.assign(it, { state: 'merged', note: 'Merged on GitHub' });
+        changed = true;
+        continue;
+      }
+      if (p.draft) {
+        // Strict build order: the release waits here, and is not ready.
+        if (it.note !== DRAFT_NOTE) {
+          it.note = DRAFT_NOTE;
+          changed = true;
+        }
+        if (changed) touchRelease(r);
+        return;
+      }
+      const run = startReviewRun(r.repo, it.number, owner, { changes: p.title.includes('fake:changes') ? { code: ['The new code has no tests.'] } : {} }, Date.now(), r);
+      Object.assign(it, { state: 'running', runId: run.id, note: null });
+      changed = true;
+      started = true;
+      break;
+    }
     if (skipIfUnbuildable(r, it)) {
       changed = true;
       continue;
@@ -2998,6 +3111,11 @@ export function retryRun(r: Run, mode: RetryMode | undefined, by: User): Run {
 
 export function retryReleaseIssue(r: Release, n: number, by: User, mode?: RetryMode) {
   const held = r.issues.find((i) => i.number === n);
+  if (held?.pull) {
+    // A pull request is reviewed again from the start (docs/ARCHITECTURE.md §6 "External pull requests").
+    if (mode && mode !== 'start_over') throw new MockError(409, 'retry_mode_unavailable', 'A pull request is reviewed again from the start.');
+    return retryReleaseIssueOver(r, n, by);
+  }
   const oldRun = held?.runId ? db.runs.get(held.runId) : undefined;
   const m = held ? checkMode(retryOptionsFor(oldRun), mode) : 'start_over';
   if (m === 'update' && held && oldRun) {
@@ -3679,6 +3797,14 @@ function seed() {
   } else {
     seededRun(58, { liveFrom: (role) => role !== 'spec-writer' && role !== 'builder' }, 3);
   }
+  // Pull requests people opened against release/1.3 (docs/ARCHITECTURE.md §6 "External pull requests"): #143 was reviewed
+  // and merged by a review run, #144 was closed, #145 and the draft #141 are in the build order, #140 and the fork #142 are not.
+  startReviewRun('web-shop', 143, alice, { changes: {}, liveFrom: never }, Date.now() - 40 * 60_000);
+  for (const n of [145, 141]) {
+    const p = mockPulls['web-shop'].find((x) => x.number === n)!;
+    building.issues.push({ number: n, title: p.title, kind: 'task', state: 'waiting', runId: null, note: null, prNumber: null, prUrl: null, targetRepo: null, targetDir: null, pull: true });
+  }
+  building.pulls = releasePulls(building);
 
   // Releasing (step 3): finished releases with their runs, in every state of the release pull request.
   const finished = (name: string, description: string, owner: User, issues: [number, Partial<Plan>][], startedMin: number) => {

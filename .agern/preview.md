@@ -60,6 +60,14 @@ Wait until `http://127.0.0.1:$PORT/` answers (a few seconds), then take screensh
   first node (`PR #<n>`) opens the pull request detail. In a chat, `/factory review 131` starts a new one (PR #131 is
   open; `/factory review 124` works too, as its earlier run has ended). In `window.__agernMock.runs('web-shop')` they
   have `kind: 'review'`, `issueNumber: 0` and their `prNumber`.
+- External pull requests in a release: `/p/web-shop`, release "1.3" (building, started by alice). Its build order
+  ends with two pull items, "PR #145 Keep the basket when logging in" (`waiting`) and "PR #141 Translate the checkout
+  into Swedish" (a draft: `waiting: draft`). The section "Pull requests from outside Agern" below the order lists the
+  open ones: #140 (reviewable, checks passed, "Review" and "Add to release order"), #141 (draft: "Review" disabled with
+  the reason, `in release order`), #142 (from the fork `outside-dev/web-shop`, checks failed, "Review" disabled) and
+  #145 (`in release order`); the closed "Merged and closed · 2" group holds #143 (merged, with its merged review run)
+  and #144 (closed). As `?mock=observer` (bob) there is no "Add to release order" and no order actions. A pull request
+  whose title contains `fake:changes` is held at its turn with "changes requested".
 - Sandboxes: `web-shop` has an approved sandbox. Its merged run of issue #47 shows "review sandbox ✓"
   in the run page's sandbox line; the `ux` stage's transcript has a command block with the `review`
   chip (the app started in the read-only review sandbox). `/p/web-shop/sandbox` shows the build row
