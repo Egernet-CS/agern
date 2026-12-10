@@ -263,6 +263,40 @@ export type ReleaseIssue = {
   openBlockers?: number | null;
   /** How many screenshots the linked run's reviewers attached; the row links to them when there are any. */
   screenshots?: number;
+  /**
+   * An external pull request in the build order (docs/ARCHITECTURE.md §6 "External pull requests"): `number` and `title`
+   * are the pull request's, and `runId` is its latest review run of the release.
+   */
+  pull?: boolean;
+};
+
+/** The checks of an external pull request's head commit. */
+export type ReleasePullChecks = { state: 'passed' | 'failed' | 'pending' | 'none' | 'unknown'; detail: string | null };
+
+/**
+ * A pull request against a release's branch that Agern did not open (docs/ARCHITECTURE.md §6 "External pull requests").
+ * Title, author, head ref and checks detail are untrusted text from GitHub.
+ */
+export type ReleasePull = {
+  repo: string;
+  number: number;
+  title: string;
+  /** Only `https://`; null otherwise. */
+  url: string | null;
+  author: string;
+  headRef: string;
+  fork: boolean;
+  /** `owner/name` of the fork; null for the same repository or a deleted fork. */
+  headRepo: string | null;
+  draft: boolean;
+  state: 'open' | 'merged' | 'closed';
+  checks: ReleasePullChecks | null;
+  /** The newest review run of the pull request (release-linked or not); null when none, or for a member repository. */
+  review: { runId: string; status: RunStatus } | null;
+  /** An item of this release's order. */
+  ordered: boolean;
+  /** Why "Review" cannot start a review run now; null when it can, or when it is not open. */
+  reviewBlocked: string | null;
 };
 
 /**
@@ -416,6 +450,11 @@ export type Release = {
   githubRelease?: ReleaseGitHubRelease | null;
   /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
   plannedTag?: string | null;
+  /**
+   * The pull requests against `branch` that Agern did not open, in every repository of the release: open ones by
+   * ascending number, then at most 50 merged and closed ones, newest first.
+   */
+  pulls?: ReleasePull[];
 };
 
 /**

@@ -233,8 +233,21 @@ class Orchestrator(
             // A human preview on the sandbox VM ends when the run leaves needs_human (or a follow-up review starts).
             vms?.onRunChanged(it)
             bus.emitFeed(FeedItem.Run(runs.toDto(it), it.contextRepos))
+            if (it.isReview) {
+                try {
+                    onReviewRunChanged?.invoke(it)
+                } catch (e: Exception) {
+                    log.warn("Review run callback for run {} failed: {}", runId, e.message)
+                }
+            }
         }
     }
+
+    /**
+     * Called with a review run whenever it is published, so the release whose branch it targets shows its state and is
+     * refreshed when it ends (docs/ARCHITECTURE.md §6 "External pull requests"). The receiver must not block.
+     */
+    @Volatile var onReviewRunChanged: ((RunRecord) -> Unit)? = null
 
     // ------------------------------------------------------------ waiting for the network (docs/ARCHITECTURE.md §6 "Transient failures")
 
@@ -472,7 +485,21 @@ class Orchestrator(
      * with the starter's token, and refused when it is not open, a draft, Agern's own, from a fork, on an unsupported base
      * branch, or already has an active run.
      */
-    suspend fun startReview(owner: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?): RunRecord {
+    suspend fun startReview(owner: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?): RunRecord =
+        createReview(owner, repo, prNumber, startedBySession, releaseId = null, releaseBranch = null)
+
+    /**
+     * Starts the release-linked review run of pull item #[prNumber] of release [releaseId] as its [owner]
+     * (docs/ARCHITECTURE.md §6 "External pull requests"): the review run of [startReview] with `release_id` set and merge
+     * policy `automatic`, as release issue runs have. 409 `pull_request_wrong_base` when the pull request no longer targets
+     * the release's [branch].
+     */
+    suspend fun startReleaseReview(owner: UserRecord, repo: String, prNumber: Int, releaseId: UUID, branch: String): RunRecord =
+        createReview(owner, repo, prNumber, null, releaseId, branch)
+
+    private suspend fun createReview(
+        owner: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?, releaseId: UUID?, releaseBranch: String?,
+    ): RunRecord {
         startGuard?.let { guard -> withContext(Dispatchers.IO) { guard() } }
         if (owner.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
         access.requireVisible(owner, repo)
@@ -488,8 +515,9 @@ class Orchestrator(
         if (info.draft) throw conflict("Pull request #$n is a draft. Mark it ready for review on GitHub first.", "pull_request_draft")
         val headRepo = info.head.repo?.fullName?.takeIf { it.isNotBlank() }
         val sameRepo = headRepo != null && headRepo.equals("$org/$repo", ignoreCase = true)
-        val own = (sameRepo && info.head.ref.startsWith("factory/")) ||
+        val own = openedByAgern(sameRepo, info.head.ref) {
             withContext(Dispatchers.IO) { runs.ownsPull(repo, n) || releaseStore?.ownsPull(repo, n) == true }
+        }
         if (own) throw conflict("Pull request #$n was opened by Agern; it is reviewed by its own run.", "pull_request_own")
         if (!sameRepo) {
             val fork = headRepo?.let { "the fork `${plain(it).replace("`", "'").take(200)}`" } ?: "a deleted fork"
@@ -498,6 +526,7 @@ class Orchestrator(
             )
         }
         val base = info.base.ref
+        if (releaseBranch != null && base != releaseBranch) throw wrongBase(n, base, releaseBranch)
         if (runCatching { dk.egernet.factory.FactoryService.validBaseBranch(base) }.getOrNull() != base) {
             throw conflict(
                 "The base branch `${plain(base).replace("`", "'").take(100)}` of pull request #$n is not supported.", "pull_request_unsupported",
@@ -514,7 +543,9 @@ class Orchestrator(
         val run = withContext(Dispatchers.IO) {
             runs.createReviewIfNoActive(
                 id, repo, repo, n, safeUrl(info.htmlUrl) ?: "https://github.com/$org/$repo/pull/$n", info.title.take(500).ifBlank { "Pull request #$n" },
-                owner.id, startedBySession, base, branch, settingsOf(repo).mergePolicy, review,
+                owner.id, startedBySession, base, branch,
+                // A release-linked review run merges into its release branch; the policy applies to the release's own merge.
+                if (releaseId != null) MergePolicy.AUTOMATIC else settingsOf(repo).mergePolicy, review, releaseId,
             )
         } ?: run {
             val active = runs.activeRunForPull(repo, n)
@@ -6342,6 +6373,20 @@ class Orchestrator(
         fun reviewRunText(run: RunRecord, what: String) =
             "Agern never changes an external pull request: $what is not available for a review run. Start a new review run on " +
                 "pull request #${run.prNumber} instead."
+
+        /**
+         * Whether a pull request was opened by Agern (docs/ARCHITECTURE.md §6 "Review runs"): its head ref starts with
+         * `factory/` in the same repository, or [recorded] says a run that is no review run, or a release, recorded its
+         * number for that repository. Shared by review runs and the external pull requests of a release.
+         */
+        inline fun openedByAgern(sameRepo: Boolean, headRef: String, recorded: () -> Boolean): Boolean =
+            (sameRepo && headRef.startsWith("factory/")) || recorded()
+
+        /** 409 `pull_request_wrong_base`: pull request #[n] targets [base], not the release's [branch]. */
+        fun wrongBase(n: Int, base: String, branch: String) = conflict(
+            "Pull request #$n targets `${base.take(100).map { if (it.isISOControl() || it == '`') '?' else it }.joinToString("")}`, not `$branch`.",
+            "pull_request_wrong_base",
+        )
 
         /** 409 `review_run`: [what] does not exist for a review run. */
         fun reviewRunRefused(run: RunRecord, what: String) = conflict(reviewRunText(run, what), "review_run")

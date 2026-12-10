@@ -39,6 +39,8 @@ class ReleaseService(
     private val workspaceDefs: dk.egernet.factory.workspace.WorkspaceService? = null,
     /** The projects' settings: a project that merges on GitHub refuses Agern's release approval; null = defaults. */
     private val projectSettings: dk.egernet.factory.db.ProjectSettingsStore? = null,
+    /** The runs, for "opened by Agern" when a pull request is put into a release order; null = only releases count. */
+    private val runs: dk.egernet.factory.db.RunStore? = null,
 ) {
     companion object {
         /** Safe as the git branch `release/<name>` and in URLs. */
@@ -47,6 +49,8 @@ class ReleaseService(
             "and must not contain '..' or end with '.' or '.lock'."
         const val MAX_DESCRIPTION = 2000
         const val MAX_ISSUES_PER_REQUEST = 100
+        /** How many external pull requests each list of [describe] names at most. */
+        const val MAX_DESCRIBED_PULLS = 20
 
         fun validName(raw: String): String {
             val name = raw.trim()
@@ -454,13 +458,52 @@ class ReleaseService(
     /** Cancels the scheduled start; the release is in preparation again. */
     suspend fun cancelSchedule(user: UserRecord, id: UUID): ReleaseRecord = scheduler.cancel(user, visible(user, id))
 
-    /** What an assignment did, for `/factory` and MCP replies. */
-    data class AssignOutcome(val release: ReleaseRecord?, val added: List<Int>, val movedFrom: Map<String, List<Int>>, val removed: List<Int>)
+    /**
+     * What an assignment did, for `/factory` and MCP replies; [pulls]: the numbers among [added] and [removed] that are
+     * pull requests (docs/ARCHITECTURE.md §6 "External pull requests").
+     */
+    data class AssignOutcome(
+        val release: ReleaseRecord?, val added: List<Int>, val movedFrom: Map<String, List<Int>>, val removed: List<Int>,
+        val pulls: Set<Int> = emptySet(),
+    )
 
-    private fun validNumbers(numbers: List<Int>): List<Int> {
-        if (numbers.isEmpty() || numbers.size > MAX_ISSUES_PER_REQUEST) throw badRequest("Give 1 to $MAX_ISSUES_PER_REQUEST issue numbers")
+    private fun validNumbers(numbers: List<Int>, pulls: List<Int> = emptyList()): List<Int> {
+        val total = numbers.size + pulls.size
+        if (total == 0 || total > MAX_ISSUES_PER_REQUEST) {
+            throw badRequest(if (pulls.isEmpty()) "Give 1 to $MAX_ISSUES_PER_REQUEST issue numbers" else "Give 1 to $MAX_ISSUES_PER_REQUEST issue and pull request numbers")
+        }
         if (numbers.any { it <= 0 }) throw badRequest("Issue numbers must be positive")
+        if (pulls.any { it <= 0 }) throw badRequest("Pull request numbers must be positive")
         return numbers.distinct()
+    }
+
+    /**
+     * Pull request #[n] read with [client] as an item for the order of [target] (docs/ARCHITECTURE.md §6 "External pull
+     * requests"): open, against the release branch, not Agern's own and not from a fork; the refusals of D.1 otherwise.
+     */
+    private suspend fun pullForOrder(client: dk.egernet.factory.github.GitHubClient, target: ReleaseRecord, branch: String, n: Int): dk.egernet.factory.github.GhPullInfo {
+        val org = cfg.githubOrg
+        val info = gh { client.getPull(org, target.repo, n) } ?: throw notFound("Pull request #$n not found")
+        if (info.merged || info.state != "open") {
+            throw conflict(
+                "Pull request #$n is ${if (info.merged) "merged" else "closed"}; only open pull requests can be put into the release order.",
+                "pull_request_not_open",
+            )
+        }
+        if (info.base.ref != branch) throw dk.egernet.factory.pipeline.Orchestrator.wrongBase(n, info.base.ref, branch)
+        val headRepo = info.head.repo?.fullName?.takeIf { it.isNotBlank() }
+        val sameRepo = headRepo != null && headRepo.equals("$org/${target.repo}", ignoreCase = true)
+        val own = dk.egernet.factory.pipeline.Orchestrator.openedByAgern(sameRepo, info.head.ref) {
+            io { runs?.ownsPull(target.repo, n) == true || store.ownsPull(target.repo, n) }
+        }
+        if (own) throw conflict("Pull request #$n was opened by Agern; it is reviewed by its own run.", "pull_request_own")
+        if (!sameRepo) {
+            val fork = headRepo?.let { "the fork `${it.take(200).map { c -> if (c.isISOControl() || c == '`') '?' else c }.joinToString("")}`" } ?: "a deleted fork"
+            throw conflict(
+                "Pull request #$n comes from $fork. Review runs for pull requests from forks are not supported yet.", "fork_not_supported",
+            )
+        }
+        return info
     }
 
     /**
@@ -470,17 +513,21 @@ class ReleaseService(
      * `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible`) before
      * anything changes. A release that is partly released takes no new issue (409 `release_partially_merged`).
      */
-    suspend fun assign(user: UserRecord, repo: String, numbers: List<Int>, releaseId: UUID?): AssignOutcome {
+    suspend fun assign(user: UserRecord, repo: String, numbers: List<Int>, releaseId: UUID?, pulls: List<Int> = emptyList()): AssignOutcome {
         requireVisible(user, repo)
-        val nums = validNumbers(numbers)
+        val nums = validNumbers(numbers, pulls)
+        val pullNums = pulls.distinct()
         if (releaseId == null) {
-            val before = io { store.releaseByIssue(repo) }
-            val res = io { store.unassign(repo, nums, actor(user)) }
+            // Taken out by number, whichever list names them (issue and pull request numbers never collide).
+            val all = (nums + pullNums).distinct()
+            val before = io { store.itemKinds(repo) }
+            val res = io { store.unassign(repo, all, actor(user)) }
             publish(res.changed)
             builder.cancelRuns(user, res.leftRuns)
             // A building release may now have nothing left to build; a ready one is re-evaluated (it may be complete now).
             for (id in res.changed) builder.advance(id)
-            return AssignOutcome(null, emptyList(), emptyMap(), nums.filter { it in before })
+            val removed = all.filter { it in before }
+            return AssignOutcome(null, emptyList(), emptyMap(), removed, removed.filter { before[it] == true }.toSet())
         }
         val target = io { store.get(releaseId) }?.takeIf { it.repo == repo } ?: throw notFound("Release not found")
         // Checked again with the sources inside the store's transaction; here only to answer before any GitHub call.
@@ -488,7 +535,12 @@ class ReleaseService(
         if (target.status == ReleaseStatus.RELEASED) throw releasedNotEditable(target.name)
         if (target.status in ReleaseStatus.ACTIVE || target.status == ReleaseStatus.READY) requireOwner(user, target)
         if (target.partlyReleased) throw ReleaseMerger.partlyMerged(target.name)
+        val branch = target.branch
+        if (pullNums.isNotEmpty() && (branch == null || (target.status !in ReleaseStatus.ACTIVE && target.status != ReleaseStatus.READY))) {
+            throw conflict("Pull requests can only be put into the order of a started release.", "release_not_started")
+        }
         val client = access.requireClient(user)
+        val pullInfos = pullNums.map { n -> pullForOrder(client, target, branch!!, n) }
         val found = nums.map { n ->
             val i = gh { client.getIssue(cfg.githubOrg, repo, n) } ?: throw notFound("Issue #$n not found")
             if (i.state != "open") throw conflict("Issue #$n is closed; only open issues can be planned in a release", "issue_closed")
@@ -497,16 +549,19 @@ class ReleaseService(
         // A workspace project: each issue must be buildable, i.e. routed to exactly one member (or, in a submodule
         // workspace, to the workspace repository itself), exactly as a run of it would be (docs/ARCHITECTURE.md §6).
         workspaceDefs?.let { d -> io { found.forEach { d.memberFor(user, repo, it) } } }
-        val issues = found.map { i -> IssueToAssign(i.number, i.title, issueKindFromLabels(i.labels.map { it.name })) }
+        val issues = found.map { i -> IssueToAssign(i.number, i.title, issueKindFromLabels(i.labels.map { it.name })) } +
+            pullInfos.map { p -> IssueToAssign(p.number, p.title.ifBlank { "Pull request #${p.number}" }.take(500), "task", pull = true) }
         val names = io { store.list(repo) }.associate { it.id to it.name }
         val res = io { store.assign(repo, target.id, issues, actor(user)) }
+        // Every pull item has its stored pull request, written from the same read.
+        for (p in pullInfos) io { store.upsertPull(target.id, dk.egernet.factory.pipeline.ReleasePulls.seen(cfg.githubOrg, repo, p)) }
         publish(res.changed)
         builder.cancelRuns(user, res.leftRuns)
         // New issues of a building (or reopened ready) release are built; sources may have nothing left to build.
         for (id in res.changed) builder.advance(id)
         return AssignOutcome(
             io { store.get(target.id) }, res.added,
-            res.movedFrom.mapKeys { (id, _) -> names[id] ?: id.toString() }, emptyList(),
+            res.movedFrom.mapKeys { (id, _) -> names[id] ?: id.toString() }, emptyList(), pullNums.toSet(),
         )
     }
 
@@ -557,6 +612,33 @@ class ReleaseService(
         }
     }
 
+    /**
+     * The external pull requests of [r] for [describe] (docs/ARCHITECTURE.md §6 "External pull requests"): the open ones
+     * not in the order, then the merged and closed ones, at most [MAX_DESCRIBED_PULLS] each; only of repositories [user]
+     * can read. Blocking (visibility is cached).
+     */
+    private fun externalPullLines(user: UserRecord, r: ReleaseRecord): List<String> {
+        val pulls = r.toDto().forViewer { access.canSee(user, it) }.pulls
+        if (pulls.isEmpty()) return emptyList()
+        fun ref(p: ReleasePullDto) = if (p.repo == r.repo) "PR #${p.number}" else "PR ${cfg.githubOrg}/${p.repo}#${p.number}"
+        fun capped(items: List<String>) =
+            items.take(MAX_DESCRIBED_PULLS).joinToString("; ") + if (items.size > MAX_DESCRIBED_PULLS) "; … and ${items.size - MAX_DESCRIBED_PULLS} more" else ""
+        val lines = mutableListOf<String>()
+        val open = pulls.filter { it.state == "open" && !it.ordered }.map { p ->
+            buildString {
+                append("${ref(p)} \"${p.title}\" by @${p.author}")
+                if (p.draft) append(", draft")
+                if (p.fork) append(", fork")
+                p.checks?.let { append(", checks ${it.state}") }
+                p.review?.let { append(", review ${it.status}") }
+            }
+        }
+        if (open.isNotEmpty()) lines += "Open pull requests not in the release order: ${capped(open)}"
+        val done = pulls.filter { it.state != "open" }.map { "${ref(it)} ${it.state}" }
+        if (done.isNotEmpty()) lines += "Other pull requests against ${r.branch ?: "release/${r.name}"}: ${capped(done)}"
+        return lines
+    }
+
     /** Plain-text overview for `/factory releases` and `factory_list_releases`. */
     suspend fun describe(user: UserRecord, repo: String, withIds: Boolean): String {
         val list = list(user, repo)
@@ -589,14 +671,20 @@ class ReleaseService(
                 r.notice?.takeIf { r.status == ReleaseStatus.READY || r.status == ReleaseStatus.RELEASED }?.let { append("\n    Notice: $it") }
                 if (r.status == ReleaseStatus.READY) syncLine(r)?.let { append("\n    Sync: $it") }
                 if (r.status == ReleaseStatus.PAUSED) r.pauseNote?.let { append("\n    Paused: $it") }
+                val authors = r.pulls.filter { it.repo == r.repo }.associate { it.number to it.author }
                 r.issues.forEach {
-                    append("\n    #${it.number} ${it.title}")
+                    if (it.pull) append("\n    PR #${it.number} ${it.title} (by @${authors[it.number] ?: "unknown"})")
+                    else append("\n    #${it.number} ${it.title}")
                     it.targetDir?.let { d -> append(" [member $d]") }
                     if (it.state != ReleaseIssueState.WAITING) {
                         append(" — ${it.state}")
                         if (it.state == ReleaseIssueState.HELD || it.state == ReleaseIssueState.SKIPPED) it.note?.let { n -> append(": $n") }
+                    } else if (it.pull && it.note != null) {
+                        // A pull item that waits for its draft, or for a run outside the release.
+                        append(" — ${it.state}: ${it.note}")
                     }
                 }
+                externalPullLines(user, r).forEach { append("\n    ").append(it) }
             }
         }
     }

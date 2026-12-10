@@ -613,7 +613,7 @@ export const mockApi: Api = {
       project(r.repo);
       deleteRelease(r, me());
     }),
-  assignIssues: (repo, numbers, releaseId) => ok(() => (project(repo), assignIssues(repo, numbers, releaseId, me()))),
+  assignIssues: (repo, numbers, releaseId, pullNumbers) => ok(() => (project(repo), assignIssues(repo, numbers, releaseId, me(), pullNumbers ?? []))),
   scheduleRelease: (id, startAt) =>
     ok(() => {
       const r = getRelease(id);

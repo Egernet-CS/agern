@@ -4826,3 +4826,55 @@ html.app-locked #root {
 .run-override {
   margin: 6px 0 0;
 }
+
+/* Releases: pull requests from outside Agern (docs/ARCHITECTURE.md §6 "External pull requests"). */
+.release-pulls {
+  max-width: 900px;
+  margin: 0 0 20px;
+  display: grid;
+  gap: 8px;
+}
+.release-pulls .section-head,
+.release-pulls > .muted,
+.release-pulls .release-order {
+  margin: 0;
+}
+.rp-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  color: var(--text-2);
+}
+.rp-facts .tag {
+  margin-left: 0;
+}
+.rp-head {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.rp-checks--failed {
+  color: var(--changes);
+}
+.rp-review {
+  text-decoration: none;
+}
+.ro-pr-tag {
+  margin-left: 0;
+  flex: none;
+}
+.release-pulls-done > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  padding: 4px 0;
+}
+.release-pulls-done > summary:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+.release-pulls-done .release-order {
+  margin-top: 6px;
+}
+.release-pulls-done .ro-item {
+  opacity: 0.75;
+}

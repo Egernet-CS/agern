@@ -153,6 +153,26 @@ data class GhPullInfo(
 )
 
 /**
+ * One pull request as `GET /repos/{o}/{r}/pulls` lists it (docs/ARCHITECTURE.md §6 "External pull requests"): unlike
+ * [GhPullInfo] a list item has no `merged` flag (only [mergedAt]) and no mergeability. [head] has no [GhRef.repo] when its
+ * fork was deleted.
+ */
+@Serializable
+data class GhPullListItem(
+    val number: Int,
+    @SerialName("html_url") val htmlUrl: String = "",
+    val state: String = "open",
+    @SerialName("merged_at") val mergedAt: String? = null,
+    val title: String = "",
+    val draft: Boolean = false,
+    val user: GhLogin? = null,
+    val head: GhRef = GhRef(),
+    val base: GhRef = GhRef(),
+) {
+    val merged: Boolean get() = mergedAt != null
+}
+
+/**
  * One commit status (`GET /repos/{o}/{r}/commits/{ref}/status`, the latest per context): [state] is `success`, `pending`,
  * `failure` or `error`; [targetUrl] is where it links to (untrusted).
  */
@@ -546,6 +566,11 @@ interface GitHubClient {
     fun createRelease(org: String, repo: String, tag: String, name: String, body: String): GhRelease
     /** One pull request with its mergeability; null when it does not exist. */
     fun getPull(org: String, repo: String, number: Int): GhPullInfo?
+    /**
+     * The pull requests whose base is [base] (`GET /repos/{o}/{r}/pulls?base=…&state=…`), most recently updated first, at
+     * most 300 (3 pages of 100).
+     */
+    fun listPulls(org: String, repo: String, base: String, state: String = "all"): List<GhPullListItem>
     /**
      * Requests [reviewers] (GitHub logins) and [teamReviewers] (team slugs of [org]) on pull request [number]
      * (`POST /repos/{o}/{r}/pulls/{n}/requested_reviewers`). Nothing is sent when both are empty.
@@ -982,6 +1007,11 @@ class HttpGitHub(
             if (r.statusCode() == 404) return null
             return AppJson.decodeFromString(GhPullInfo.serializer(), ok(r, "GET pull request"))
         }
+
+        override fun listPulls(org: String, repo: String, base: String, state: String): List<GhPullListItem> = paged(
+            "/repos/${enc(org)}/${enc(repo)}/pulls?base=${enc(base)}&state=${enc(state)}&sort=updated&direction=desc&per_page=100",
+            GhPullListItem.serializer(), maxPages = 3,
+        )
 
         override fun requestReviewers(org: String, repo: String, number: Int, reviewers: List<String>, teamReviewers: List<String>) {
             if (reviewers.isEmpty() && teamReviewers.isEmpty()) return
