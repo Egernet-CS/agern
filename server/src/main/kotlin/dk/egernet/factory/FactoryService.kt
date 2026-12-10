@@ -909,9 +909,16 @@ class FactoryService(
             val mode = req.githubRelease?.trim() ?: GitHubReleaseMode.OFF
             if (mode !in GitHubReleaseMode.ALL) throw badRequest("githubRelease must be one of ${GitHubReleaseMode.ALL.joinToString(", ")}")
             if (mode != GitHubReleaseMode.OFF && !tag) throw badRequest("githubRelease needs releaseTag")
+            val maxBuilding = req.maxBuildingReleases ?: ProjectSettingsDto.DEFAULT_BUILDING_RELEASES
+            if (maxBuilding !in ProjectSettingsDto.MIN_BUILDING_RELEASES..ProjectSettingsDto.MAX_BUILDING_RELEASES) {
+                throw badRequest(
+                    "maxBuildingReleases must be between ${ProjectSettingsDto.MIN_BUILDING_RELEASES} and ${ProjectSettingsDto.MAX_BUILDING_RELEASES}",
+                )
+            }
             return ProjectSettingsDto(
                 policy!!, list(req.reviewers, LOGIN_RE, "GitHub login", "reviewers"), list(req.teamReviewers, TEAM_RE, "team slug", "teamReviewers"),
                 validBaseBranch(req.baseBranch), tag, validTagPattern(req.releaseTagPattern), mode, req.rerunChecks ?: true,
+                maxBuilding,
             )
         }
 

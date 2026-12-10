@@ -254,7 +254,7 @@ class ReleaseService(
 
     /**
      * Checks [user]'s credentials, the issues, the workspace definition (409 `workspace_invalid` when the project is a
-     * workspace whose definition is invalid) and the project's building slot, then builds [r] as [user].
+     * workspace whose definition is invalid) and that a building slot of the project is free, then builds [r] as [user].
      */
     private suspend fun startAs(user: UserRecord, r: ReleaseRecord): ReleaseRecord {
         if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
@@ -264,11 +264,47 @@ class ReleaseService(
             val branch = io { access.visibleRepo(user, r.repo) }?.defaultBranch ?: "the default branch"
             throw dk.egernet.factory.workspace.WorkspaceService.invalid(state, branch)
         }
-        io { store.activeIn(r.repo) }?.takeIf { it.id != r.id }?.let {
-            throw conflict("Release \"${it.name}\" of this project is already ${it.status}; only one release can build at a time", "release_already_building")
+        io { store.slotHoldersWhenFull(r.repo, r.id) }.takeIf { it.isNotEmpty() }?.let { holders ->
+            throw dk.egernet.factory.db.noBuildingSlot(io { store.buildingLimit(r.repo) }, holders)
         }
         val repo = io { access.requireVisible(user, r.repo) }
         return builder.start(user, r, client, repo.defaultBranch)
+    }
+
+    /**
+     * The other releases of [id]'s project that are building or paused, the project's limit and its slots in use, with
+     * the files each shares with [id] (docs/ARCHITECTURE.md §6 "Building slots"). Paths are compared only between runs of
+     * the same member repository, and those of a member [user] cannot see are left out. No files while [id] is not
+     * started or is finished.
+     */
+    suspend fun building(user: UserRecord, id: UUID): ReleaseBuildingDto {
+        val r = visible(user, id)
+        val active = io { store.buildingOrPaused(r.repo) }
+        val limit = io { store.buildingLimit(r.repo) }
+        fun occupies(x: ReleaseRecord) = x.status == ReleaseStatus.BUILDING ||
+            (x.status == ReleaseStatus.PAUSED && x.pauseReason !in PauseReason.HELD)
+        val inProgress = active.count(::occupies)
+        val others = active.filter { it.id != r.id }
+        val compare = others.isNotEmpty() && r.status in ReleaseStatus.STARTED && r.status !in ReleaseStatus.FINISHED
+        val specs = if (compare) io { store.linkedSpecs(others.map { it.id } + r.id) } else emptyMap()
+        val visibleMember = mutableMapOf<String, Boolean>()
+        fun filesOf(releaseId: UUID): Map<String?, Set<String>> = specs[releaseId].orEmpty()
+            .filter { (member, _) -> member == null || visibleMember.getOrPut(member) { access.canSee(user, member) } }
+            .groupBy({ it.first }, { dk.egernet.factory.pipeline.Overlaps.paths(it.second) })
+            .mapValues { (_, sets) -> sets.flatten().toSet() }
+        val mine = if (compare) io { filesOf(r.id) } else emptyMap()
+        return ReleaseBuildingDto(
+            limit, inProgress,
+            others.map { o ->
+                val theirs = if (compare) io { filesOf(o.id) } else emptyMap()
+                val shared = mine.flatMap { (member, paths) -> paths intersect theirs[member].orEmpty() }
+                    .toSortedSet().take(dk.egernet.factory.pipeline.Overlaps.MAX_FILES)
+                ReleaseBuildingOtherDto(
+                    o.id.toString(), o.name, o.status, o.pauseReason, o.status == ReleaseStatus.PAUSED && o.pauseReason in PauseReason.HELD,
+                    o.ownerUsername, shared,
+                )
+            },
+        )
     }
 
     suspend fun pause(user: UserRecord, id: UUID): ReleaseRecord {

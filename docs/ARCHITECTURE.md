@@ -3166,9 +3166,9 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   (history) means `released` or `cancelled`; both are final. Issue `state` within a release: `waiting`, `running`,
   `merged`, `held`, `skipped`; all issues of a planned release are `waiting`. A `building` release with no `waiting`
   or `running` issue becomes `ready` ("Releasing" below); a `ready` release that gets an issue to build again (added
-  or retried) is `building` again. **At most one release per project is `building` or `paused`**, enforced by the
-  partial unique index `releases_one_building`; a `ready` release does not hold this slot, so the next release of
-  the project can build while one waits for its approval.
+  or retried) is `building` again. **At most `maxBuildingReleases` releases per project occupy a building slot**
+  (project setting "Releases building at once", 1–10, default 1; "Building slots" below); a `ready` release holds
+  no slot, so the next release of the project can build while one waits for its approval.
 
   ```
   planning ⇄ scheduled
@@ -3227,12 +3227,39 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   The owner is the user who started the release. Admins are refused the owner-only actions because those make
   agents run on the owner's credentials (§4: admins may stop, never drive). Anyone else gets 403 `forbidden` "Only
   <owner>, who started this release, can do this" ("…, or an admin can do this" where admins are allowed).
+- **Building slots** (issue #202). A release *occupies* a building slot of its project while it is `building`, or
+  `paused` for a reason that resumes by itself (`usage_limit`, `network`, `upgrade`, or none). A release paused for
+  `manual` or `credentials` (`PauseReason.HELD`) is *held*: it waits for a person and occupies no slot, so it never
+  blocks another release. A project builds at most `maxBuildingReleases` releases at once (`project_settings`, 1–10,
+  default 1 also without a settings row). These transitions need a free slot, i.e. fewer *other* releases of the
+  project occupying one than the limit: start now and the scheduled start (`planning`/`scheduled` → `building`),
+  `ready` → `building` (retry of an issue, or issues or pull requests assigned to a ready release; assign stays all or
+  nothing), and the resume of a held release. Otherwise they answer 409 `release_already_building` and change nothing.
+  Resuming a release paused for `usage_limit`, `network` or `upgrade` (automatically, by hand or by "Give up") never
+  fails for the limit: it kept its slot. `ReleaseStore` checks and changes the status in one transaction under the
+  repository's advisory lock (`releases:<repo>`, the one of assign and `markReady`), so two concurrent starts with one
+  free slot give exactly one `building` release (migration `V45` dropped the old one-slot unique index). Lowering the
+  limit stops nothing; it only refuses further transitions until fewer releases occupy a slot. A manually paused
+  release frees its slot at once even though its running run finishes, so briefly one run more than the limit may be
+  active. Run-level limits stay as they are (per-user agent slots, sandbox capacity, one run at a time inside a
+  release). The refusal names the occupying releases, oldest `started_at` first (`noBuildingSlot`):
+  `This project builds at most <N> release(s) at once, and <M> is/are in progress: <list>. Wait for one to finish,
+  pause one, or have an admin raise "Releases building at once" in the project settings (⚙ on the project page).`,
+  each entry `"<name>" (building)`, `"<name>" (building; <k> held)` with its `held` issues, or `"<name>" (paused:
+  usage limit | network | Agern upgrade, resumes by itself)`. Releases of different workspace members are not
+  exempt (the member of an issue is resolved only at its turn).
+  `GET /api/releases/{id}/building` (visible as the release, 404 otherwise) answers `ReleaseBuilding`: the `limit`,
+  `inProgress` (releases occupying a slot, this one included when it does) and `others`, the other `building` or
+  `paused` releases of the project, oldest started first, each with `held` and `files`: the paths both releases'
+  specs name (`Overlaps.paths` over the runs linked to their issues, `release_issues.run_id`), compared only between
+  runs with the same `target_repo` and without members the viewer cannot see, sorted, at most 20; empty while the
+  requested release is planned or finished. A warning only, never a block.
 - **Starting** (`POST /api/releases/{id}/start`, "start now"). Checked in this order: visible (404); `planning` (409
   `release_not_planning`; a `scheduled` release: "cancel the scheduled start to start it now"); the caller has a Claude credential (422 `claude_credential_required`) and a GitHub token
-  (403, as for every GitHub action); at least one issue (409 `release_empty`); no other release of the project is
-  `building` or `paused` (409 `release_already_building`, naming it). Then the release is claimed with an update
-  guarded by `status = 'planning'` (`building`, owner, `branch = release/<name>`, `started_at`; a violation of the
-  one-building index is 409 `release_already_building`), and the branch is created on GitHub from the current tip of
+  (403, as for every GitHub action); at least one issue (409 `release_empty`); a free building slot (409
+  `release_already_building`, "Building slots" above). Then the release is claimed with an update guarded by
+  `status = 'planning'` (`building`, owner, `branch = release/<name>`, `started_at`; the slot is checked again under
+  the repository's lock, 409 `release_already_building`), and the branch is created on GitHub from the current tip of
   the default branch with the caller's token. An existing branch is 409 `release_branch_exists` ("Branch
   release/<name> already exists on GitHub; delete it or rename the release."); GitHub refusing (401/403/404) is 422
   `github_push_denied`. On any failure the claim is rolled back to `planning` with no owner, branch or start time,
@@ -3254,10 +3281,10 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     of each due release are serialised by one mutex: a cancel that arrives during a start waits, then answers 409
     `release_not_scheduled`. All time comparisons use an injectable `java.time.Clock` (`Services.clock`, the
     system UTC clock by default); start precision is about 15 seconds.
-  - *Waiting.* While another release of the same project is `building` or `paused`, a due release stays
-    `scheduled` with `waiting_for` naming that release (a feed frame only when the value changes). The first
-    tick after the project is free continues; of two due releases in one project the earlier starts and the
-    later waits behind it. Releases of other projects are not held back.
+  - *Waiting.* While no building slot of the project is free, a due release stays `scheduled` with `waiting_for`
+    naming the oldest release occupying one (a feed frame only when the value changes). A held release never
+    makes it wait. The first tick after a slot is free continues; of two due releases in one project the earlier
+    takes the last free slot and the later waits. Releases of other projects are not held back.
   - *Credential check*, as the owner, afresh at due time: the owner's account, a Claude credential, a GitHub token
     and a fresh `getRepo` of the project with that token (not the 60-second visibility cache). A missing
     credential or a token GitHub rejects (401/403/404, or the repository not readable) is a **start failure**
@@ -3268,8 +3295,8 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
     `status = 'scheduled'` (it clears `scheduled_at` and `waiting_for`; the owner stays). Every refusal of that start
     (`release_empty`, `release_branch_exists`, `github_push_denied`, …) is a start failure with its message; if the
     branch cannot be created the claim rolls back to `scheduled` first, so the failure is recorded. 409
-    `release_already_building` (another release took the slot by "start now" in the meantime) is not a failure:
-    the release stays `scheduled` and waits behind it. Neither is a transient failure (§6 "Transient failures": GitHub
+    `release_already_building` (another release took the last slot by "start now" in the meantime) is not a failure:
+    the release stays `scheduled` and waits. Neither is a transient failure (§6 "Transient failures": GitHub
     5xx or a connection error, e.g. while creating `release/<name>`): the release stays `scheduled` and due, a warning
     is logged and the next tick tries again. Otherwise, still `scheduled` after the call is a start failure ("The
     release did not start."); any other exception is logged and one with "Internal error while starting the
@@ -3325,15 +3352,17 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   recommended way when its run is updatable (button next to Retry and Remove) — or anyone allowed can take it out.
 - **Retry** (`POST /api/releases/{id}/issues/{number}/retry`, owner only): the release must be `building`,
   `paused` or `ready` (409 `release_not_building`; a `ready` one becomes `building` again, 409
-  `release_already_building` while another release of the project builds), the issue `held` or `skipped` (409 `release_issue_not_held`). It becomes
+  `release_already_building` while no building slot is free), the issue `held` or `skipped` (409 `release_issue_not_held`). It becomes
   `waiting` at its position with note and run link cleared; a linked run that is still active (`needs_human`) is
   cancelled; the build continues. That is the default (`start_over`); with `{ "mode": "continue" | "step" | "update" }`
   the issue is continued from its run's commits, its run's failed step is retried, or its run is updated and merged,
   in its turn (§6 "Retrying a run").
 - **Pause** (owner or admin): `building` → `paused`, reason `manual`, note "Paused by <username>" (else 409
   `release_not_building`). The running run is not stopped: it finishes, its outcome is recorded, and no further
-  issue starts. **Resume** (owner only, needs a Claude credential): `paused` → `building` (else 409
-  `release_not_paused`), clearing the pause, and continues.
+  issue starts. A manually paused release is held: it frees its building slot. **Resume** (owner only, needs a Claude
+  credential): `paused` → `building` (else 409 `release_not_paused`), clearing the pause, and continues; a held
+  release (paused `manual` or `credentials`) needs a free building slot (409 `release_already_building`, it stays
+  paused), any other pause kept its slot.
 - **Cancel** (owner or admin): `building`, `paused` or `ready` → `cancelled` with `ended_at` (else 409
   `release_not_building`; a released release: 409 `release_not_editable`). The `running` issue becomes `held` ("Cancelled with the release") before every active run
   of the release (running or `needs_human`) is cancelled through the orchestrator; `waiting` issues stay `waiting`.
@@ -3897,7 +3926,7 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   "History") with their read-only release page: what they contained (issues, their runs and pull requests), who
   started and released them and when, the release pull request and the merge commit.
 - **Editing rules.** `ready`: the rules of a started release apply; issues can be added by the owner and are built
-  (the release becomes `building` again; 409 `release_already_building` while another release of the project builds
+  (the release becomes `building` again; 409 `release_already_building` while no building slot of the project is free
   — #13 lets issues be added to a building release, and keeping that true until approval is simpler than a special
   refusal); held or skipped issues may be moved out by the owner or an admin; merged issues cannot leave (409
   `release_issue_started`). `released`: read-only for everyone — rename, edit, delete, assign into, move out of,
@@ -4536,7 +4565,14 @@ type ProjectSettings = { mergePolicy: MergePolicy;   // default 'automatic'
   releaseTag: boolean;         // §6 "Tag and GitHub release": tag the merge commit (default true)
   releaseTagPattern: string;   // default 'v{name}'
   githubRelease: 'off' | 'agern' | 'workflow';  // default 'off'
-  rerunChecks: boolean };      // §6 "Checks before a merge": re-run infrastructure failures once per commit (default true)
+  rerunChecks: boolean;        // §6 "Checks before a merge": re-run infrastructure failures once per commit (default true)
+  maxBuildingReleases: number }; // §6 "Building slots": releases building at once, 1–10 (default 1)
+
+type ReleaseBuilding = { limit: number; inProgress: number;  // §6 "Building slots", GET /api/releases/{id}/building
+  others: { id: string; name: string; status: 'building' | 'paused'; pauseReason: string | null;
+    held: boolean;               // paused for manual/credentials: occupies no slot
+    owner: string | null;        // username
+    files: string[] }[] };       // paths both releases' specs name; sorted, at most 20
 
 type Workspace = { path: '.agern/workspace.yml' | '.gitmodules'; valid: boolean; // .gitmodules: members from the submodules
   errors: string[];            // every problem, with its path; [] when valid
@@ -5143,7 +5179,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/projects/{repo}` | → `Project` | with `workspace` (read with the caller's token; members' `accessible` per caller) |
 | `PUT /api/projects/{repo}/icon` | raw image bytes (PNG, JPEG, WebP, GIF or SVG) → `Project` | admin (403 before the body is read; 404 when the admin cannot see the project). Sets or replaces the icon; 400 `empty_icon`, 413 `icon_too_large`, 415 `unsupported_icon_type`, 422 `invalid_icon` (also every refused SVG) / `icon_dimensions_too_large`; see "Project icons" below |
 | `POST /api/projects/{repo}/icon/from-repository` | `{path}` → `Project` | admin (403; 404 as above). Sets the icon from a file on the repository's default branch, read once with the admin's own GitHub token; 400 `bad_request` for an invalid path, 404 `icon_file_not_found`, then the upload's 400/413/415/422; see "Project icons" below |
-| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch?, releaseTag?, releaseTagPattern?, githubRelease?, rerunChecks? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty, an omitted, null or blank `baseBranch` clears it, omitted release tag fields get their defaults (`true`, `v{name}`, `off`), and an omitted `rerunChecks` is `true` (§6 "Checks before a merge", "Automatic re-run"); 400 an invalid `releaseTagPattern` or `githubRelease`, or `githubRelease` other than `off` without `releaseTag` (rules in §6 "Tag and GitHub release"). 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
+| `PUT /api/projects/{repo}/settings` | `{ mergePolicy, reviewers?, teamReviewers?, baseBranch?, releaseTag?, releaseTagPattern?, githubRelease?, rerunChecks?, maxBuildingReleases? }` → `Project` | admin (403; 404 when the admin cannot see the project). A full replacement: omitted lists are empty, an omitted, null or blank `baseBranch` clears it, omitted release tag fields get their defaults (`true`, `v{name}`, `off`), an omitted `rerunChecks` is `true` (§6 "Checks before a merge", "Automatic re-run"), and an omitted `maxBuildingReleases` is 1 (400 "maxBuildingReleases must be between 1 and 10" outside 1–10; §6 "Building slots"); 400 an invalid `releaseTagPattern` or `githubRelease`, or `githubRelease` other than `off` without `releaseTag` (rules in §6 "Tag and GitHub release"). 400 an invalid `baseBranch` (message starting `baseBranch:`, rules in §6 "Base branch"); 422 `base_branch_not_found` when it does not exist on GitHub (checked with the admin's token; the default branch's name is stored as null). 400 unknown `mergePolicy`, an entry that is not a GitHub login (`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`) or team slug (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`, the message names it), or more than 15 per list. Entries are trimmed, one leading `@` stripped, empty ones dropped and duplicates removed case-insensitively; omitted lists are empty. Applies to runs started from now on (§6 "Merge policy") |
 | `DELETE /api/projects/{repo}/icon` | → `Project` | admin (403; 404 as above); removes the icon (also when there is none), `iconUrl: null` |
 | `GET /api/projects/{repo}/icon?v=<version>` | → image bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif` or `image/svg+xml`) | anyone who can see the project; 404 when not visible or no icon is set |
 | `GET /api/projects/{repo}/issues?state=open\|closed\|all` | → `Issue[]` | pull requests excluded; checks the project's runs for outside merges in the background, as `GET …/runs` |
@@ -5152,14 +5188,15 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/projects/{repo}/releases` | → `Release[]` | newest first (`createdAt` desc), each with its issues in order |
 | `POST /api/projects/{repo}/releases` | `{ name, description?, mode? }` → 201 `Release` | 400 invalid name, description or mode (`manual` default, `automatic`); 409 `release_name_taken`; 409 `release_mode_not_allowed` (the project's merge policy is not `automatic`, §6 "Merge policy"). Starts nothing |
 | `GET /api/releases/{id}` | → `Release` | 404 unknown or invisible; refreshes its external pull requests in the background (at most once per 15 s per release, §6 "External pull requests"), a change arrives as a `release` frame |
+| `GET /api/releases/{id}/building` | → `ReleaseBuilding` | the project's limit of releases building at once, the slots in use and the other `building` or `paused` releases with `held` and the files they share with this one (§6 "Building slots"); anyone who can see the release, 404 unknown or invisible |
 | `GET /api/releases/{id}/totals` | → `ReleaseTotals` | time and cost of the release, in total, per issue and broken down (§6 "Time and cost"); anyone who can see the release (not only the owner or admins), 404 unknown or invisible. A fixed number of SQL statements, whatever the number of runs |
 | `PUT /api/releases/{id}` | `{ name, description }` → `Release` | rename or edit; same validation as create. Started: owner or admin, and a different name → 409 `release_name_locked`; released: 409 `release_not_editable`. Editing a ready release updates its pull request's body |
 | `DELETE /api/releases/{id}` | → 204 | removes the plan and its assignments; the issues are untouched on GitHub. `scheduled` → 409 `release_scheduled`; `building`/`paused`/`ready` → 409 `release_active`; `released` → 409 `release_not_editable`; `cancelled`: owner or admin, the branch stays and its runs keep existing with `releaseId` null |
-| `POST /api/releases/{id}/start` | → `Release` | the caller becomes the owner; creates `release/<name>` and builds (§6 "Releases"). 409 `release_not_planning` (also while scheduled), 422 `claude_credential_required`, 409 `release_empty`, 409 `release_already_building`, 409 `release_branch_exists`, 422 `github_push_denied`, 409 `workspace_invalid` for a workspace whose definition is invalid (also for a scheduled start) |
+| `POST /api/releases/{id}/start` | → `Release` | the caller becomes the owner; creates `release/<name>` and builds (§6 "Releases"). 409 `release_not_planning` (also while scheduled), 422 `claude_credential_required`, 409 `release_empty`, 409 `release_already_building` (no building slot free, §6 "Building slots"), 409 `release_branch_exists`, 422 `github_push_denied`, 409 `workspace_invalid` for a workspace whose definition is invalid (also for a scheduled start) |
 | `PUT /api/releases/{id}/schedule` | `{ startAt: string }` → `Release` | set (`planning`, caller becomes owner) or change (`scheduled`, owner or admin, owner unchanged) the scheduled start. In order: 404 invisible; 400 "startAt must be an ISO-8601 time" (an instant with `Z` or offset), "The start time must be in the future", "The start time is too far ahead (at most a year)" (> 366 days); set: 422 `claude_credential_required`, 403 without a GitHub token; change: 403 "Only <owner> or an admin can change this schedule"; other states: 409 `release_not_schedulable`. Stored at millisecond precision |
 | `DELETE /api/releases/{id}/schedule` | → `Release` | cancel: back to `planning`, `owner`/`scheduledAt`/`waitingFor` null, `startFailure` kept. 409 `release_not_scheduled` when not scheduled (also once the start has begun), else 403 unless owner or admin |
 | `POST /api/releases/{id}/pause` | → `Release` | owner or admin; `building` → `paused` (else 409 `release_not_building`); the running issue finishes |
-| `POST /api/releases/{id}/resume` | → `Release` | owner only; `paused` → `building` (else 409 `release_not_paused`); 422 `claude_credential_required`. For reason `network` this is "Retry now" |
+| `POST /api/releases/{id}/resume` | → `Release` | owner only; `paused` → `building` (else 409 `release_not_paused`); 422 `claude_credential_required`; 409 `release_already_building` when the release is held (paused `manual` or `credentials`) and no building slot of the project is free (§6 "Building slots"). For reason `network` this is "Retry now" |
 | `POST /api/releases/{id}/network/give-up` | → `Release` | owner or admin; only `paused` with reason `network` (else 409 `release_not_waiting_for_network`): holds the issue that could not start and goes on with the next one (§6 "Transient failures") |
 | `POST /api/releases/{id}/cancel` | → `Release` | owner or admin; `building`/`paused`/`ready` → `cancelled` (else 409 `release_not_building`; released: 409 `release_not_editable`); cancels the release's active runs; a release pull request is left open with a comment |
 | `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
@@ -5169,8 +5206,8 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/releases/{id}/tag` | → `Release` | "Try again" on the tag and GitHub release (§6 "Tag and GitHub release"): 404 when not visible, then the release owner only (403, admins too); 409 `release_not_released` unless released; 409 `release_tag_nothing_to_do` unless the tag is `conflict`, `failed` or `pending` or the GitHub release `failed` or `pending`. Uses the stored tag name and mode, under the release's mutex; publishes the release |
 | `POST /api/releases/{id}/check` | → `Release` | owner only; `ready` only (409 `release_not_ready`): re-reads the pull request (opens it when the release is complete and has none, replaces one closed without merging, finishes the release when it was merged on GitHub) and its mergeability |
 | `GET /api/releases/{id}/issues/{number}/retry` | → `RetryOptions` | anyone who can see the release; the issue must be `held`/`skipped` (409 `release_issue_not_held`); the options of its linked run, or only `start_over` when it has none |
-| `POST /api/releases/{id}/issues/{number}/retry` | `{ mode?: … }` (body optional) → `Release` | no body or no mode = `start_over`, as before; a pull item is always reviewed again from the start (`update`/`step`/`continue` → 409 `retry_mode_unavailable`, §6 "External pull requests"); `continue`/`step`/`update`/`recommended` as in §6 "Retrying a run" (409 `retry_mode_unavailable`); owner only; release `building`/`paused`/`ready` (else 409 `release_not_building`; released: 409 `release_not_editable`), issue `held`/`skipped` (else 409 `release_issue_not_held`); it is built again (a `ready` release builds again: 409 `release_already_building` while another release of the project builds); a partly released release: 409 `release_partially_merged` |
-| `POST /api/projects/{repo}/releases/assign` | `{ issueNumbers?: number[], releaseId: string \| null, pullNumbers?: number[] }` → `Release[]` | assigns or moves the issues to that release of `{repo}` (404 otherwise), or takes them out with `releaseId: null` (numbers in no release are ignored, no GitHub calls; pull items are taken out by number from either list). `pullNumbers` puts open pull requests against a started release's branch into its order (§6 "External pull requests"): 409 `release_not_started`, 404 "Pull request #n not found", 409 `pull_request_not_open`, `pull_request_wrong_base`, `pull_request_own`, `fork_not_supported`. 1–100 positive numbers in both lists together (either may be empty, not both), duplicates collapsed (400 otherwise; an invalid `releaseId` is 400). Every issue is fetched with the caller's token: unknown → 404 "Issue #n not found", closed → 409 `issue_closed`; in a workspace project routed as a run (409 `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible`); all-or-nothing; a partly released target: 409 `release_partially_merged`. Target `building`/`paused`/`ready`: owner only, appended as `waiting` (a `ready` target builds again: 409 `release_already_building` while another release of the project builds); target `cancelled`: 409 `release_closed`; target `released`: 409 `release_not_editable`. An issue leaving a `building`/`paused`/`ready` release: owner or admin, and only `waiting`, `held` or `skipped` (else 409 `release_issue_started`); leaving a `cancelled` one: owner or admin; leaving a `released` one: 409 `release_not_editable`. A still active run of an issue that leaves is cancelled. Answers all releases of the project after the change |
+| `POST /api/releases/{id}/issues/{number}/retry` | `{ mode?: … }` (body optional) → `Release` | no body or no mode = `start_over`, as before; a pull item is always reviewed again from the start (`update`/`step`/`continue` → 409 `retry_mode_unavailable`, §6 "External pull requests"); `continue`/`step`/`update`/`recommended` as in §6 "Retrying a run" (409 `retry_mode_unavailable`); owner only; release `building`/`paused`/`ready` (else 409 `release_not_building`; released: 409 `release_not_editable`), issue `held`/`skipped` (else 409 `release_issue_not_held`); it is built again (a `ready` release builds again: 409 `release_already_building` while no building slot of the project is free); a partly released release: 409 `release_partially_merged` |
+| `POST /api/projects/{repo}/releases/assign` | `{ issueNumbers?: number[], releaseId: string \| null, pullNumbers?: number[] }` → `Release[]` | assigns or moves the issues to that release of `{repo}` (404 otherwise), or takes them out with `releaseId: null` (numbers in no release are ignored, no GitHub calls; pull items are taken out by number from either list). `pullNumbers` puts open pull requests against a started release's branch into its order (§6 "External pull requests"): 409 `release_not_started`, 404 "Pull request #n not found", 409 `pull_request_not_open`, `pull_request_wrong_base`, `pull_request_own`, `fork_not_supported`. 1–100 positive numbers in both lists together (either may be empty, not both), duplicates collapsed (400 otherwise; an invalid `releaseId` is 400). Every issue is fetched with the caller's token: unknown → 404 "Issue #n not found", closed → 409 `issue_closed`; in a workspace project routed as a run (409 `workspace_invalid`, `member_label_missing`, `member_label_ambiguous`, 403 `member_not_accessible`); all-or-nothing; a partly released target: 409 `release_partially_merged`. Target `building`/`paused`/`ready`: owner only, appended as `waiting` (a `ready` target builds again: 409 `release_already_building` while no building slot of the project is free); target `cancelled`: 409 `release_closed`; target `released`: 409 `release_not_editable`. An issue leaving a `building`/`paused`/`ready` release: owner or admin, and only `waiting`, `held` or `skipped` (else 409 `release_issue_started`); leaving a `cancelled` one: owner or admin; leaving a `released` one: 409 `release_not_editable`. A still active run of an issue that leaves is cancelled. Answers all releases of the project after the change |
 | `PUT /api/releases/{id}/issues/order` | `{ issueNumbers: number[] }` → `Release` | the new complete order (pull items are named by their number too); anything but exactly the current issues → 409 `release_issues_changed`, nothing changes. `building`/`paused`/`ready`: owner only, and every issue that is not `waiting` keeps its index (409 `release_issue_started`); `cancelled`: 409 `release_closed`; `released`: 409 `release_not_editable` |
 | `GET /api/projects/{repo}/sandbox` | → `SandboxStatus` | anyone who can see the project; the file is read with the caller's token from the default branch |
 | `POST /api/projects/{repo}/sandbox/approval` | `{ sha256 }` → `SandboxStatus` | admin (403 otherwise; 404 when the admin cannot see the project or there is no file). Approves exactly the content with that hash, replacing the project's earlier approval; 400 malformed hash, 409 `sandbox_definition_changed` when the file now has another hash, 422 `sandbox_definition_invalid` |
@@ -6104,6 +6141,16 @@ start did not happen" shows the reason and "Scheduled by <user> · tried <local 
 `release_not_scheduled`/`release_not_schedulable` reloads the release and shows the server's message. Times are
 shown in the browser's time zone in `<time dateTime>`. The status pill shows unknown states as their raw text.
 
+Other releases building in the project (§6 "Building slots"): unless the release is released or cancelled, the header
+loads `GET /api/releases/{id}/building` in the background (nothing while it loads or when it fails; reloaded,
+debounced, when the status, pause or `updatedAt` of a building or paused release of the project changes on the feed,
+and on reconnect) and, when `others` is not empty, shows below the status and progress lines the section "Also
+building in this project (<inProgress> of <limit> building slot(s) in use)": one row per other release with its name
+linking to its page, its status pill, "started by <owner>" and, for a held one, "· waiting for a person; uses no
+building slot". For each one with shared files a warning notice "Release "<name>" names the same files": "<n>
+file(s): " and at most 5 paths in `<code>` (then "and <k> more"), then "The release that is merged second will
+probably have to be brought up to date first." Names and paths are rendered as text only.
+
 For building, the release page also shows (owner = `me.username === release.owner.username`,
 admin = `me.isAdmin`): for started releases "started by <owner> · <time ago>", the branch in monospace linking to
 `<project.htmlUrl>/tree/release/<name>`, and the progress "k of n merged" (plus "· h held", "· s skipped"); the
@@ -6244,14 +6291,19 @@ rules as for building). The mock seeds `web-shop` with a ready release waiting f
 checks (`cart-fixes`), one approved and waiting (`newsletter`), an incomplete one (`payments`), a released one (`1.1`) and a cancelled one (`promo`), and implements
 approve and check with the server's rules and error codes.
 
-**Project settings popover**. The project header keeps its four settings (merge policy, base branch, release tag,
-failed checks) behind a gear button at the end of the meta line (`.ph-meta`, directly after "GitHub ↗"), shown to
+**Project settings popover**. The project header keeps its five settings (merge policy, base branch, release tag,
+releases building at once, failed checks) behind a gear button at the end of the meta line (`.ph-meta`, directly after "GitHub ↗"), shown to
 everyone once the project's `settings` have loaded (`ProjectSettingsControl`, wrapper `.ph-settings`). The button
 (`.icon-btn.ph-settings-btn`, 28×28 px, an inline SVG gear in the stroke style of the other icons) has
 `aria-label`/`title` "Project settings", `aria-expanded` and `aria-controls`. It is a disclosure, not a menu: activating
 it toggles the popover `.ph-settings-pop` (`role="group"`, label "Project settings"), the next element after the button,
-which renders the four rows only while open, in that order (`MergePolicyControl`, `BaseBranchControl`,
-`ReleaseTagControl`, `ChecksRerunControl`, unchanged; "Change" for admins only). Opening leaves focus on the gear; there
+which renders the five rows only while open, in that order (`MergePolicyControl`, `BaseBranchControl`,
+`ReleaseTagControl`, `ReleaseLimitControl`, `ChecksRerunControl`; "Change" for admins only). `ReleaseLimitControl`
+(`.ph-release-limit`) reads "Releases building at once: <n>"; its "Change" (`aria-label` "Change releases building at
+once") opens the dialog "Releases building at once" with the number input "Maximum releases building at once" (1–10,
+required, focused) and the help "Each building release runs one issue at a time. A release paused by a person, or for
+a missing credential, does not count. Sandbox capacity and agent limits still apply."; Save sends the whole settings
+object ("Saving…", errors in `role="alert"`), as `ChecksRerunControl` does. Opening leaves focus on the gear; there
 is no backdrop and no focus trap. It closes on a second activation of the gear, on Escape anywhere (focus to the gear)
 unless one of its settings dialogs is open, on a `pointerdown` outside the wrapper (focus parked on the gear first only
 when it was inside) and when focus moves to an element outside it (a `focusout` without `relatedTarget` does not close

@@ -3,6 +3,7 @@ import type { Project, ProjectSettings } from '../../api/types';
 import { BaseBranchControl } from './BaseBranchControl';
 import { ChecksRerunControl } from './ChecksRerunControl';
 import { MergePolicyControl } from './MergePolicyControl';
+import { ReleaseLimitControl } from './ReleaseLimitControl';
 import { ReleaseTagControl } from './ReleaseTagControl';
 
 /** A gear in the style of the app's other inline icons (24×24 grid, 1.6 stroke in the current colour, no fill). */
@@ -17,7 +18,7 @@ function GearIcon() {
 
 /**
  * The project header's settings (ARCHITECTURE §6 "Project settings popover"): a gear button in the meta line that
- * discloses the merge policy, base branch, release tag and failed-checks rows. Everyone sees the rows read-only; the
+ * discloses the merge policy, base branch, release tag, releases building at once and failed-checks rows. Everyone sees the rows read-only; the
  * rows give admins their "Change" button and dialog, as before. The settings dialogs are modal `<dialog>`s rendered
  * inside the popover (top layer), so the popover stays open behind them and ignores Escape while one is open.
  */
@@ -84,6 +85,7 @@ export function ProjectSettingsControl({ repo, settings, defaultBranch, isAdmin,
           <MergePolicyControl repo={repo} settings={settings} isAdmin={isAdmin} onChanged={onChanged} />
           <BaseBranchControl repo={repo} settings={settings} defaultBranch={defaultBranch} isAdmin={isAdmin} onChanged={onChanged} />
           <ReleaseTagControl repo={repo} settings={settings} isAdmin={isAdmin} onChanged={onChanged} />
+          <ReleaseLimitControl repo={repo} settings={settings} isAdmin={isAdmin} onChanged={onChanged} />
           <ChecksRerunControl repo={repo} settings={settings} isAdmin={isAdmin} onChanged={onChanged} />
         </div>
       )}
