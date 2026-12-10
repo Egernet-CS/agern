@@ -841,7 +841,7 @@ function AlsoBuilding({ repo, building }: { repo: string; building: ReleaseBuild
                     <code>{path}</code>
                   </span>
                 ))}
-                {f.more && ` ${f.more}`}.
+                {f.more && ` ${f.more}`}
               </p>
               <p>{OVERLAP_HINT}</p>
             </Notice>
