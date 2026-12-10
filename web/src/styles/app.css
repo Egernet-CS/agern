@@ -1551,6 +1551,7 @@ html.app-locked #root {
 .ph-policy,
 .ph-base,
 .ph-release-tag,
+.ph-release-limit,
 .ph-rerun-checks {
   display: flex;
   flex-wrap: wrap;
@@ -1562,12 +1563,14 @@ html.app-locked #root {
 .ph-policy-label,
 .ph-base-label,
 .ph-release-tag-label,
+.ph-release-limit-label,
 .ph-rerun-checks-label {
   color: var(--text-3);
 }
 .ph-policy .btn,
 .ph-base .btn,
 .ph-release-tag .btn,
+.ph-release-limit .btn,
 .ph-rerun-checks .btn {
   padding-block: 0;
 }
@@ -3945,6 +3948,45 @@ html.app-locked #root {
 }
 .release-waiting a {
   font-family: var(--font-mono);
+}
+/* Other releases building in the project (ARCHITECTURE §6 "Building slots"). */
+.release-also {
+  margin: 10px 0 0;
+}
+.release-also-head {
+  margin: 0 0 4px;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+.release-also-slots {
+  color: var(--text-3);
+}
+.release-also-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.release-also-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 0.85rem;
+  color: var(--text-2);
+  min-width: 0;
+}
+.release-also-list a {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.release-also .notice {
+  margin-top: 6px;
+}
+.release-also .notice code {
+  overflow-wrap: anywhere;
 }
 .releasepage .notice-text p {
   margin: 0 0 4px;

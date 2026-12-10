@@ -223,6 +223,30 @@ class MergePolicyTest {
         assertEquals(true, s.projectSettings.get("demo-app").rerunChecks)
     }
 
+    @Test
+    fun `maxBuildingReleases is 1 by default, validated, admin only, stored and 1 again when omitted`() = testApplication {
+        application { agernModule(s) }
+        val admin = login("root", "pw-r")
+        val user = login("alice", "pw-a")
+        assertEquals("1", json(user.get("/api/projects/demo-app").bodyAsText()).settings().str("maxBuildingReleases"))
+        assertEquals(1, s.projectSettings.get("demo-app").maxBuildingReleases)
+        assertEquals(403, user.putSettings("""{"mergePolicy":"automatic","maxBuildingReleases":3}""").status.value)
+        for (bad in listOf(0, 11, -1)) {
+            val res = admin.putSettings("""{"mergePolicy":"automatic","maxBuildingReleases":$bad}""")
+            assertEquals(400, res.status.value)
+            assertTrue(res.bodyAsText().contains("maxBuildingReleases must be between 1 and 10"), res.bodyAsText())
+        }
+        assertEquals(1, s.projectSettings.get("demo-app").maxBuildingReleases)
+        val three = json(admin.putSettings("""{"mergePolicy":"automatic","maxBuildingReleases":3}""").bodyAsText()).settings()
+        assertEquals("3", three.str("maxBuildingReleases"))
+        assertEquals(3, s.projectSettings.get("demo-app").maxBuildingReleases)
+        assertEquals("3", json(user.get("/api/projects/demo-app").bodyAsText()).settings().str("maxBuildingReleases"))
+        assertEquals(10, json(admin.putSettings("""{"mergePolicy":"automatic","maxBuildingReleases":10}""").bodyAsText()).settings().str("maxBuildingReleases").toInt())
+        // A full replacement without it is 1 again.
+        assertEquals("1", json(admin.putSettings("""{"mergePolicy":"automatic"}""").bodyAsText()).settings().str("maxBuildingReleases"))
+        assertEquals(1, s.projectSettings.get("demo-app").maxBuildingReleases)
+    }
+
     // ------------------------------------------------------------ owner approves
 
     @Test

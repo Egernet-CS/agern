@@ -467,6 +467,42 @@ fun releaseForbidden(ownerUsername: String?, adminAllowed: Boolean) = forbidden(
     "Only ${ownerUsername ?: "the owner"}, who started this release, ${if (adminAllowed) "or an admin " else ""}can do this",
 )
 
+/**
+ * A release that occupies one of its project's building slots (docs/ARCHITECTURE.md §6 "Building slots"): `building`,
+ * or `paused` for a reason that resumes by itself. [heldIssues]: its issues in state `held`.
+ */
+data class SlotHolder(val id: UUID, val name: String, val status: String, val pauseReason: String?, val heldIssues: Int)
+
+/**
+ * 409 `release_already_building`: no building slot is free in a project that builds at most [limit] releases at once;
+ * [holders] occupy the slots, oldest started first.
+ */
+fun noBuildingSlot(limit: Int, holders: List<SlotHolder>): dk.egernet.factory.ApiException {
+    val list = holders.joinToString(", ") { h ->
+        val why = when {
+            h.status == ReleaseStatus.PAUSED -> "paused: ${pauseReasonText(h.pauseReason)}, resumes by itself"
+            h.heldIssues > 0 -> "building; ${h.heldIssues} held"
+            else -> "building"
+        }
+        "\"${h.name}\" ($why)"
+    }
+    val m = holders.size
+    return conflict(
+        "This project builds at most $limit ${if (limit == 1) "release" else "releases"} at once, and $m ${if (m == 1) "is" else "are"} " +
+            "in progress: $list. Wait for one to finish, pause one, or have an admin raise \"Releases building at once\" in the " +
+            "project settings (⚙ on the project page).",
+        "release_already_building",
+    )
+}
+
+/** The words for a pause reason that resumes by itself, in [noBuildingSlot]. */
+private fun pauseReasonText(reason: String?): String = when (reason) {
+    dk.egernet.factory.PauseReason.USAGE_LIMIT -> "usage limit"
+    dk.egernet.factory.PauseReason.NETWORK -> "network"
+    dk.egernet.factory.PauseReason.UPGRADE -> "Agern upgrade"
+    else -> reason ?: "no reason"
+}
+
 /** 409 `release_not_editable` for any change to a released release. */
 fun releasedNotEditable(name: String) = conflict("Release \"$name\" is released and kept as history.", "release_not_editable")
 
@@ -784,18 +820,18 @@ class ReleaseStore(private val db: Db) {
     /**
      * Claims a planned release for building: [ownerId] becomes its owner. [from] is `planning` (start now) or
      * `scheduled` (the scheduler; the owner stays the one who scheduled it). False when it is no longer in [from];
-     * 409 `release_already_building` when another release of the project holds the building slot.
+     * 409 `release_already_building` when no building slot of the project is free ([noBuildingSlot]).
      */
-    fun claim(id: UUID, ownerId: UUID, branch: String, from: String = ReleaseStatus.PLANNING): Boolean = try {
-        db.update(
+    fun claim(id: UUID, ownerId: UUID, branch: String, from: String = ReleaseStatus.PLANNING): Boolean = db.tx { c ->
+        val l = lockedState(c, id) ?: return@tx false
+        if (l.status != from) return@tx false
+        requireSlot(c, l.repo, id)
+        c.prepare(
             """UPDATE releases SET status = 'building', owner_id = ?, branch = ?, started_at = now(), ended_at = NULL,
                pause_reason = NULL, pause_note = NULL, resume_at = NULL, scheduled_at = NULL, waiting_for = NULL
                WHERE id = ? AND status = ?""",
-            ownerId, branch, id, from,
-        ) == 1
-    } catch (e: SQLException) {
-        if (e.sqlState == "23505") throw conflict("Another release of this project is already building", "release_already_building")
-        throw e
+            arrayOf<Any?>(ownerId, branch, id, from),
+        ).use { it.executeUpdate() } == 1
     }
 
     /**
@@ -809,9 +845,80 @@ class ReleaseStore(private val db: Db) {
         if (before.status == ReleaseStatus.SCHEDULED) before.scheduledAt else null, id,
     )
 
-    /** The other release of [repo] that holds the building slot, if any. */
-    fun activeIn(repo: String): ReleaseRecord? =
-        db.queryOne("$select WHERE r.repo = ? AND r.status IN ('building', 'paused')", repo, map = ::mapRow)
+    /**
+     * The releases of [repo] other than [id] that occupy a building slot, oldest started first, when none is free for
+     * [id]; empty when one is (docs/ARCHITECTURE.md §6 "Building slots"). A check before the work of a start; the
+     * transitions themselves check again under the repository's lock.
+     */
+    fun slotHoldersWhenFull(repo: String, id: UUID): List<SlotHolder> = db.tx { c ->
+        val holders = slotHolders(c, repo, id)
+        if (holders.size >= buildingLimit(c, repo)) holders else emptyList()
+    }
+
+    /** The releases of [repo] that are `building` or `paused` (held or not), oldest started first; without their issues. */
+    fun buildingOrPaused(repo: String): List<ReleaseRecord> = db.query(
+        "$select WHERE r.repo = ? AND r.status IN ('building', 'paused') ORDER BY r.started_at NULLS LAST, r.id", repo, map = ::mapRow,
+    )
+
+    /**
+     * The specs of the runs currently linked to the issues of releases [ids], each with the run's member repository
+     * (`target_repo`; null: the project repository). Runs without a spec are left out.
+     */
+    fun linkedSpecs(ids: Collection<UUID>): Map<UUID, List<Pair<String?, String>>> {
+        if (ids.isEmpty()) return emptyMap()
+        return db.query(
+            """SELECT ri.release_id, ru.target_repo, ru.spec FROM release_issues ri JOIN runs ru ON ru.id = ri.run_id
+               WHERE ri.release_id IN (${ids.joinToString(",") { "?" }}) AND ru.spec IS NOT NULL""",
+            *ids.toTypedArray(),
+        ) { it.uuid("release_id") to (it.getString("target_repo") to it.getString("spec")) }
+            .groupBy({ it.first }, { it.second })
+    }
+
+    /** The project's [ProjectSettingsDto.maxBuildingReleases]: its settings row, or the default. */
+    fun buildingLimit(repo: String): Int = db.conn { c -> buildingLimit(c, repo) }
+
+    private fun buildingLimit(c: Connection, repo: String): Int =
+        c.prepare("SELECT max_building_releases FROM project_settings WHERE repo = ?", arrayOf<Any?>(repo)).use { ps ->
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else dk.egernet.factory.ProjectSettingsDto.DEFAULT_BUILDING_RELEASES }
+        }
+
+    /** The releases of [repo] (other than [except], when given) that occupy a building slot, oldest started first. */
+    private fun slotHolders(c: Connection, repo: String, except: UUID?): List<SlotHolder> = c.prepare(
+        """SELECT r.id, r.name, r.status, r.pause_reason,
+             (SELECT count(*) FROM release_issues i WHERE i.release_id = r.id AND i.state = 'held') AS held
+           FROM releases r
+           WHERE r.repo = ? AND ($OCCUPYING_SQL) AND (CAST(? AS uuid) IS NULL OR r.id <> CAST(? AS uuid))
+           ORDER BY r.started_at NULLS LAST, r.id""",
+        arrayOf<Any?>(repo, except, except),
+    ).use { ps ->
+        ps.executeQuery().use { rs ->
+            buildList {
+                while (rs.next()) add(SlotHolder(rs.uuid("id"), rs.getString("name"), rs.getString("status"), rs.getString("pause_reason"), rs.getInt("held")))
+            }
+        }
+    }
+
+    /**
+     * Within a transaction that holds the repository's lock: 409 `release_already_building` unless fewer than the
+     * project's limit of releases other than [id] occupy a building slot.
+     */
+    private fun requireSlot(c: Connection, repo: String, id: UUID) {
+        val holders = slotHolders(c, repo, id)
+        val limit = buildingLimit(c, repo)
+        if (holders.size >= limit) throw noBuildingSlot(limit, holders)
+    }
+
+    private data class Locked(val repo: String, val status: String, val pauseReason: String?)
+
+    /** Takes the repository's lock for release [id] and reads its status afresh under it; null when it does not exist. */
+    private fun lockedState(c: Connection, id: UUID): Locked? {
+        val repo = c.prepare("SELECT repo FROM releases WHERE id = ?", arrayOf<Any?>(id))
+            .use { ps -> ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null } } ?: return null
+        lock(c, repo)
+        return c.prepare("SELECT status, pause_reason FROM releases WHERE id = ?", arrayOf<Any?>(id)).use { ps ->
+            ps.executeQuery().use { rs -> if (rs.next()) Locked(repo, rs.getString(1), rs.getString(2)) else null }
+        }
+    }
 
     /** `building` → `paused`. False when the release is not building. */
     fun pause(id: UUID, reason: String, note: String?, resumeAt: Instant?): Boolean = db.update(
@@ -819,10 +926,20 @@ class ReleaseStore(private val db: Db) {
         reason, note, resumeAt, id,
     ) == 1
 
-    /** `paused` → `building`, clearing the pause. False when the release is not paused. */
-    fun resume(id: UUID): Boolean = db.update(
-        "UPDATE releases SET status = 'building', pause_reason = NULL, pause_note = NULL, resume_at = NULL WHERE id = ? AND status = 'paused'", id,
-    ) == 1
+    /**
+     * `paused` → `building`, clearing the pause. False when the release is not paused. A held release (paused for
+     * [PauseReason.HELD]) occupies no building slot and needs a free one: 409 `release_already_building` otherwise, and it
+     * stays paused. Any other pause kept its slot and always resumes.
+     */
+    fun resume(id: UUID): Boolean = db.tx { c ->
+        val l = lockedState(c, id) ?: return@tx false
+        if (l.status != ReleaseStatus.PAUSED) return@tx false
+        if (l.pauseReason in dk.egernet.factory.PauseReason.HELD) requireSlot(c, l.repo, id)
+        c.prepare(
+            "UPDATE releases SET status = 'building', pause_reason = NULL, pause_note = NULL, resume_at = NULL WHERE id = ? AND status = 'paused'",
+            arrayOf<Any?>(id),
+        ).use { it.executeUpdate() } == 1
+    }
 
     /** Releases paused with reason `upgrade` (docs/ARCHITECTURE.md §9 "Automatic upgrades"), oldest first. */
     fun pausedForUpgrade(): List<ReleaseRecord> = withIssues(
@@ -878,24 +995,21 @@ class ReleaseStore(private val db: Db) {
     }
 
     /**
-     * `ready` → `building` again (an issue was added or retried). Needs the project's building slot: 409
-     * `release_already_building` when another release of the project holds it. False when the release is not ready.
+     * `ready` → `building` again (an issue was added or retried). Needs a free building slot of the project: 409
+     * `release_already_building` otherwise ([noBuildingSlot]). False when the release is not ready.
      */
-    fun reopen(id: UUID): Boolean = try {
-        endingApproval(id, "The approval ended: the release is building again.") {
-            db.update(
+    fun reopen(id: UUID): Boolean = endingApproval(id, "The approval ended: the release is building again.") {
+        db.tx { c ->
+            val l = lockedState(c, id) ?: return@tx false
+            if (l.status != ReleaseStatus.READY) return@tx false
+            requireSlot(c, l.repo, id)
+            c.prepare(
                 """UPDATE releases SET status = 'building', ready_at = NULL, behind_by = NULL, migration_conflict = false,
-                   approved_by = NULL, approved_at = NULL, approved_key = NULL WHERE id = ? AND status = 'ready'""", id,
-            ) == 1
+                   approved_by = NULL, approved_at = NULL, approved_key = NULL WHERE id = ? AND status = 'ready'""",
+                arrayOf<Any?>(id),
+            ).use { it.executeUpdate() } == 1
         }
-    } catch (e: SQLException) {
-        if (e.sqlState == "23505") throw slotTaken()
-        throw e
     }
-
-    private fun slotTaken() = conflict(
-        "Another release of this project is building; it must finish before this one can build again", "release_already_building",
-    )
 
     // A release pull request lives on `releases` (the project repository's) or on a `release_repos` row (a member's):
     // the setters below take [memberRepo] (null: the project repository) and change exactly the same columns.
@@ -1295,16 +1409,11 @@ class ReleaseStore(private val db: Db) {
         if (added.isNotEmpty()) changed += releaseId
         // A ready release builds again for its new issues (needs the project's building slot; all or nothing).
         if (added.isNotEmpty() && target.status == ReleaseStatus.READY) {
-            try {
-                c.prepare(
-                    "UPDATE releases SET status = 'building', ready_at = NULL, behind_by = NULL, migration_conflict = false WHERE id = ? AND status = 'ready'",
-                    arrayOf<Any?>(releaseId),
-                )
-                    .use { it.executeUpdate() }
-            } catch (e: SQLException) {
-                if (e.sqlState == "23505") throw slotTaken()
-                throw e
-            }
+            requireSlot(c, repo, releaseId)
+            c.prepare(
+                "UPDATE releases SET status = 'building', ready_at = NULL, behind_by = NULL, migration_conflict = false WHERE id = ? AND status = 'ready'",
+                arrayOf<Any?>(releaseId),
+            ).use { it.executeUpdate() }
         }
         AssignResult(changed.toList(), added, movedFrom, leftRuns)
     }
@@ -1367,5 +1476,8 @@ class ReleaseStore(private val db: Db) {
     private companion object {
         /** Issue states that may leave a building or paused release. */
         val LEAVABLE = setOf(ReleaseIssueState.WAITING, ReleaseIssueState.HELD, ReleaseIssueState.SKIPPED)
+
+        /** SQL: release `r` occupies a building slot (docs/ARCHITECTURE.md §6 "Building slots"); see [PauseReason.HELD]. */
+        val OCCUPYING_SQL = "r.status = 'building' OR (r.status = 'paused' AND COALESCE(r.pause_reason, '') NOT IN ('manual', 'credentials'))"
     }
 }

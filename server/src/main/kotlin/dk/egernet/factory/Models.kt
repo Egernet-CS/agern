@@ -138,15 +138,24 @@ data class ProjectSettingsDto(
      * the run needs a human (docs/ARCHITECTURE.md §6 "Checks before a merge", "Automatic re-run").
      */
     val rerunChecks: Boolean = true,
+    /**
+     * How many releases of the project may occupy a building slot at once (docs/ARCHITECTURE.md §6 "Building slots"),
+     * [MIN_BUILDING_RELEASES] to [MAX_BUILDING_RELEASES].
+     */
+    val maxBuildingReleases: Int = DEFAULT_BUILDING_RELEASES,
 ) {
     companion object {
         const val DEFAULT_TAG_PATTERN = "v{name}"
+        const val DEFAULT_BUILDING_RELEASES = 1
+        const val MIN_BUILDING_RELEASES = 1
+        const val MAX_BUILDING_RELEASES = 10
     }
 }
 
 /**
  * `PUT /api/projects/{repo}/settings`, a full replacement. Omitted lists are empty lists; an omitted [baseBranch] clears it;
- * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release); an omitted [rerunChecks] is on.
+ * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release); an omitted [rerunChecks] is on;
+ * an omitted [maxBuildingReleases] is 1.
  */
 @Serializable
 data class ProjectSettingsReq(
@@ -154,6 +163,7 @@ data class ProjectSettingsReq(
     val baseBranch: String? = null,
     val releaseTag: Boolean? = null, val releaseTagPattern: String? = null, val githubRelease: String? = null,
     val rerunChecks: Boolean? = null,
+    val maxBuildingReleases: Int? = null,
 )
 
 /** [ProjectSettingsDto.githubRelease] (docs/ARCHITECTURE.md §6 "Tag and GitHub release"). */
@@ -1587,7 +1597,10 @@ object ReleaseStatus {
     val PLANNED = setOf(PLANNING, SCHEDULED)
     /** Started: has an owner and a branch. */
     val STARTED = setOf(BUILDING, PAUSED, READY, RELEASED, CANCELLED)
-    /** Holds the project's one building slot; a due scheduled release of the same project waits behind it. */
+    /**
+     * Building or paused: started and not yet ready. Not every one occupies a building slot: a release paused for
+     * [PauseReason.HELD] does not (docs/ARCHITECTURE.md §6 "Building slots").
+     */
     val ACTIVE = setOf(BUILDING, PAUSED)
     /** Final: kept as history. */
     val FINISHED = setOf(RELEASED, CANCELLED)
@@ -1643,6 +1656,11 @@ object PauseReason {
      * itself after the restart, or at its `resume_at` when the upgrade has not started; a failed upgrade leaves it paused.
      */
     const val UPGRADE = "upgrade"
+    /**
+     * Pauses that wait for a person: such a release is *held* and occupies no building slot of its project
+     * (docs/ARCHITECTURE.md §6 "Building slots"); its resume needs a free one. The others keep their slot.
+     */
+    val HELD = setOf(MANUAL, CREDENTIALS)
 }
 
 object SessionStatus {
@@ -1785,6 +1803,24 @@ data class RunTotalsDto(
 
 /** The runs of a release that belong to no issue in its list (sync runs, runs of issues taken out). */
 @Serializable data class OtherTotalsDto(val runs: Int, val cost: CostDto)
+
+/**
+ * Another `building` or `paused` release of the same project, for `GET /api/releases/{id}/building`. [held]: paused for
+ * [PauseReason.HELD], so it occupies no building slot. [files]: the paths both releases' linked runs' specs name
+ * (docs/ARCHITECTURE.md §6 "Building slots"), sorted, at most [dk.egernet.factory.pipeline.Overlaps.MAX_FILES].
+ */
+@Serializable
+data class ReleaseBuildingOtherDto(
+    val id: String, val name: String, val status: String, val pauseReason: String?, val held: Boolean, val owner: String?,
+    val files: List<String>,
+)
+
+/**
+ * `GET /api/releases/{id}/building`: the project's [limit] of releases building at once, how many occupy a slot now
+ * ([inProgress], this release included when it does) and the [others] that are building or paused, oldest started first.
+ */
+@Serializable
+data class ReleaseBuildingDto(val limit: Int, val inProgress: Int, val others: List<ReleaseBuildingOtherDto>)
 
 /** `GET /api/releases/{id}/totals`: [issues] in build order; the other fields cover every run of the release. */
 @Serializable

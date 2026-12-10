@@ -63,6 +63,7 @@ import {
   reorderRelease,
   updateRelease,
   startRelease,
+  releaseBuildingOf,
   pauseRelease,
   resumeRelease,
   cancelRelease,
@@ -285,7 +286,7 @@ function createProject(body: CreateProjectBody): Project {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true, maxBuildingReleases: 1 },
   };
   db.projects.unshift(p);
   db.issues[name] = [];
@@ -599,6 +600,12 @@ export const mockApi: Api = {
       const r = getRelease(id);
       project(r.repo);
       return releaseTotalsOf(r);
+    }),
+  releaseBuilding: (id) =>
+    ok(() => {
+      const r = getRelease(id);
+      project(r.repo);
+      return releaseBuildingOf(r, me());
     }),
   createRelease: (repo, body) => ok(() => (project(repo), createRelease(repo, body, me()))),
   updateRelease: (id, body) =>
