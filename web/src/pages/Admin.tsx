@@ -353,7 +353,7 @@ function SandboxesCard() {
                     <span className="sbx-run-title">
                       {s.visible ? (
                         <Link to={`/p/${s.repo}/runs/${s.runId}`}>
-                          <span className="mono muted">{runRef(s)}</span> {s.issueTitle}
+                          <span className="mono muted">{s.kind === 'review' ? `Review of ${runRef(s)}` : runRef(s)}</span> {s.issueTitle}
                         </Link>
                       ) : (
                         <span className="mono">run {s.runId.slice(0, 8)} · {runRef(s)}</span>

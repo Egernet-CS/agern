@@ -107,7 +107,7 @@ class ReleaseBuilder(
         lock(r.id).withLock {
             val started = io { store.get(r.id) } ?: return@withLock
             for (i in started.issues) {
-                if (i.state != ReleaseIssueState.WAITING) continue
+                if (i.state != ReleaseIssueState.WAITING || i.pull) continue
                 val reason = runCatching { io { skipReason(started, i.number, client) } }.getOrNull() ?: continue
                 io { store.setIssue(r.id, i.number, ReleaseIssueState.SKIPPED, reason, null) }
             }
@@ -169,9 +169,20 @@ class ReleaseBuilder(
     /** How the held issue #[number] of release [id] can be retried (from its linked run); null when it has none. */
     suspend fun retryOptions(id: UUID, number: Int): dk.egernet.factory.RetryOptionsDto? {
         val (_, issue) = io { retryable(id, number) }
+        if (issue.pull) return pullRetryOptions(id, issue.runId)
         val run = issue.runId?.let { io { runs.get(it) } } ?: return null
         return io { orchestrator.retryOptions(run) }
     }
+
+    /** A pull item is always reviewed again from the start (docs/ARCHITECTURE.md §6 "External pull requests"). */
+    private fun pullRetryOptions(id: UUID, runId: UUID?) = dk.egernet.factory.RetryOptionsDto(
+        runId = runId?.toString() ?: "", recommended = RetryMode.START_OVER, reason = PULL_START_OVER,
+        options = RetryMode.ALL.filter { it != RetryMode.RECOMMENDED }.map {
+            if (it == RetryMode.START_OVER) dk.egernet.factory.RetryOptionDto(it, true, PULL_START_OVER)
+            else dk.egernet.factory.RetryOptionDto(it, false, PULL_FROM_START)
+        },
+        releaseId = id.toString(),
+    )
 
     /**
      * A held or skipped issue is built again (docs/ARCHITECTURE.md §6 "Retrying a run"). [requested] (null =
@@ -179,14 +190,21 @@ class ReleaseBuilder(
      * `continue` — its active run (if any) is cancelled first, then it waits with the run linked and is built by a new run
      * that continues from that run's commits; `step` — it waits with the run linked and that run's failed step is retried
      * on the same run. Either way it is built in its turn ([advance]), so order and one-at-a-time hold. A `ready` release
-     * builds again for it (409 `release_already_building` while another release of the project holds the slot).
+     * builds again for it (409 `release_already_building` while no building slot of the project is free).
      */
     suspend fun retry(owner: UserRecord, id: UUID, number: Int, requested: String? = null) {
         val (current, before) = io { retryable(id, number) }
         // Nothing is built again while some of its pull requests are merged (docs/ARCHITECTURE.md §6 "Several repositories").
         if (current.partlyReleased) throw ReleaseMerger.partlyMerged(current.name)
         val oldRunRecord = before.runId?.let { io { runs.get(it) } }
-        val mode = if (oldRunRecord == null) {
+        val mode = if (before.pull) {
+            // A pull item gets a new review run of the pull request's current commit (§6 "External pull requests").
+            if (requested != null && requested != RetryMode.START_OVER && requested != RetryMode.RECOMMENDED) {
+                if (requested !in RetryMode.ALL) throw dk.egernet.factory.badRequest("mode must be one of update, step, continue, start_over, recommended")
+                throw conflict(PULL_FROM_START, "retry_mode_unavailable")
+            }
+            RetryMode.START_OVER
+        } else if (oldRunRecord == null) {
             if (requested != null && requested != RetryMode.START_OVER && requested != RetryMode.RECOMMENDED) {
                 if (requested !in RetryMode.ALL) throw dk.egernet.factory.badRequest("mode must be one of update, step, continue, start_over, recommended")
                 throw conflict("Issue #$number has no run to continue or retry a step of", "retry_mode_unavailable")
@@ -299,6 +317,31 @@ class ReleaseBuilder(
                     return
                 }
                 try {
+                    if (next.pull) {
+                        val branch = r.branch ?: "release/${r.name}"
+                        when (val turn = io { pullTurn(r, next.number, branch, client) }) {
+                            is PullTurn.Done -> {
+                                io { store.setIssue(id, next.number, turn.state, turn.note, null) }
+                                io { store.clearNetwork(id) }
+                                log.info("Release {}: pull request #{} is {} at its turn: {}", id, next.number, turn.state, turn.note)
+                                publish(id)
+                                continue
+                            }
+                            is PullTurn.Wait -> {
+                                // Strict build order: nothing later starts, and the release is not ready.
+                                if (next.note != turn.note) io { store.setIssue(id, next.number, ReleaseIssueState.WAITING, turn.note, next.runId) }
+                                if (next.note != turn.note || turn.rowChanged) publish(id)
+                                return
+                            }
+                            is PullTurn.Start -> {
+                                val run = orchestrator.startReleaseReview(owner, r.repo, next.number, r.id, branch)
+                                io { store.setIssue(id, next.number, ReleaseIssueState.RUNNING, null, run.id) }
+                                io { store.clearNetwork(id) }
+                                publish(id)
+                                return
+                            }
+                        }
+                    }
                     val skip = io { skipReason(r, next.number, client) }
                     if (skip != null) {
                         io { store.setIssue(id, next.number, ReleaseIssueState.SKIPPED, skip, null) }
@@ -358,6 +401,81 @@ class ReleaseBuilder(
             publish(id)
         }
         if (io { store.get(id) }?.status == ReleaseStatus.READY) merger.evaluate(id, becameReady)
+    }
+
+    /** What a pull item's turn comes to ([pullTurn]). */
+    private sealed class PullTurn {
+        /** It is done without a run: `merged` or `skipped` with [note]; the build goes on. */
+        class Done(val state: String, val note: String) : PullTurn()
+        /** It stays `waiting` with [note] and the build waits here; [rowChanged]: the stored pull request changed. */
+        class Wait(val note: String, val rowChanged: Boolean) : PullTurn()
+        /** Its review run starts. */
+        object Start : PullTurn()
+    }
+
+    /**
+     * Pull item #[number] of [r] at its turn (docs/ARCHITECTURE.md §6 "External pull requests"): the pull request read with
+     * the owner's [client], its stored row updated from the same read, and the first rule that applies. Blocking.
+     */
+    private fun pullTurn(r: ReleaseRecord, number: Int, branch: String, client: GitHubClient): PullTurn {
+        val info = client.getPull(org, r.repo, number)
+        if (info == null) {
+            store.setPullState(r.id, r.repo, number, dk.egernet.factory.db.ReleasePullState.CLOSED)
+            return PullTurn.Done(ReleaseIssueState.SKIPPED, "Not found on GitHub")
+        }
+        val sameBase = info.base.ref == branch
+        val rowChanged = store.upsertPull(r.id, ReleasePulls.seen(org, r.repo, info, sameBase))
+        return when {
+            info.merged -> PullTurn.Done(ReleaseIssueState.MERGED, "Merged on GitHub" + (info.mergedBy?.login?.let { " by @$it" } ?: ""))
+            info.state != "open" -> PullTurn.Done(ReleaseIssueState.SKIPPED, "Closed on GitHub without being merged")
+            !sameBase -> PullTurn.Done(ReleaseIssueState.SKIPPED, "No longer targets `$branch`")
+            info.draft -> PullTurn.Wait(DRAFT_NOTE, rowChanged)
+            else -> {
+                val active = runs.activeRunForPull(r.repo, number)
+                if (active != null && active.releaseId != r.id) PullTurn.Wait("Waiting: run ${active.id} outside the release is reviewing this pull request.", rowChanged)
+                else PullTurn.Start
+            }
+        }
+    }
+
+    /**
+     * Reconciles the pull items of release [id] with their stored pull requests (after a refresh, docs/ARCHITECTURE.md §6
+     * "External pull requests"): a `waiting`, `held` or `skipped` one whose pull request is now merged becomes `merged`
+     * (an active linked run is left to the orchestrator's check of merges outside Agern); a `waiting` or `held` one whose
+     * pull request was closed becomes `skipped`, and an active linked run is cancelled. `running` items are settled only by
+     * their run. Under the release's mutex; true when an item changed (the caller publishes).
+     */
+    suspend fun reconcilePulls(id: UUID): Boolean {
+        val cancel = mutableListOf<UUID>()
+        val changed = lock(id).withLock {
+            val r = io { store.get(id) } ?: return false
+            if (r.status !in ReleaseStatus.ACTIVE && r.status != ReleaseStatus.READY) return false
+            var any = false
+            for (i in r.issues.filter { it.pull }) {
+                val row = r.pulls.firstOrNull { it.repo == r.repo && it.number == i.number } ?: continue
+                when {
+                    row.state == dk.egernet.factory.db.ReleasePullState.MERGED &&
+                        i.state in setOf(ReleaseIssueState.WAITING, ReleaseIssueState.HELD, ReleaseIssueState.SKIPPED) -> {
+                        io { store.setIssue(id, i.number, ReleaseIssueState.MERGED, "Merged on GitHub", i.runId) }
+                        log.info("Release {}: pull request #{} was merged on GitHub", id, i.number)
+                        any = true
+                    }
+                    row.state == dk.egernet.factory.db.ReleasePullState.CLOSED &&
+                        i.state in setOf(ReleaseIssueState.WAITING, ReleaseIssueState.HELD) -> {
+                        io { store.setIssue(id, i.number, ReleaseIssueState.SKIPPED, "Closed on GitHub without being merged", i.runId) }
+                        i.runId?.let { cancel += it }
+                        log.info("Release {}: pull request #{} was closed on GitHub", id, i.number)
+                        any = true
+                    }
+                }
+            }
+            any
+        }
+        if (cancel.isNotEmpty()) {
+            val owner = io { store.get(id) }?.ownerId?.let { io { users.byId(it) } }
+            if (owner != null) for (runId in cancel) if (io { runs.get(runId) }?.status in RunStatus.ACTIVE) cancelRun(owner, runId, byRelease = true)
+        }
+        return changed
     }
 
     /**
@@ -512,14 +630,18 @@ class ReleaseBuilder(
             when (ref.state) {
                 ReleaseIssueState.RUNNING -> when (run.status) {
                     RunStatus.MERGED -> io { store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.MERGED, null, run.id) }
-                    RunStatus.NEEDS_HUMAN -> autoUpdateOrHold(ref.releaseId, ref.number, run, note)
+                    // A review run whose reviewers asked for changes (§6 "External pull requests"): the author must act first.
+                    RunStatus.CHANGES_REQUESTED -> io { store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.HELD, note, run.id) }
+                    // A pull item never gets an automatic update round: Agern never changes an external pull request.
+                    RunStatus.NEEDS_HUMAN -> if (ref.pull) io { store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.HELD, note, run.id) }
+                        else autoUpdateOrHold(ref.releaseId, ref.number, run, note)
                     RunStatus.FAILED, RunStatus.CANCELLED -> when {
                         outcome.usageLimit != null && run.status == RunStatus.FAILED -> {
                             io { store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.WAITING, USAGE_LIMIT_ISSUE_NOTE, run.id, autoRetryMode(run)) }
                             val (pauseNote, resumeAt) = usageLimitPause(outcome.usageLimit, Instant.now())
                             if (io { store.pause(ref.releaseId, PauseReason.USAGE_LIMIT, pauseNote, resumeAt) }) {
                                 publish(ref.releaseId)
-                                commentPaused(ref.releaseId, ref.number, pauseNote, resumeAt)
+                                commentPaused(ref.releaseId, ref.number, pauseNote, resumeAt, ref.pull)
                             }
                         }
                         outcome.credentialRejected && run.status == RunStatus.FAILED -> {
@@ -578,14 +700,15 @@ class ReleaseBuilder(
      * The owner will look at the issue the next morning (§6 "Notifications"): one comment on the interrupted issue when
      * the release pauses on the usage limit. Best effort, with the owner's token.
      */
-    private suspend fun commentPaused(id: UUID, number: Int, note: String, resumeAt: Instant) {
+    private suspend fun commentPaused(id: UUID, number: Int, note: String, resumeAt: Instant, pull: Boolean = false) {
         val r = io { store.get(id) } ?: return
         val client = r.ownerId?.let { io { users.byId(it) } }?.let { access.client(it) } ?: return
         try {
             io {
                 client.comment(
                     org, r.repo, number,
-                    "**Agern:** release `${r.name}` is paused. $note It resumes by itself at ${TIME.format(resumeAt)} and builds this issue again; " +
+                    "**Agern:** release `${r.name}` is paused. $note It resumes by itself at ${TIME.format(resumeAt)} and " +
+                        (if (pull) "reviews this pull request again; " else "builds this issue again; ") +
                         "the owner can also resume it on ${cfg.pageRef("p/${r.repo}/releases/${r.id}", "the page of release `${r.name}`")}",
                 )
             }
@@ -606,6 +729,8 @@ class ReleaseBuilder(
             when (run?.status) {
                 RunStatus.MERGED -> store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.MERGED, null, run.id)
                 RunStatus.NEEDS_HUMAN -> store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.HELD, run.error ?: "Run failed", run.id)
+                // A review run of a pull item whose reviewers asked for changes (§6 "External pull requests").
+                RunStatus.CHANGES_REQUESTED -> store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.HELD, run.error ?: "Changes requested", run.id)
                 // Approved and waiting for its checks: the orchestrator resumes the wait, and the run settles afterwards.
                 RunStatus.WAITING_FOR_CHECKS -> Unit
                 else -> store.setIssue(ref.releaseId, ref.number, ReleaseIssueState.WAITING, RESTART_NOTE, ref.runId, autoRetryMode(run))
@@ -659,6 +784,11 @@ class ReleaseBuilder(
         const val USAGE_LIMIT_ISSUE_NOTE = "Interrupted by the Claude usage limit; it is built again"
         const val CREDENTIALS_ISSUE_NOTE = "Interrupted because Claude rejected the owner's credential; it is built again"
         const val RESTART_NOTE = "Interrupted by a server restart; it is built again"
+        /** A pull item whose pull request is a draft at its turn: the build waits here. */
+        const val DRAFT_NOTE = "Waiting: draft. It is reviewed when the pull request is marked ready for review on GitHub."
+        /** Why a pull item has no retry mode but `start_over`. */
+        const val PULL_FROM_START = "A pull request is reviewed again from the start."
+        const val PULL_START_OVER = "A new review run of the pull request's current commit."
         const val NETWORK_ISSUE_NOTE = "Waiting for the network; it starts when GitHub and the Claude API can be reached again"
         private val TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC)
 

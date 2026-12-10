@@ -1,5 +1,5 @@
 import { expect, test, type Page } from 'playwright/test';
-import { BASE, login, mutate, userContext } from './support';
+import { BASE, login, mutate, openProjectSettings, userContext } from './support';
 
 // The per-project merge policy (docs/ARCHITECTURE.md §6 "Merge policy", §10) against the real backend: an admin sets each
 // policy on the project page, and a passing run (the fake approver says APPROVE) behaves accordingly.
@@ -28,6 +28,7 @@ async function startRunFor(page: Page, title: string) {
 /** Sets the policy through the project page's dialog, as an admin. */
 async function setPolicy(page: Page, label: 'Automatic' | 'Owner approves' | 'Merge on GitHub', reviewers?: string) {
   await page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(page);
   const change = policyRow(page).getByRole('button', { name: 'Change' });
   await change.click();
   const dialog = page.getByRole('dialog', { name: 'Merge policy' });
@@ -120,6 +121,7 @@ test('automatic again: a passing run merges by itself', async ({ page }) => {
 test('a non-admin sees the policy and cannot change it', async ({ browser }) => {
   const bob = await userContext(browser, 'bob');
   await bob.page.goto(`${BASE()}/p/demo-app`);
+  await openProjectSettings(bob.page);
   await expect(policyRow(bob.page)).toContainText('Merge policy: Automatic —');
   await expect(policyRow(bob.page).getByRole('button', { name: 'Change' })).toHaveCount(0);
   const r = await bob.page.request.put(`${BASE()}/api/projects/demo-app/settings`, { headers: mutate, data: { mergePolicy: 'github' } });

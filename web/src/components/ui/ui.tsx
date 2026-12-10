@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { TOKEN_HELP_PATH } from '../../lib/githubTokenHelp';
 import { checkStateWords } from '../../lib/releaseGate';
 import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunCheckItem, RunStatus, SessionKind, SessionStatus } from '../../api/types';
 
@@ -62,6 +63,8 @@ const RUN_TONE: Record<RunStatus, string> = {
   cancelled: 'idle',
   // Passed every reviewer; the pull request waits on GitHub (merge policy `github`). An existing tone, no new colour.
   ready: 'pass',
+  // A review run whose reviewers asked for changes: the warning tone of needs_human, no new colour.
+  changes_requested: 'escalate',
 };
 /** [kind] `sync`: a merged run that brought a release up to date reads "up to date" (it merged nothing). */
 export function RunStatusPill({ status, kind }: { status: RunStatus; kind?: string }) {
@@ -230,6 +233,21 @@ export function Notice({ tone = 'info', title, children, action }: { tone?: 'inf
       {action && <div className="notice-action">{action}</div>}
     </div>
   );
+}
+
+/**
+ * A link to the GitHub token help page (`/help/github-token`), optionally to one section. [newTab] opens it in a new
+ * tab, e.g. from a dialog whose form must not be lost.
+ */
+export function TokenHelpLink({ anchor, children, newTab }: { anchor?: string | null; children: ReactNode; newTab?: boolean }) {
+  const to = anchor ? `${TOKEN_HELP_PATH}#${anchor}` : TOKEN_HELP_PATH;
+  if (newTab)
+    return (
+      <a href={to} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    );
+  return <Link to={to}>{children}</Link>;
 }
 
 export function Loading({ label = 'Loading' }: { label?: string }) {

@@ -36,6 +36,15 @@ test('a sync run is named sync and sits under its release', () => {
   assert.equal(crumbs[3].to, '/p/agern/releases/rel-2');
 });
 
+test('a review run is named by its pull request, never #0 or sync', () => {
+  const crumbs = runCrumbs('agern', { id: 'fedcba9876', issueNumber: 0, kind: 'review', prNumber: 214, releaseId: null });
+  assert.deepEqual(crumbs, [
+    { label: 'projects', to: '/' },
+    { label: 'agern', to: '/p/agern' },
+    { label: 'PR #214 run fedcba98' },
+  ]);
+});
+
 test('a run that is still loading shows the id from the URL', () => {
   assert.deepEqual(runPendingCrumbs('agern', '25d6d943-e1bd'), [...projectCrumbs('agern'), { label: 'run 25d6d943' }]);
 });

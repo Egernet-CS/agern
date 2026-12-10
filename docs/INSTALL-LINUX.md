@@ -328,8 +328,9 @@ sudo -u postgres dropdb factory && sudo -u postgres dropuser factory
 
 ## 11. Security boundary
 
-The overview (trust model, GitHub token scopes, what is merged without a human, personal MCP tokens)
-is in [README.md, "Security: read this first"](../README.md#security-read-this-first); this section
+The overview (trust model, what is merged without a human, personal MCP tokens) is in
+[README.md, "Security: read this first"](../README.md#security-read-this-first); the GitHub token scopes
+and permissions each feature needs are in [GITHUB-TOKEN.md](GITHUB-TOKEN.md). This section
 covers the machine. Agents can read `/etc/agern/agern.env` and other users' workspaces, so the users
 of one instance must trust each other.
 

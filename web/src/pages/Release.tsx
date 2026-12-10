@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { api, ApiError, isReleaseActive, releaseReadiness, type Release, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleaseRepo } from '../api';
+import { api, ApiError, isReleaseActive, isReleaseFinished, releaseReadiness, type Release, type ReleaseBuilding, type ReleaseChecks, type ReleaseIssue, type ReleaseMode, type ReleasePull, type ReleaseRepo } from '../api';
 import { Inline } from '../components/chat/Markdown';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
-import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill } from '../components/ui/ui';
+import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill, RunStatusPill, TokenHelpLink } from '../components/ui/ui';
+import { pullChecksLabel, pullHead, pullRef, showChecksDetail, unorderedWarning } from '../lib/releasePulls';
+import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { useAsync } from '../lib/async';
 import { releaseCrumbs } from '../lib/breadcrumbs';
 import { useMe } from '../lib/auth';
@@ -14,7 +16,8 @@ import { gateStatusLine, pendingNames, type StatusTone } from '../lib/releaseGat
 import { issueWaitNote, networkBlockedIssue, releaseNetworkLine, runningWaitLine } from '../lib/networkWait';
 import { useFeed, useFeedReconnects, useLiveRelease, useProjectReleases } from '../lib/realtime';
 import { maxUsd } from '../lib/totals';
-import { useReleaseTotals } from '../lib/useTotals';
+import { useReleaseBuilding, useReleaseTotals } from '../lib/useTotals';
+import { HELD_NOTE, OVERLAP_HINT, overlapFiles, overlapTitle, slotsLine } from '../lib/releaseBuilding';
 import { useNow } from '../lib/useNow';
 import { IssueTotalsFigure, ReleaseTotalsCard } from '../components/ui/Totals';
 
@@ -84,6 +87,8 @@ export function ReleasePage() {
   const totals = useReleaseTotals(release && release.status !== 'planning' && release.status !== 'scheduled' ? release : null);
   const issueTotals = useMemo(() => new Map((totals.data?.issues ?? []).map((i) => [i.number, i])), [totals.data]);
   const costiest = useMemo(() => maxUsd(totals.data?.issues ?? []), [totals.data]);
+  // The other releases building in the project (docs/ARCHITECTURE.md §6 "Building slots"): not for a finished release.
+  const alsoBuilding = useReleaseBuilding(release && !isReleaseFinished(release) ? release : null, all.releases);
 
   if (deleted && !deletedByMe.current)
     return (
@@ -180,6 +185,23 @@ export function ReleasePage() {
     return planned || (release.issues[index].state === 'waiting' && other.state === 'waiting');
   };
   const remove = (n: number) => void change(() => api.assignIssues(repo, [n], null));
+  /** The stored external pull request of a pull item (docs/ARCHITECTURE.md §6 "External pull requests"). */
+  const pullOf = (n: number) => release.pulls?.find((p) => p.repo === release.repo && p.number === n);
+  const pullUrl = (n: number) => pullOf(n)?.url ?? (project.data ? `${project.data.htmlUrl}/pull/${n}` : undefined);
+  const hasPullItems = release.issues.some((i) => i.pull);
+  /** "Review" on an external pull request: an ordinary review run with the caller's credentials (#197). */
+  const startReview = async (p: ReleasePull) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.startReviewRun(repo, p.number);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const addPull = (n: number) => void change(() => api.assignIssues(repo, [], release.id, [n]));
   const add = async (e: FormEvent) => {
     e.preventDefault();
     const n = Number(toAdd);
@@ -402,6 +424,7 @@ export function ReleasePage() {
           ) : (
             status === 'planning' && <p className="muted small">This release is a plan. Nothing is built until it is started.</p>
           )}
+          {!released && status !== 'cancelled' && alsoBuilding.data && <AlsoBuilding repo={repo} building={alsoBuilding.data} />}
           {!released && status !== 'cancelled' && (
             <ReleaseModeField release={release} isOwner={isOwner} isAdmin={me.isAdmin} busy={busy} onChange={setMode} />
           )}
@@ -418,11 +441,19 @@ export function ReleasePage() {
         </p>
       )}
       {/* The notice is shown once: the page's own error is left out when it says the same. */}
-      {err && !((ready || released) && err === release.notice) && <p className="form-error" role="alert">{err}</p>}
+      {err && !((ready || released) && err === release.notice) && (
+        <>
+          <p className="form-error" role="alert">{err}</p>
+          <ReleaseTokenHelp text={err} />
+        </>
+      )}
       {(ready || released) && release.notice && (
-        <p className="form-error release-notice" role="alert">
-          {release.notice}
-        </p>
+        <>
+          <p className="form-error release-notice" role="alert">
+            {release.notice}
+          </p>
+          <ReleaseTokenHelp text={release.notice} />
+        </>
       )}
 
       {released && <ReleaseTagProblem release={release} isOwner={isOwner} onUpdated={(r) => noteReleases([r])} />}
@@ -460,7 +491,7 @@ export function ReleasePage() {
       <section className="release-issues" aria-labelledby="release-issues-h">
         <div className="section-head">
           <h2 id="release-issues-h">
-            Issues <span className="muted">· {n} in build order</span>
+            {hasPullItems ? 'Issues and pull requests' : 'Issues'} <span className="muted">· {n} in build order</span>
           </h2>
         </div>
         {n === 0 ? (
@@ -471,6 +502,68 @@ export function ReleasePage() {
           <ol className="release-order">
             {release.issues.map((i, idx) => {
               const movable = may.reorder && (planned || i.state === 'waiting');
+              if (i.pull) {
+                const p = pullOf(i.number);
+                const draftWait = started && i.state === 'waiting' && !!p?.draft;
+                return (
+                  <li key={i.number} className={`ro-item ro-item--pull ro-item--${started ? i.state : 'planned'}`}>
+                    <span className="ro-pos mono" aria-hidden>{idx + 1}</span>
+                    <span className="tag tag--plain ro-pr-tag">PR</span>
+                    <span className="ro-main">
+                      <a href={pullUrl(i.number)} target="_blank" rel="noreferrer" className="ro-title">
+                        <span className="issue-num">#{i.number}</span> {i.title}
+                      </a>
+                      {p && <span className="small muted">by @{p.author}</span>}
+                      {started && (i.state === 'held' || i.state === 'skipped' || i.state === 'waiting' || i.state === 'merged') && i.note && (
+                        <span className="ro-note small"><Inline text={i.note} /></span>
+                      )}
+                    </span>
+                    {started &&
+                      (draftWait ? (
+                        <span className="pill pill--idle issue-state issue-state--waiting">
+                          <span className="pill-dot" aria-hidden />
+                          waiting: draft
+                        </span>
+                      ) : (
+                        <IssueStateBadge state={i.state} />
+                      ))}
+                    {i.runId && (
+                      <Link to={`/p/${repo}/runs/${i.runId}`} className="ro-run small" aria-label={`review run of PR #${i.number}`}>
+                        review run
+                      </Link>
+                    )}
+                    <span className="ro-actions">
+                      {may.retry(i) && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          aria-label={`Review PR #${i.number} again`}
+                          title="Start a new review run of the pull request's current commit in its turn"
+                          disabled={busy}
+                          onClick={() => void change(() => api.retryReleaseIssue(release.id, i.number))}
+                        >
+                          Review again
+                        </button>
+                      )}
+                      {movable && (
+                        <>
+                          <button type="button" className="btn btn--ghost btn--sm" aria-label={`Move PR #${i.number} up`} title="Move up" disabled={busy || !canMove(idx, -1)} onClick={() => move(idx, -1)}>
+                            ↑
+                          </button>
+                          <button type="button" className="btn btn--ghost btn--sm" aria-label={`Move PR #${i.number} down`} title="Move down" disabled={busy || !canMove(idx, 1)} onClick={() => move(idx, 1)}>
+                            ↓
+                          </button>
+                        </>
+                      )}
+                      {may.remove(i) && (
+                        <button type="button" className="btn btn--ghost btn--sm btn--danger" aria-label={`Remove PR #${i.number} from release order`} title="Remove from release order" disabled={busy} onClick={() => remove(i.number)}>
+                          Remove
+                        </button>
+                      )}
+                    </span>
+                  </li>
+                );
+              }
               return (
                 <li key={i.number} className={`ro-item ro-item--${started ? i.state : 'planned'}`}>
                   <span className="ro-pos mono" aria-hidden>{idx + 1}</span>
@@ -590,6 +683,16 @@ export function ReleasePage() {
         )}
       </section>
 
+      {started && (!(released || status === 'cancelled') || (release.pulls?.length ?? 0) > 0) && (
+        <ExternalPullsSection
+          release={release}
+          busy={busy}
+          mayAdd={may.add && open}
+          onReview={(p) => void startReview(p)}
+          onAdd={addPull}
+        />
+      )}
+
       <EditReleaseDialog release={release} open={editing} onClose={() => setEditing(false)} onSaved={(r) => noteReleases([r])} />
       <ScheduleDialog
         release={release}
@@ -701,6 +804,53 @@ export function ReleasePage() {
 }
 
 /** "at 14:05" today, else with the date. */
+/**
+ * "Also building in this project": the other building or paused releases of the project with the slots in use, and a
+ * warning for each that names the same files (docs/ARCHITECTURE.md §6 "Building slots"). Nothing when there are none.
+ * Names and paths are untrusted text and are rendered as text only.
+ */
+function AlsoBuilding({ repo, building }: { repo: string; building: ReleaseBuilding }) {
+  if (building.others.length === 0) return null;
+  return (
+    <section className="release-also" aria-labelledby="release-also-head">
+      <h2 id="release-also-head" className="release-also-head">
+        Also building in this project <span className="release-also-slots">{slotsLine(building)}</span>
+      </h2>
+      <ul className="release-also-list">
+        {building.others.map((o) => (
+          <li key={o.id}>
+            <Link to={`/p/${repo}/releases/${o.id}`}>{o.name}</Link>
+            <ReleaseStatusPill status={o.status} />
+            <span className="muted small">
+              {[o.owner && `started by ${o.owner}`, o.held && HELD_NOTE].filter(Boolean).join(' · ')}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {building.others
+        .filter((o) => o.files.length > 0)
+        .map((o) => {
+          const f = overlapFiles(o.files);
+          return (
+            <Notice key={o.id} tone="warn" title={overlapTitle(o.name)}>
+              <p>
+                {f.lead}
+                {f.shown.map((path, i) => (
+                  <span key={path}>
+                    {i > 0 && ', '}
+                    <code>{path}</code>
+                  </span>
+                ))}
+                {f.more && ` ${f.more}`}
+              </p>
+              <p>{OVERLAP_HINT}</p>
+            </Notice>
+          );
+        })}
+    </section>
+  );
+}
+
 function clockTime(isoTs: string): string {
   const d = new Date(isoTs);
   const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -721,9 +871,11 @@ function releaseStatusLine(release: Release, running: ReleaseIssue | undefined, 
     case 'building': {
       const waiting = running ? runningWaitLine(running, now) : null;
       if (waiting) return waiting;
-      if (running) return `Building #${running.number} ${running.title}.`;
+      if (running) return running.pull ? `Reviewing PR #${running.number} ${running.title}.` : `Building #${running.number} ${running.title}.`;
       const next = release.issues.find((i) => i.state === 'waiting');
-      if (next) return `Starting #${next.number} ${next.title}.`;
+      // A pull item that waits at its turn (a draft, or a review run outside the release) says why.
+      if (next?.pull && next.note) return `PR #${next.number}: ${next.note}`;
+      if (next) return next.pull ? `Starting PR #${next.number} ${next.title}.` : `Starting #${next.number} ${next.title}.`;
       return `Nothing left to build.${held > 0 ? ` ${held} held issue${held === 1 ? ' needs' : 's need'} attention.` : ''}`;
     }
     case 'paused': {
@@ -890,6 +1042,141 @@ function ReleaseRepoList({ release }: { release: Release }) {
 }
 
 /** A started multi-repository release outside `ready`: the release pull requests of its repositories. */
+/**
+ * The pull requests against the release branch that Agern did not open (docs/ARCHITECTURE.md §6 "External pull
+ * requests"): open ones with "Review" and "Add to release order", then the merged and closed ones, collapsed. Titles,
+ * authors, heads and check details come from GitHub and are rendered as text only.
+ */
+function ExternalPullsSection({
+  release,
+  busy,
+  mayAdd,
+  onReview,
+  onAdd,
+}: {
+  release: Release;
+  busy: boolean;
+  /** The viewer may put items into this release's order now (its owner, while it is building, paused or ready). */
+  mayAdd: boolean;
+  onReview: (p: ReleasePull) => void;
+  onAdd: (n: number) => void;
+}) {
+  const pulls = release.pulls ?? [];
+  const open = pulls.filter((p) => p.state === 'open');
+  const done = pulls.filter((p) => p.state !== 'open');
+  const branch = release.branch ?? `release/${release.name}`;
+  const finished = release.status === 'released' || release.status === 'cancelled';
+  const warning = release.status === 'ready' ? unorderedWarning(release) : null;
+  const title = (p: ReleasePull) => (
+    <>
+      <span className="issue-num">{pullRef(release, p)}</span> {p.title}
+    </>
+  );
+  return (
+    <section className="release-pulls" aria-labelledby="release-pulls-h">
+      <div className="section-head">
+        <h2 id="release-pulls-h">Pull requests from outside Agern</h2>
+      </div>
+      {warning && <p className="release-warning">{warning}</p>}
+      {open.length === 0 && !finished && (
+        <p className="muted">
+          No open pull requests from outside Agern target <span className="mono">{branch}</span>.
+        </p>
+      )}
+      {open.length > 0 && (
+        <ul className="release-order release-pull-list">
+          {open.map((p) => {
+            const key = `${p.repo}#${p.number}`;
+            const reasonId = `pull-blocked-${p.repo}-${p.number}`;
+            const head = pullHead(p);
+            const mayAddThis = mayAdd && !p.ordered && p.repo === release.repo && !p.fork;
+            return (
+              <li key={key} className="ro-item ro-item--pull">
+                <span className="ro-main">
+                  {p.url ? (
+                    <a href={p.url} target="_blank" rel="noreferrer" className="ro-title">
+                      {title(p)}
+                    </a>
+                  ) : (
+                    <span className="ro-title">{title(p)}</span>
+                  )}
+                  <span className="rp-facts small">
+                    <span className="muted">by @{p.author}</span>
+                    {head && <span className="mono rp-head">{head}</span>}
+                    {p.fork && <span className="tag">fork</span>}
+                    {p.repo !== release.repo && <span className="tag tag--plain">{p.repo}</span>}
+                    {p.draft && <span className="tag">draft</span>}
+                    {p.ordered && <span className="tag tag--plain">in release order</span>}
+                    <span className={`rp-checks rp-checks--${p.checks?.state ?? 'unknown'}`}>{pullChecksLabel(p.checks)}</span>
+                  </span>
+                  {showChecksDetail(p.checks) && <span className="ro-note small">{p.checks?.detail}</span>}
+                  {p.reviewBlocked && (
+                    <span id={reasonId} className="ro-note small">
+                      {p.reviewBlocked}
+                    </span>
+                  )}
+                </span>
+                {p.review && (
+                  <Link to={`/p/${release.repo}/runs/${p.review.runId}`} className="ro-run small rp-review" aria-label={`latest review run of PR ${pullRef(release, p)}`}>
+                    <RunStatusPill status={p.review.status} />
+                  </Link>
+                )}
+                <span className="ro-actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    aria-label={`Review PR ${pullRef(release, p)}`}
+                    aria-describedby={p.reviewBlocked ? reasonId : undefined}
+                    disabled={busy || !!p.reviewBlocked}
+                    onClick={() => onReview(p)}
+                  >
+                    Review
+                  </button>
+                  {mayAddThis && (
+                    <button type="button" className="btn btn--ghost btn--sm" aria-label={`Add PR #${p.number} to release order`} disabled={busy} onClick={() => onAdd(p.number)}>
+                      Add to release order
+                    </button>
+                  )}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {done.length > 0 && (
+        <details className="release-pulls-done">
+          <summary>Merged and closed · {done.length}</summary>
+          <ul className="release-order release-pull-list">
+            {done.map((p) => (
+              <li key={`${p.repo}#${p.number}`} className={`ro-item ro-item--pull ro-item--${p.state === 'merged' ? 'merged' : 'skipped'}`}>
+                <span className="ro-main">
+                  {p.url ? (
+                    <a href={p.url} target="_blank" rel="noreferrer" className="ro-title">
+                      {title(p)}
+                    </a>
+                  ) : (
+                    <span className="ro-title">{title(p)}</span>
+                  )}
+                  <span className="small muted">by @{p.author}</span>
+                </span>
+                <span className={`pill pill--${p.state === 'merged' ? 'pass' : 'idle'}`}>
+                  <span className="pill-dot" aria-hidden />
+                  {p.state}
+                </span>
+                {p.review && (
+                  <Link to={`/p/${release.repo}/runs/${p.review.runId}`} className="ro-run small" aria-label={`latest review run of PR ${pullRef(release, p)}`}>
+                    review run
+                  </Link>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 function ReleaseReposSection({ release }: { release: Release }) {
   return (
     <section className="release-pr" aria-labelledby="release-repos-h">
@@ -1519,6 +1806,7 @@ function ApproveReleaseDialog({
           </p>
         )}
         {warning && <p className="release-warning">{warning}</p>}
+        {unorderedWarning(release) && <p className="release-warning">{unorderedWarning(release)}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn btn--ghost" onClick={onClose} disabled={busy} data-autofocus>
             Cancel
@@ -1765,5 +2053,16 @@ function ScheduleDialog({
         </div>
       </form>
     </Dialog>
+  );
+}
+
+/** After a notice or error that says the checks could not be read: a link to what the token needs for them. */
+function ReleaseTokenHelp({ text }: { text: string }) {
+  const anchor = tokenHelpAnchor({ message: text });
+  if (anchor !== 'checks') return null;
+  return (
+    <p className="small token-help-link">
+      <TokenHelpLink anchor={anchor}>Token permissions for this</TokenHelpLink>
+    </p>
   );
 }

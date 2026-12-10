@@ -150,10 +150,12 @@ export const httpApi: Api = {
   releases: (repo) => get(`/api/projects/${enc(repo)}/releases`),
   release: (id) => get(`/api/releases/${enc(id)}`),
   releaseTotals: (id) => get(`/api/releases/${enc(id)}/totals`),
+  releaseBuilding: (id) => get(`/api/releases/${enc(id)}/building`),
   createRelease: (repo, body) => post(`/api/projects/${enc(repo)}/releases`, body),
   updateRelease: (id, body) => put(`/api/releases/${enc(id)}`, body),
   deleteRelease: (id) => del(`/api/releases/${enc(id)}`),
-  assignIssues: (repo, issueNumbers, releaseId) => post(`/api/projects/${enc(repo)}/releases/assign`, { issueNumbers, releaseId }),
+  assignIssues: (repo, issueNumbers, releaseId, pullNumbers) =>
+    post(`/api/projects/${enc(repo)}/releases/assign`, pullNumbers?.length ? { issueNumbers, releaseId, pullNumbers } : { issueNumbers, releaseId }),
   reorderRelease: (id, issueNumbers) => put(`/api/releases/${enc(id)}/issues/order`, { issueNumbers }),
   startRelease: (id) => post(`/api/releases/${enc(id)}/start`),
   pauseRelease: (id) => post(`/api/releases/${enc(id)}/pause`),
@@ -211,6 +213,7 @@ export const httpApi: Api = {
 
   projectRuns: (repo) => get(`/api/projects/${enc(repo)}/runs`),
   startRun: (repo, issueNumber) => post(`/api/projects/${enc(repo)}/runs`, { issueNumber }),
+  startReviewRun: (repo, prNumber) => post(`/api/projects/${enc(repo)}/review-runs`, { prNumber }),
   createMemberLabels: (repo) => post(`/api/projects/${enc(repo)}/workspace/labels`, {}),
   runs: (filter = {}) => {
     const q = new URLSearchParams();

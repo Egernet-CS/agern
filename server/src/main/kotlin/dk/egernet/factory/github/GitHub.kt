@@ -112,7 +112,14 @@ data class GhComment(val user: GhLogin? = null, val body: String? = null, @Seria
 
 @Serializable data class GhPull(val number: Int, @SerialName("html_url") val htmlUrl: String, val state: String = "open")
 
-@Serializable data class GhRef(val ref: String = "", val sha: String = "")
+/**
+ * A pull request's head or base: branch [ref] at commit [sha], in repository [repo] (null when GitHub reports none, e.g.
+ * the head of a pull request whose fork was deleted).
+ */
+@Serializable data class GhRef(val ref: String = "", val sha: String = "", val repo: GhHeadRepo? = null)
+
+/** The repository of a pull request's head or base: `owner/name`. */
+@Serializable data class GhHeadRepo(@SerialName("full_name") val fullName: String = "")
 
 /** A GitHub release ([GitHubClient.releaseByTag], [GitHubClient.createRelease]): its page. */
 @Serializable data class GhRelease(@SerialName("html_url") val htmlUrl: String = "")
@@ -139,7 +146,31 @@ data class GhPullInfo(
     /** Its title and description (untrusted text; GitHub sends a null body for an empty description). */
     val title: String = "",
     val body: String? = null,
+    /** A draft pull request (not ready for review). */
+    val draft: Boolean = false,
+    /** Who opened it. */
+    val user: GhLogin? = null,
 )
+
+/**
+ * One pull request as `GET /repos/{o}/{r}/pulls` lists it (docs/ARCHITECTURE.md §6 "External pull requests"): unlike
+ * [GhPullInfo] a list item has no `merged` flag (only [mergedAt]) and no mergeability. [head] has no [GhRef.repo] when its
+ * fork was deleted.
+ */
+@Serializable
+data class GhPullListItem(
+    val number: Int,
+    @SerialName("html_url") val htmlUrl: String = "",
+    val state: String = "open",
+    @SerialName("merged_at") val mergedAt: String? = null,
+    val title: String = "",
+    val draft: Boolean = false,
+    val user: GhLogin? = null,
+    val head: GhRef = GhRef(),
+    val base: GhRef = GhRef(),
+) {
+    val merged: Boolean get() = mergedAt != null
+}
 
 /**
  * One commit status (`GET /repos/{o}/{r}/commits/{ref}/status`, the latest per context): [state] is `success`, `pending`,
@@ -510,9 +541,10 @@ interface GitHubClient {
     fun createPull(org: String, repo: String, head: String, base: String, title: String, body: String): GhPull
     /**
      * Squash-merges a pull request. [expectedHeadSha], when given, makes GitHub refuse (409) if the head branch moved
-     * since it was read; refusals surface as [GitHubException].
+     * since it was read; [message], when given, is the squash commit's message (e.g. `Co-authored-by` lines); refusals
+     * surface as [GitHubException].
      */
-    fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String? = null)
+    fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String? = null, message: String? = null)
     /** A file's raw content on [ref] (a branch name), or null when it does not exist there. */
     fun getFile(org: String, repo: String, path: String, ref: String): String?
     /** A file's raw bytes on [ref], at most [maxBytes] of them (the rest is not read); null when the file does not exist. */
@@ -534,6 +566,11 @@ interface GitHubClient {
     fun createRelease(org: String, repo: String, tag: String, name: String, body: String): GhRelease
     /** One pull request with its mergeability; null when it does not exist. */
     fun getPull(org: String, repo: String, number: Int): GhPullInfo?
+    /**
+     * The pull requests whose base is [base] (`GET /repos/{o}/{r}/pulls?base=…&state=…`), most recently updated first, at
+     * most 300 (3 pages of 100).
+     */
+    fun listPulls(org: String, repo: String, base: String, state: String = "all"): List<GhPullListItem>
     /**
      * Requests [reviewers] (GitHub logins) and [teamReviewers] (team slugs of [org]) on pull request [number]
      * (`POST /repos/{o}/{r}/pulls/{n}/requested_reviewers`). Nothing is sent when both are empty.
@@ -908,10 +945,11 @@ class HttpGitHub(
             }
         }
 
-        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?) {
+        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?, message: String?) {
             ok(send("PUT", "/repos/${enc(org)}/${enc(repo)}/pulls/$number/merge",
                 buildJsonObject {
                     put("merge_method", "squash"); put("commit_title", title)
+                    if (message != null) put("commit_message", message)
                     if (expectedHeadSha != null) put("sha", expectedHeadSha)
                 }), "merge pull request")
         }
@@ -969,6 +1007,11 @@ class HttpGitHub(
             if (r.statusCode() == 404) return null
             return AppJson.decodeFromString(GhPullInfo.serializer(), ok(r, "GET pull request"))
         }
+
+        override fun listPulls(org: String, repo: String, base: String, state: String): List<GhPullListItem> = paged(
+            "/repos/${enc(org)}/${enc(repo)}/pulls?base=${enc(base)}&state=${enc(state)}&sort=updated&direction=desc&per_page=100",
+            GhPullListItem.serializer(), maxPages = 3,
+        )
 
         override fun requestReviewers(org: String, repo: String, number: Int, reviewers: List<String>, teamReviewers: List<String>) {
             if (reviewers.isEmpty() && teamReviewers.isEmpty()) return

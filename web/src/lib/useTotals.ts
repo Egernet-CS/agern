@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type AgentSession, type Release, type ReleaseTotals, type Run, type RunTotals } from '../api';
+import { api, type AgentSession, type Release, type ReleaseBuilding, type ReleaseTotals, type Run, type RunTotals } from '../api';
+import { buildingFeedKey } from './releaseBuilding';
 import { useFeed } from './realtime';
 
 /** How long changes are collected before the totals are reloaded. */
@@ -109,4 +110,16 @@ export function useRunTotals(run: Run | null | undefined, sessions: AgentSession
     [sessions, id],
   );
   return useDebouncedTotals(id, (x) => api.runTotals(x), `${run?.updatedAt ?? ''}#${sessionsKey}`, feed.reconnects);
+}
+
+/**
+ * The other releases building in [release]'s project (`GET /api/releases/{id}/building`, ARCHITECTURE §6 "Building
+ * slots"): reloaded (debounced) when the status, pause or `updatedAt` of a building or paused release of the project
+ * ([projectReleases], kept live by the feed) changes, and after a feed reconnect. Null [release]: nothing is loaded.
+ */
+export function useReleaseBuilding(release: Release | null | undefined, projectReleases: Release[]): Loaded<ReleaseBuilding> {
+  const feed = useFeed();
+  const id = release?.id ?? null;
+  const key = useMemo(() => buildingFeedKey(projectReleases), [projectReleases]);
+  return useDebouncedTotals(id, (x) => api.releaseBuilding(x), key, feed.reconnects);
 }

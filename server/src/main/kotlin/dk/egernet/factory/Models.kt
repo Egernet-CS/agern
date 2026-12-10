@@ -138,15 +138,24 @@ data class ProjectSettingsDto(
      * the run needs a human (docs/ARCHITECTURE.md §6 "Checks before a merge", "Automatic re-run").
      */
     val rerunChecks: Boolean = true,
+    /**
+     * How many releases of the project may occupy a building slot at once (docs/ARCHITECTURE.md §6 "Building slots"),
+     * [MIN_BUILDING_RELEASES] to [MAX_BUILDING_RELEASES].
+     */
+    val maxBuildingReleases: Int = DEFAULT_BUILDING_RELEASES,
 ) {
     companion object {
         const val DEFAULT_TAG_PATTERN = "v{name}"
+        const val DEFAULT_BUILDING_RELEASES = 1
+        const val MIN_BUILDING_RELEASES = 1
+        const val MAX_BUILDING_RELEASES = 10
     }
 }
 
 /**
  * `PUT /api/projects/{repo}/settings`, a full replacement. Omitted lists are empty lists; an omitted [baseBranch] clears it;
- * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release); an omitted [rerunChecks] is on.
+ * omitted release tag fields get their defaults (tagging on, `v{name}`, no GitHub release); an omitted [rerunChecks] is on;
+ * an omitted [maxBuildingReleases] is 1.
  */
 @Serializable
 data class ProjectSettingsReq(
@@ -154,6 +163,7 @@ data class ProjectSettingsReq(
     val baseBranch: String? = null,
     val releaseTag: Boolean? = null, val releaseTagPattern: String? = null, val githubRelease: String? = null,
     val rerunChecks: Boolean? = null,
+    val maxBuildingReleases: Int? = null,
 )
 
 /** [ProjectSettingsDto.githubRelease] (docs/ARCHITECTURE.md §6 "Tag and GitHub release"). */
@@ -277,6 +287,32 @@ data class ReleaseIssueDto(
     val openBlockers: Int? = null,
     /** How many screenshots the linked run's reviewers attached; the release page links to them (docs/ARCHITECTURE.md §10). */
     val screenshots: Int = 0,
+    /**
+     * An external pull request in the order (docs/ARCHITECTURE.md §6 "External pull requests"): [number] and [title] are
+     * the pull request's, and [runId] is its latest review run of the release.
+     */
+    val pull: Boolean = false,
+)
+
+/** The checks of an external pull request's head commit: [state] `passed`, `failed`, `pending`, `none` or `unknown`. */
+@Serializable data class ReleasePullChecksDto(val state: String, val detail: String? = null)
+
+/** The newest review run of an external pull request (release-linked or not), with its run status. */
+@Serializable data class ReleasePullReviewDto(val runId: String, val status: String)
+
+/**
+ * A pull request against a release's branch that Agern did not open (docs/ARCHITECTURE.md §6 "External pull requests").
+ * Title, author, head ref and check detail are untrusted text from GitHub. [url] is null unless `https://`. [headRepo]:
+ * the fork's `owner/name`, null for the same repository or a deleted fork. [state]: `open`, `merged` or `closed`.
+ * [ordered]: an item of this release's order. [reviewBlocked]: why "Review" cannot start a review run now (null when it
+ * can, or the pull request is not open).
+ */
+@Serializable
+data class ReleasePullDto(
+    val repo: String, val number: Int, val title: String, val url: String?, val author: String, val headRef: String,
+    val fork: Boolean, val headRepo: String?, val draft: Boolean, val state: String,
+    val checks: ReleasePullChecksDto? = null, val review: ReleasePullReviewDto? = null,
+    val ordered: Boolean = false, val reviewBlocked: String? = null,
 )
 
 /**
@@ -425,6 +461,11 @@ data class ReleaseDto(
     val githubRelease: ReleaseGitHubReleaseDto? = null,
     /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
     val plannedTag: String? = null,
+    /**
+     * The pull requests against [branch] that Agern did not open, in every repository of the release (docs/ARCHITECTURE.md
+     * §6 "External pull requests"): open ones by ascending number, then at most 50 merged and closed ones, newest first.
+     */
+    val pulls: List<ReleasePullDto> = emptyList(),
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -441,6 +482,7 @@ data class ReleaseDto(
                 if (it.repo !in hidden) it else it.copy(accessible = false, prNumber = null, prUrl = null, checks = null, mergeCommit = null)
             },
             issues = issues.map { if (it.targetRepo in hidden) it.copy(prNumber = null, prUrl = null) else it },
+            pulls = pulls.filter { it.repo !in hidden },
             gate = gate?.let { g -> if (names(g.reason)) g.copy(reason = "Checks have not passed in a repository you cannot read.") else g },
             history = history.map { if (names(it.text)) it.copy(text = "(about a repository you cannot read)") else it },
         )
@@ -698,7 +740,10 @@ data class RunDto(
     val checks: RunChecksDto? = null,
     /** Set while the run sleeps before retrying an operation that failed for lack of network; null otherwise. */
     val waiting: RunWaitDto? = null,
-    /** [RunKind]: `issue`, or `sync` for a run that brings a release up to date (it has no issue: [issueNumber] is 0). */
+    /**
+     * [RunKind]: `issue`, `sync` for a run that brings a release up to date, or `review` for a review run of a pull request
+     * a person opened (both have no issue: [issueNumber] is 0).
+     */
     val kind: String = RunKind.ISSUE,
     /** A sync run: the commit it last pushed to its release branch; null before (and for every other run). */
     val syncPushedSha: String? = null,
@@ -725,6 +770,8 @@ data class RunDto(
     val projectFiles: RunProjectFilesDto? = null,
     /** The failed checks Agern re-ran before the merge, oldest first (docs/ARCHITECTURE.md §6 "Automatic re-run"). */
     val checkReruns: List<RunCheckRerunDto> = emptyList(),
+    /** A review run: the pull request it reviews (docs/ARCHITECTURE.md §6 "Review runs"); null for every other kind. */
+    val review: RunReviewDto? = null,
 )
 
 /**
@@ -809,6 +856,30 @@ object RunKind {
     const val ISSUE = "issue"
     /** Merges the default branch into a release branch; belongs to no issue. */
     const val SYNC = "sync"
+    /**
+     * Reviews and merges a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"); belongs to no
+     * issue (its issue number is 0) and never changes the pull request.
+     */
+    const val REVIEW = "review"
+}
+
+/**
+ * What a review run reviews (docs/ARCHITECTURE.md §6 "Review runs"). All of it comes from GitHub (untrusted, plain text):
+ * the pull request's [author], its head branch [headRef] at the reviewed commit [headSha], its base [baseRef] and the
+ * issue its description links ([linkedIssue], e.g. `Fixes #12`).
+ */
+@Serializable
+data class RunReviewDto(
+    val author: String, val headRef: String, val headSha: String, val baseRef: String, val linkedIssue: Int? = null,
+)
+
+/** [RunReviewDto] as stored on the run: also the commit authors kept as `Co-authored-by` lines in the squash commit. */
+@Serializable
+data class RunReviewInfo(
+    val author: String, val headRef: String, val headSha: String, val baseRef: String, val linkedIssue: Int? = null,
+    val coAuthors: List<String> = emptyList(),
+) {
+    fun toDto() = RunReviewDto(author, headRef, headSha, baseRef, linkedIssue)
 }
 
 /**
@@ -1227,6 +1298,9 @@ data class RunningSandboxDto(
     val slots: Int = 0,
     /** The memory all of the run's containers may use together: [memory] × (command containers + services, of both sandboxes). */
     val memoryTotal: String = memory,
+    /** The run's [RunKind] and pull request, so a review run is named by its pull request (it has no issue). */
+    val kind: String = RunKind.ISSUE,
+    val prNumber: Int? = null,
 )
 
 /**
@@ -1501,8 +1575,13 @@ object RunStatus {
      * (docs/ARCHITECTURE.md §6 "Checks before a merge"). Survives a restart, like [NEEDS_HUMAN].
      */
     const val WAITING_FOR_CHECKS = "waiting_for_checks"
+    /**
+     * A review run whose reviewers asked for changes, or whose pull request must be updated before it can be merged: the
+     * review was posted on the pull request (docs/ARCHITECTURE.md §6 "Review runs"). Terminal.
+     */
+    const val CHANGES_REQUESTED = "changes_requested"
     val ACTIVE = setOf(QUEUED, SPEC, BUILDING, REVIEWING, APPROVING, WAITING_FOR_CHECKS, NEEDS_HUMAN)
-    val TERMINAL = setOf(MERGED, FAILED, CANCELLED, READY)
+    val TERMINAL = setOf(MERGED, FAILED, CANCELLED, READY, CHANGES_REQUESTED)
     val ALL = ACTIVE + TERMINAL
 }
 
@@ -1518,7 +1597,10 @@ object ReleaseStatus {
     val PLANNED = setOf(PLANNING, SCHEDULED)
     /** Started: has an owner and a branch. */
     val STARTED = setOf(BUILDING, PAUSED, READY, RELEASED, CANCELLED)
-    /** Holds the project's one building slot; a due scheduled release of the same project waits behind it. */
+    /**
+     * Building or paused: started and not yet ready. Not every one occupies a building slot: a release paused for
+     * [PauseReason.HELD] does not (docs/ARCHITECTURE.md §6 "Building slots").
+     */
     val ACTIVE = setOf(BUILDING, PAUSED)
     /** Final: kept as history. */
     val FINISHED = setOf(RELEASED, CANCELLED)
@@ -1574,6 +1656,11 @@ object PauseReason {
      * itself after the restart, or at its `resume_at` when the upgrade has not started; a failed upgrade leaves it paused.
      */
     const val UPGRADE = "upgrade"
+    /**
+     * Pauses that wait for a person: such a release is *held* and occupies no building slot of its project
+     * (docs/ARCHITECTURE.md §6 "Building slots"); its resume needs a free one. The others keep their slot.
+     */
+    val HELD = setOf(MANUAL, CREDENTIALS)
 }
 
 object SessionStatus {
@@ -1716,6 +1803,24 @@ data class RunTotalsDto(
 
 /** The runs of a release that belong to no issue in its list (sync runs, runs of issues taken out). */
 @Serializable data class OtherTotalsDto(val runs: Int, val cost: CostDto)
+
+/**
+ * Another `building` or `paused` release of the same project, for `GET /api/releases/{id}/building`. [held]: paused for
+ * [PauseReason.HELD], so it occupies no building slot. [files]: the paths both releases' linked runs' specs name
+ * (docs/ARCHITECTURE.md §6 "Building slots"), sorted, at most [dk.egernet.factory.pipeline.Overlaps.MAX_FILES].
+ */
+@Serializable
+data class ReleaseBuildingOtherDto(
+    val id: String, val name: String, val status: String, val pauseReason: String?, val held: Boolean, val owner: String?,
+    val files: List<String>,
+)
+
+/**
+ * `GET /api/releases/{id}/building`: the project's [limit] of releases building at once, how many occupy a slot now
+ * ([inProgress], this release included when it does) and the [others] that are building or paused, oldest started first.
+ */
+@Serializable
+data class ReleaseBuildingDto(val limit: Int, val inProgress: Int, val others: List<ReleaseBuildingOtherDto>)
 
 /** `GET /api/releases/{id}/totals`: [issues] in build order; the other fields cover every run of the release. */
 @Serializable

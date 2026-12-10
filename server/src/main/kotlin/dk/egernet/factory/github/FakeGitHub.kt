@@ -69,6 +69,12 @@ class FakeGitHub(private val org: String) : GitHub {
         var state: String = "open", var merged: Boolean = false, var mergeCommit: String? = null,
         /** Who merged it on GitHub ([mergeOnGitHub]); null for merges by Agern. */
         var mergedBy: String? = null,
+        /** Who opened it (the client's login for pull requests Agern opened). */
+        val author: String? = null,
+        /** A draft pull request. */
+        var draft: Boolean = false,
+        /** The head's repository as `owner/name` when it is not `<org>/<repo>` (a fork); "" = GitHub reports none (a deleted fork). */
+        val headRepo: String? = null,
     )
     val pullMeta = java.util.concurrent.ConcurrentHashMap<Int, PullMeta>()
     /**
@@ -367,6 +373,68 @@ class FakeGitHub(private val org: String) : GitHub {
 
     /** The head SHA each squash merge was pinned to, by pull request number (null: merged without one). */
     val squashMergeShas = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    /** The commit title each squash merge was given, by pull request number. */
+    val squashMergeTitles = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    /** The commit message each squash merge was given, by pull request number (none: merged without one). */
+    val squashMergeMessages = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
+    /** A free pull request number: [preferred] when given and free, else the next after 1000 and every existing one. */
+    private fun freePullNumber(preferred: Int? = null): Int {
+        if (preferred != null && preferred > 0 && !pullMeta.containsKey(preferred)) return preferred
+        var n = 1000 + pulls.values.sumOf { it.size } + 1
+        while (pullMeta.containsKey(n)) n++
+        return n
+    }
+
+    /**
+     * Seeds an open pull request that Agern did not open, as a person on GitHub would (a review run's subject,
+     * docs/ARCHITECTURE.md §6 "Review runs"): [head] → [base] by [author]. [headRepo]: the head's repository when it is a
+     * fork (`owner/name`; "" for a deleted fork). [number]: the number to use when it is free. Returns the number.
+     */
+    fun openPull(
+        repo: String, head: String, base: String, title: String, body: String, author: String, draft: Boolean = false,
+        headRepo: String? = null, number: Int? = null,
+    ): Int = synchronized(this) {
+        val n = freePullNumber(number)
+        pulls.getOrPut("$repo:$head") { mutableListOf() } += GhPull(n, "https://github.com/$org/$repo/pull/$n")
+        pullMeta[n] = PullMeta(repo, head, base, title, author = author, draft = draft, headRepo = headRepo)
+        pullBodies[n] = body
+        actions += "pr-outside $repo $head -> $base #$n"
+        n
+    }
+
+    /**
+     * Development (FACTORY_DEV_FAKE_GITHUB): a directory where each `<repo>/<name>.json` seeds a pull request Agern did not
+     * open ([openPull]), once, on the next pull request read of that repository, for an end-to-end test or a developer:
+     * `{"number": 7, "head": "feature/x", "base": "main", "title": "Add x", "body": "Fixes #1", "author": "carol",
+     * "draft": false, "headRepo": "someone/fork"}` (`number`, `base`, `body`, `author`, `draft` and `headRepo` optional;
+     * `base` defaults to `main`, `author` to `someone`). A file that cannot be read is skipped (and not tried again).
+     */
+    @Volatile var pullsDir: java.nio.file.Path? = null
+    private val seededPullFiles: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    @kotlinx.serialization.Serializable
+    private data class PullFile(
+        val number: Int? = null, val head: String, val base: String = "main", val title: String, val body: String = "",
+        val author: String = "someone", val draft: Boolean = false, val headRepo: String? = null,
+    )
+
+    /** Opens the pull requests of [pullsDir] for [repo] that were not opened yet. */
+    private fun seedPullFiles(repo: String) {
+        val dir = pullsDir ?: return
+        if (repo.contains('/') || repo.startsWith(".")) return
+        val d = dir.resolve(repo)
+        if (!java.nio.file.Files.isDirectory(d)) return
+        val files = runCatching { java.nio.file.Files.list(d).use { l -> l.filter { it.fileName.toString().endsWith(".json") }.sorted().toList() } }
+            .getOrDefault(emptyList())
+        for (f in files) {
+            if (!seededPullFiles.add(f.toString())) continue
+            val p = runCatching {
+                dk.egernet.factory.AppJson.decodeFromString(PullFile.serializer(), java.nio.file.Files.readString(f))
+            }.getOrNull() ?: continue
+            openPull(repo, p.head, p.base, p.title, p.body, p.author, p.draft, p.headRepo, p.number)
+        }
+    }
 
     /** The head branch of a fake head commit `sha-<branch>-<n>` (as [Client.getPull] reports it). */
     private fun branchOfSha(sha: String): String = sha.removePrefix("sha-").substringBeforeLast('-')
@@ -472,6 +540,9 @@ class FakeGitHub(private val org: String) : GitHub {
 
     /** Lets tests make closing a pull request through the client fail with this HTTP status (e.g. 502). */
     @Volatile var closePullFailure: Int? = null
+
+    /** Lets tests make listing pull requests fail with this HTTP status (e.g. 502). */
+    @Volatile var listPullsFailure: Int? = null
 
     /** Lets tests make requesting reviewers fail with this HTTP status (e.g. 422 for an unknown reviewer). */
     @Volatile var requestReviewersFailure: Int? = null
@@ -857,10 +928,10 @@ class FakeGitHub(private val org: String) : GitHub {
                 outage()
                 repo(org, repo)
                 if (failCreatePull) throw GitHubException(422, "Validation Failed")
-                val n = 1000 + pulls.values.sumOf { it.size } + 1
+                val n = freePullNumber()
                 val pr = GhPull(n, "https://github.com/$org/$repo/pull/$n")
                 pulls.getOrPut("$repo:$head") { mutableListOf() } += pr
-                pullMeta[n] = PullMeta(repo, head, base, title)
+                pullMeta[n] = PullMeta(repo, head, base, title, author = login)
                 pullBodies[n] = body
                 actions += "pr $repo $head -> $base #$n"
                 pr
@@ -878,7 +949,7 @@ class FakeGitHub(private val org: String) : GitHub {
             return fileBytesOf(repo, path)?.let { if (it.size > maxBytes) it.copyOf(maxBytes.toInt()) else it }
         }
 
-        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?) = synchronized(this@FakeGitHub) {
+        override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?, message: String?) = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
             mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
@@ -892,6 +963,8 @@ class FakeGitHub(private val org: String) : GitHub {
                 throw GitHubException(409, "GitHub merge pull request failed: 409 Head branch was modified. Review and try the merge again.")
             }
             if (expectedHeadSha != null) squashMergeShas[number] = expectedHeadSha
+            if (message != null) squashMergeMessages[number] = message
+            squashMergeTitles[number] = title
             if (m != null) applyMerge(m, number, "squash")
             else pulls.values.forEach { l -> l.replaceAll { if (it.number == number) it.copy(state = "merged") else it } }
             actions += "merge $repo #$number"
@@ -966,6 +1039,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 getPullFailures--
                 throw failure(502, "GET pull request", "GitHub GET pull request failed: 502 Bad Gateway", "Bad Gateway")
             }
+            seedPullFiles(repo)
             val m = pullMeta[number]?.takeIf { it.repo == repo } ?: return@synchronized null
             if (m.state == "open" && !m.merged) {
                 checksFile(repo, m.head)?.let { f ->
@@ -983,10 +1057,36 @@ class FakeGitHub(private val org: String) : GitHub {
                 mergeable = if (m.state != "open" || computing) null else clean,
                 rebaseable = if (m.state != "open" || computing || hideRebaseable) null else "$repo:${m.head}" !in notRebaseable,
                 mergeableState = if (m.state != "open" || computing) "unknown" else if (clean) "clean" else "dirty",
-                head = GhRef(m.head, "sha-${m.head}-${commitList(repo, m.head).size}"), base = GhRef(m.base, "sha-${m.base}"),
+                head = GhRef(
+                    m.head, "sha-${m.head}-${commitList(repo, m.head).size}",
+                    when (m.headRepo) { null -> GhHeadRepo("$org/$repo"); "" -> null; else -> GhHeadRepo(m.headRepo) },
+                ),
+                base = GhRef(m.base, "sha-${m.base}", GhHeadRepo("$org/$repo")),
                 mergeCommitSha = m.mergeCommit, mergedBy = m.mergedBy?.let { GhLogin(it) },
-                title = m.title, body = pullBodies[number],
+                title = m.title, body = pullBodies[number], draft = m.draft, user = m.author?.let { GhLogin(it) },
             )
+        }
+
+        override fun listPulls(org: String, repo: String, base: String, state: String): List<GhPullListItem> = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            listPullsFailure?.let { throw failure(it, "list pull requests", "GitHub list pull requests failed: $it") }
+            seedPullFiles(repo)
+            pullMeta.entries.filter { (_, m) -> m.repo == repo && m.base == base }
+                .filter { (_, m) -> state == "all" || (state == "open") == (m.state == "open") }
+                .sortedByDescending { it.key }
+                .map { (n, m) ->
+                    GhPullListItem(
+                        number = n, htmlUrl = "https://github.com/$org/$repo/pull/$n", state = m.state,
+                        mergedAt = if (m.merged) "2026-01-01T00:00:00Z" else null, title = m.title, draft = m.draft,
+                        user = m.author?.let { GhLogin(it) },
+                        head = GhRef(
+                            m.head, "sha-${m.head}-${commitList(repo, m.head).size}",
+                            when (m.headRepo) { null -> GhHeadRepo("$org/$repo"); "" -> null; else -> GhHeadRepo(m.headRepo) },
+                        ),
+                        base = GhRef(m.base, "sha-${m.base}", GhHeadRepo("$org/$repo")),
+                    )
+                }
         }
 
         override fun requestReviewers(org: String, repo: String, number: Int, reviewers: List<String>, teamReviewers: List<String>) =

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isRunActive, isRunWorking, isSyncRun, runRef, type AgentSession, type GeneratedImage, type Run, type RunUpdate, type StageRole } from '../api';
+import { api, ApiError, BLOCKING_CHECK_STATES, type RunTotals, isReviewRun, isRunActive, isRunWorking, isSyncRun, runLabel, runRef, type AgentSession, type GeneratedImage, type Run, type RunUpdate, type StageRole } from '../api';
 import { ChatView } from '../components/chat/ChatView';
 import { RunProjectFilesLine } from '../components/files/FilesBits';
 import { RunSandboxLine } from '../components/sandbox/SandboxBits';
@@ -19,7 +19,8 @@ import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
-import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, Verdict } from '../components/ui/ui';
+import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, TokenHelpLink, Verdict } from '../components/ui/ui';
+import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { checkStateWords } from '../lib/releaseGate';
 import { detailText, needsHumanChecks, rerunSentence, sha7 } from '../lib/checksRerun';
 import { useAsync } from '../lib/async';
@@ -70,7 +71,7 @@ export function RunPage() {
   const now = useNow(1000, run ? isRunWorking(run) : false);
 
   useEffect(() => {
-    if (run) document.title = `${isSyncRun(run) ? '' : `#${run.issueNumber} `}${run.issueTitle} · ${repo} · Agern`;
+    if (run) document.title = `${runLabel(run)} · ${repo} · Agern`;
   }, [run, repo]);
 
   // Opened as `…#screenshots` (e.g. from a release row): scroll the Screenshots section into view once the run has
@@ -126,6 +127,9 @@ export function RunPage() {
     setDraft(undefined);
   };
   const isOwner = run.owner.username === me.username;
+  // A review run (docs/ARCHITECTURE.md §6 "Review runs") belongs to no issue and never changes its pull request: no
+  // partial delivery, retry, conversation or update rounds.
+  const review = isReviewRun(run) ? run : null;
   // The merge policy stored on the run when it started (ARCHITECTURE §6 "Merge policy"); `github` runs are never merged by Agern.
   const policy = run.mergePolicy ?? 'automatic';
   const onGitHub = policy === 'github';
@@ -143,6 +147,8 @@ export function RunPage() {
   const blockers = structured?.blockers ?? [];
   const openBlockerList = blockers.filter((b) => b.state === 'open');
   // Its reason line duplicates the panel's headline; any other text (follow-up reviews, a failed merge) stays visible.
+  // A needs-human text about the token's permissions links to the help page (the same text is posted on GitHub).
+  const tokenAnchor = run.status === 'needs_human' ? tokenHelpAnchor({ message: run.error }) : null;
   const errorIsHeadline = structured !== null && run.error === `The approver escalated: ${structured.headline}`;
   const advisor = run.conversation.sessionId ? sessionMap.get(run.conversation.sessionId) : undefined;
   const advisorWorking = advisor?.status === 'starting' || advisor?.status === 'running';
@@ -179,7 +185,7 @@ export function RunPage() {
 
   // "Update from base branch": the owner brings the branch up to date on demand (also a `ready` run under policy github).
   const canUpdateFromBase =
-    isOwner && !!run.updateOnDemand && !run.updateAvailable && (run.status === 'needs_human' || (run.status === 'ready' && onGitHub));
+    isOwner && !review && !!run.updateOnDemand && !run.updateAvailable && (run.status === 'needs_human' || (run.status === 'ready' && onGitHub));
   const updateFromBase = async () => {
     setBusy('update-base');
     setErr(null);
@@ -242,7 +248,7 @@ export function RunPage() {
   };
   // Partial delivery (docs/ARCHITECTURE.md §6 "Partial delivery"): merging leaves the issue open.
   const partial = !!run.partial;
-  const singleRun = !run.releaseId && !isSyncRun(run);
+  const singleRun = !run.releaseId && !isSyncRun(run) && !review;
   const canSwitchPartial = isOwner && run.status === 'needs_human' && singleRun;
   const setPartial = async (value: boolean) => {
     setBusy('partial');
@@ -294,21 +300,33 @@ export function RunPage() {
           <h1>
             <span className="rh-num">{runRef(run)}</span> {run.issueTitle}
           </h1>
-          {!isSyncRun(run) && <KindBadge kind={run.issueKind} />}
+          {review ? <span className="kind kind--review">review</span> : !isSyncRun(run) && <KindBadge kind={run.issueKind} />}
           <RunStatusPill status={run.status} kind={run.kind} />
           {waiting && <span className="rh-waiting small">waiting for network</span>}
         </div>
         <dl className="rh-meta">
           <div><dt>owner</dt><dd>{run.owner.displayName || run.owner.username}{isOwner ? ' (you)' : ''}</dd></div>
-          <div><dt>round</dt><dd>{currentUpdate ? <>update round {currentUpdate.number} <span className="muted">of {currentUpdate.maxRounds}</span></> : run.round === 0 ? 'build' : isFollowUp(run.round, run) ? roundName(run.round, run) : <>fix round {run.round} <span className="muted">of {run.maxRounds}</span></>}{run.round === 0 && <span className="muted"> · up to {run.maxRounds} fix rounds</span>}</dd></div>
+          {review?.review && (
+            <>
+              <div><dt>author</dt><dd>@{review.review.author}</dd></div>
+              <div>
+                <dt>head</dt>
+                <dd className="mono" title="reviewed commit">
+                  {review.review.headRef} @ {sha7(review.review.headSha)}
+                </dd>
+              </div>
+            </>
+          )}
+          {!review && <div><dt>round</dt><dd>{currentUpdate ? <>update round {currentUpdate.number} <span className="muted">of {currentUpdate.maxRounds}</span></> : run.round === 0 ? 'build' : isFollowUp(run.round, run) ? roundName(run.round, run) : <>fix round {run.round} <span className="muted">of {run.maxRounds}</span></>}{run.round === 0 && <span className="muted"> · up to {run.maxRounds} fix rounds</span>}</dd></div>}
           {run.targetRepo && (
             <>
               <div><dt>repository</dt><dd><Link to={`/p/${run.targetRepo}`}>{run.targetRepo}</Link></dd></div>
               {run.targetDirectory && <div><dt>directory</dt><dd className="mono">{run.targetDirectory}</dd></div>}
             </>
           )}
-          <div><dt>branch</dt><dd className="mono">{run.branch ?? '—'}</dd></div>
-          {!run.releaseId && policy !== 'automatic' && (
+          {/* A review run's branch is local only: its head above is what GitHub shows. */}
+          {!review && <div><dt>branch</dt><dd className="mono">{run.branch ?? '—'}</dd></div>}
+          {!run.releaseId && (policy !== 'automatic' || review) && (
             <div><dt>merge policy</dt><dd>{MERGE_POLICY_LABEL[policy]}</dd></div>
           )}
           {run.baseBranch && (
@@ -326,7 +344,7 @@ export function RunPage() {
             <div><dt>continued by</dt><dd><Link to={`/p/${repo}/runs/${run.continuedByRunId}`}>run {shortId(run.continuedByRunId)}</Link></dd></div>
           )}
           {partial && singleRun && <div><dt>delivery</dt><dd>partial — issue stays open</dd></div>}
-          <div><dt>pull request</dt><dd>{run.prUrl ? <a href={run.prUrl} target="_blank" rel="noreferrer">{run.targetRepo ? `${run.targetRepo}#${run.prNumber}` : `#${run.prNumber}`} ↗</a> : <span className="muted">after first build</span>}</dd></div>
+          <div><dt>pull request</dt><dd>{run.prUrl ? <a href={run.prUrl} target="_blank" rel="noreferrer">{run.targetRepo ? `${run.targetRepo}#${run.prNumber}` : `#${run.prNumber}`} ↗</a> : <span className="muted">{review ? '—' : 'after first build'}</span>}</dd></div>
           <div><dt>{run.endedAt ? 'took' : 'running for'}</dt><dd>{between(run.createdAt, run.endedAt, now)}</dd></div>
           <RunTotalsMeta loaded={totals} />
           <div><dt>started</dt><dd>{timeAgo(run.createdAt, now)}</dd></div>
@@ -340,7 +358,7 @@ export function RunPage() {
         <div className="rh-actions">
           {run.status === 'needs_human' && isOwner && (
             <>
-              {run.updateAvailable && (
+              {run.updateAvailable && !review && (
                 <>
                   <button
                     className="btn btn--primary"
@@ -369,15 +387,17 @@ export function RunPage() {
                 </button>
               )}
               {updateFromBaseButton}
-              <button
-                className="btn btn--ghost"
-                onClick={() => {
-                  select('human');
-                  focusComposer();
-                }}
-              >
-                Talk to the agent
-              </button>
+              {!review && (
+                <button
+                  className="btn btn--ghost"
+                  onClick={() => {
+                    select('human');
+                    focusComposer();
+                  }}
+                >
+                  Talk to the agent
+                </button>
+              )}
               {!onGitHub && mergeAnywayButton}
               {!onGitHub && rulesNote}
               {approveHint && !onGitHub && <span id="approve-hint" className="muted small">{approveHint}</span>}
@@ -388,14 +408,14 @@ export function RunPage() {
           {run.status === 'waiting_for_checks' &&
             (byRules ? rulesNote : isOwner ? mergeAnywayButton : <span className="muted small">Waiting for checks; it merges by itself.</span>)}
           {(run.status === 'failed' || run.status === 'cancelled' || (run.status === 'needs_human' && run.failureKind === 'project_file_committed')) &&
-            isOwner && !isSyncRun(run) && (
+            isOwner && !isSyncRun(run) && !review && (
             <button className="btn btn--primary" onClick={() => setRetrying(true)} disabled={busy !== null}>Retry…</button>
           )}
           {active && (isOwner || me.isAdmin) && (
             <button className="btn btn--ghost btn--danger" onClick={() => setConfirmCancel(true)} disabled={busy !== null}>Cancel run</button>
           )}
         </div>
-        {run.status === 'needs_human' && isOwner && run.updateAvailable && (
+        {run.status === 'needs_human' && isOwner && run.updateAvailable && !review && (
           <p className="rh-update-hint muted small">
             <span id="update-hint">
               Recommended: merges {run.baseBranch ? <code>{run.baseBranch}</code> : 'the default branch'} into the branch, the builder resolves the
@@ -431,8 +451,13 @@ export function RunPage() {
       )}
       {run.error && !errorIsHeadline && (
         <div className="run-error" role="alert">
-          <Markdown text={`**${run.status === 'needs_human' ? 'Needs a human:' : 'Error:'}** ${run.error}`} />
+          <Markdown text={`**${run.status === 'needs_human' ? 'Needs a human:' : run.status === 'changes_requested' ? 'Changes requested:' : 'Error:'}** ${run.error}`} />
         </div>
+      )}
+      {run.error && !errorIsHeadline && tokenAnchor && (
+        <p className="small token-help-link">
+          <TokenHelpLink anchor={tokenAnchor}>Token permissions for this</TokenHelpLink>
+        </p>
       )}
       {structured && (
         <EscalationPanel
@@ -584,7 +609,9 @@ export function RunPage() {
           <code>{run.baseBranch ?? 'the default branch'}</code> now. Merge only if you have checked the approver’s concern.
         </p>
         <p className="approve-outcome">
-          {!singleRun
+          {review
+            ? `Pull request #${run.prNumber} will be squash-merged into ${run.baseBranch ?? 'the default branch'}.`
+            : !singleRun
             ? `Issue #${run.issueNumber} stays open until the release is merged.`
             : issueClosed(approveChoice)
               ? `Issue #${run.issueNumber} will be closed.`
@@ -632,7 +659,11 @@ export function RunPage() {
       </Dialog>
 
       <Dialog open={confirmCancel} onClose={() => setConfirmCancel(false)} title="Cancel this run?">
-        <p>Running agents are stopped. The branch {run.branch && <code>{run.branch}</code>} and any pull request stay on GitHub.</p>
+        {review ? (
+          <p>Running agents are stopped. The pull request stays open on GitHub; Agern does not change it.</p>
+        ) : (
+          <p>Running agents are stopped. The branch {run.branch && <code>{run.branch}</code>} and any pull request stay on GitHub.</p>
+        )}
         <div className="dialog-actions">
           <button className="btn btn--ghost" onClick={() => setConfirmCancel(false)}>Keep running</button>
           <button className="btn btn--danger" onClick={() => void act('cancel')} disabled={busy !== null}>{busy === 'cancel' ? 'Cancelling…' : 'Cancel run'}</button>
@@ -805,7 +836,8 @@ function OverlapsNotice({ run, repo }: { run: Run; repo: string }) {
         <ul className="run-overlaps-list">
           {overlaps.map((o) => (
             <li key={o.runId}>
-              <Link to={`/p/${repo}/runs/${o.runId}`}>#{o.issueNumber} {o.issueTitle}</Link>
+              {/* A review run among them has no issue number (0): its title is the pull request's. */}
+              <Link to={`/p/${repo}/runs/${o.runId}`}>{o.issueNumber ? `#${o.issueNumber} ` : ''}{o.issueTitle}</Link>
               <span className="muted">
                 {' '}· {o.status.replace(/_/g, ' ')} at start · {o.owner}
                 {o.references && ' · referenced by this issue'}
@@ -1068,6 +1100,51 @@ function SyncReleaseDetail({ run }: { run: Run }) {
   );
 }
 
+/**
+ * A review run's first node: the pull request a person opened on GitHub. Title, author and refs come from GitHub: plain
+ * text only.
+ */
+function PullRequestDetail({ run }: { run: Run }) {
+  const pr = run.review ?? null;
+  return (
+    <div className="stage-detail stage-detail--issue">
+      <div className="sd-info">
+        <p className="eyebrow">pull request</p>
+        <h2>PR #{run.prNumber} {run.issueTitle}</h2>
+        <p className="muted small">
+          {pr && <>opened by @{pr.author} · </>}
+          {run.prUrl && <a href={run.prUrl} target="_blank" rel="noreferrer">GitHub ↗</a>}
+        </p>
+        {pr && (
+          <dl className="sd-facts">
+            <div>
+              <dt>branches</dt>
+              <dd className="mono">{pr.headRef} → {pr.baseRef}</dd>
+            </div>
+            <div>
+              <dt>reviewed commit</dt>
+              <dd className="mono" title={pr.headSha}>{sha7(pr.headSha)}</dd>
+            </div>
+            {pr.linkedIssue !== null && (
+              <div>
+                <dt>linked issue</dt>
+                <dd>#{pr.linkedIssue}</dd>
+              </div>
+            )}
+          </dl>
+        )}
+      </div>
+      <div className="sd-body card">
+        <p>
+          A person opened this pull request on GitHub. Agern reviews it as it is, without a spec and without changing it: the four
+          reviewers and the approver judge it against its description{pr?.linkedIssue != null ? ' and the linked issue' : ''}, and every
+          comment goes to the pull request.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function IssueDetail({ run }: { run: Run }) {
   const issue = useAsync(() => api.issue(run.repo, run.issueNumber), [run.repo, run.issueNumber]);
   return (
@@ -1091,7 +1168,7 @@ function IssueDetail({ run }: { run: Run }) {
 
 function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: NodeId; round: string | null; sessions: Map<string, AgentSession>; onRound: (r: number) => void }) {
   const now = useNow(1000);
-  if (node === 'issue') return isSyncRun(run) ? <SyncReleaseDetail run={run} /> : <IssueDetail run={run} />;
+  if (node === 'issue') return isSyncRun(run) ? <SyncReleaseDetail run={run} /> : isReviewRun(run) ? <PullRequestDetail run={run} /> : <IssueDetail run={run} />;
   if (!ROLE_ORDER.includes(node as StageRole)) return null;
   const role = node as StageRole;
   const all = stagesFor(run, role);
@@ -1102,7 +1179,11 @@ function StageDetail({ run, node, round, sessions, onRound }: { run: Run; node: 
       <div className="sd-info">
         <p className="eyebrow">{REVIEWERS.includes(role) ? 'reviewer' : 'stage'}</p>
         <h2 className="sd-role">{role}</h2>
-        <p className="muted">{ROLE_BLURB[role]}</p>
+        <p className="muted">
+          {isReviewRun(run) && (role === 'spec-writer' || role === 'builder')
+            ? 'Skipped (external pull request): a person opened the pull request, so there is no spec to write and nothing to build.'
+            : ROLE_BLURB[role]}
+        </p>
         {all.length > 1 && (
           <div className="seg seg--small" role="tablist" aria-label="Round">
             {all.map((s) => (

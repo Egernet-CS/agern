@@ -63,6 +63,7 @@ import {
   reorderRelease,
   updateRelease,
   startRelease,
+  releaseBuildingOf,
   pauseRelease,
   resumeRelease,
   cancelRelease,
@@ -106,6 +107,7 @@ import {
   MockError,
   ORG,
   issueMembers,
+  startReviewRun,
   startRun,
   stopSession,
   workspaceOf,
@@ -284,7 +286,7 @@ function createProject(body: CreateProjectBody): Project {
     activeAgents: 0,
     activeRuns: 0,
     iconUrl: null,
-    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true },
+    settings: { mergePolicy: 'automatic', reviewers: [], teamReviewers: [], baseBranch: null, releaseTag: true, releaseTagPattern: 'v{name}', githubRelease: 'off', rerunChecks: true, maxBuildingReleases: 1 },
   };
   db.projects.unshift(p);
   db.issues[name] = [];
@@ -599,6 +601,12 @@ export const mockApi: Api = {
       project(r.repo);
       return releaseTotalsOf(r);
     }),
+  releaseBuilding: (id) =>
+    ok(() => {
+      const r = getRelease(id);
+      project(r.repo);
+      return releaseBuildingOf(r, me());
+    }),
   createRelease: (repo, body) => ok(() => (project(repo), createRelease(repo, body, me()))),
   updateRelease: (id, body) =>
     ok(() => {
@@ -612,7 +620,7 @@ export const mockApi: Api = {
       project(r.repo);
       deleteRelease(r, me());
     }),
-  assignIssues: (repo, numbers, releaseId) => ok(() => (project(repo), assignIssues(repo, numbers, releaseId, me()))),
+  assignIssues: (repo, numbers, releaseId, pullNumbers) => ok(() => (project(repo), assignIssues(repo, numbers, releaseId, me(), pullNumbers ?? []))),
   scheduleRelease: (id, startAt) =>
     ok(() => {
       const r = getRelease(id);
@@ -680,6 +688,12 @@ export const mockApi: Api = {
   adminDeleteProjectFiles: (repo) => ok(() => projectFiles.adminDelete(repo, me())),
 
   projectRuns: (repo) => ok(() => (project(repo), [...db.runs.values()].filter((r) => r.repo === repo).sort(byNewest))),
+  startReviewRun: (repo, prNumber) =>
+    ok(() => {
+      project(repo);
+      needClaude();
+      return startReviewRun(repo, prNumber, me());
+    }),
   createMemberLabels: (repo) => ok(() => (project(repo), { created: [], missing: [] })),
   startRun: (repo, n) =>
     ok(() => {
@@ -940,8 +954,16 @@ export const mockApi: Api = {
 };
 
 
-/** A run as the screenshot tour's hook lists it. */
-type MockRunRef = { id: string; issueNumber: number; issueTitle: string; status: Run['status']; createdAt: string };
+/** A run as the screenshot tour's hook lists it. A review run has `issueNumber` 0 and its pull request in `prNumber`. */
+type MockRunRef = {
+  id: string;
+  kind: NonNullable<Run['kind']>;
+  issueNumber: number;
+  prNumber: number | null;
+  issueTitle: string;
+  status: Run['status'];
+  createdAt: string;
+};
 /** A release as the screenshot tour's hook lists it. */
 type MockReleaseRef = { id: string; name: string; status: Release['status'] };
 
@@ -963,7 +985,15 @@ window.__agernMock = {
     [...db.runs.values()]
       .filter((r) => r.repo === repo)
       .sort(byNewest)
-      .map((r) => ({ id: r.id, issueNumber: r.issueNumber, issueTitle: r.issueTitle, status: r.status, createdAt: r.createdAt })),
+      .map((r) => ({
+        id: r.id,
+        kind: r.kind ?? 'issue',
+        issueNumber: r.issueNumber,
+        prNumber: r.prNumber,
+        issueTitle: r.issueTitle,
+        status: r.status,
+        createdAt: r.createdAt,
+      })),
   releases: (repo) => releasesOf(repo).map((r) => ({ id: r.id, name: r.name, status: r.status })),
   addRuns: (repo, count) => addExtraRuns(repo, count),
 };

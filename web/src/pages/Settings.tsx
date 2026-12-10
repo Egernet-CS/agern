@@ -5,7 +5,7 @@ import { CodeInput } from '../components/ui/CodeInput';
 import { RecoveryCodes } from '../components/ui/RecoveryCodes';
 import { UsageBlock } from '../components/ui/UsageBlock';
 import { McpTokenTable, RevokeMcpTokenDialog } from '../components/ui/McpTokens';
-import { CopyButton, Dialog, ErrorBox, Loading, Notice } from '../components/ui/ui';
+import { CopyButton, Dialog, ErrorBox, Loading, Notice, TokenHelpLink } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useAuth, useMe } from '../lib/auth';
 
@@ -149,6 +149,9 @@ function GithubSection() {
         <li>Fine-grained token for the organization with <strong>Contents</strong>, <strong>Issues</strong> and <strong>Pull requests</strong>: read &amp; write, plus <strong>Metadata</strong>: read.</li>
         <li>Or a classic token with the <code>repo</code> scope.</li>
       </ul>
+      <p className="small">
+        Some features need more: <TokenHelpLink>Which permissions does my token need?</TokenHelpLink>
+      </p>
       <form className="form" onSubmit={save}>
         <div className="field">
           <label htmlFor="gt">Personal access token</label>
@@ -562,12 +565,14 @@ function TokenInfo({ kind, scopes }: { kind: 'classic' | 'fine_grained' | null; 
       </p>
       {missingRepo && (
         <Notice tone="warn" title="This token can only see public repositories and cannot push">
-          Create a classic token with the <code>repo</code> and <code>read:org</code> scopes and replace this one.
+          Create a classic token with the <code>repo</code> and <code>read:org</code> scopes and replace this one.{' '}
+          <TokenHelpLink anchor="projects">What each feature needs</TokenHelpLink>
         </Notice>
       )}
       {kind === 'fine_grained' && (
         <p className="muted small">
-          A fine-grained token sees only what it was granted: it must have access to the organization’s repositories with read &amp; write on <strong>Contents</strong>, <strong>Issues</strong> and <strong>Pull requests</strong> (plus Metadata: read).
+          A fine-grained token sees only what it was granted: it must have access to the organization’s repositories with read &amp; write on <strong>Contents</strong>, <strong>Issues</strong> and <strong>Pull requests</strong> (plus Metadata: read).{' '}
+          <TokenHelpLink anchor="summary">What each feature needs</TokenHelpLink>
         </p>
       )}
     </div>

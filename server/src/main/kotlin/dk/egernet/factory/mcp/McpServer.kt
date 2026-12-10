@@ -97,6 +97,10 @@ class McpServer(
         Tool("factory_start_run", "Start a pipeline run (spec → build → 4 reviews → approval → merge) for an issue of this project. " +
             "Runs with the credentials of the user who owns this chat.",
             schema(Triple("issueNumber", "integer", "Issue number"), required = listOf("issueNumber"))),
+        Tool("factory_start_review_run", "Start a review run on an open pull request of this project that a person opened on GitHub: " +
+            "4 reviews → approval → merge, without spec or build. Agern never changes the pull request. Runs with the credentials " +
+            "of the user who owns this chat.",
+            schema(Triple("prNumber", "integer", "Pull request number"), required = listOf("prNumber"))),
         Tool("factory_list_runs", "List pipeline runs of this project, newest first.",
             schema(Triple("activeOnly", "boolean", "Only runs that are not finished"))),
         Tool("factory_get_run", "Get a pipeline run with its stages, verdicts and findings.",
@@ -125,7 +129,8 @@ class McpServer(
             schema(Triple("runId", "string", "Run id"), Triple("role", "role", "spec-writer or builder (optional with runId)"),
                 Triple("sessionId", "string", "The agent's session id (instead of runId + role)"),
                 Triple("message", "string", "The message, as the person meant it"), required = listOf("message"))),
-        Tool("factory_list_releases", "List the releases planned in this project, with their ids and their issues in build order.",
+        Tool("factory_list_releases", "List the releases planned in this project, with their ids and their issues in build order, " +
+            "and the pull requests opened outside Agern against a started release's branch.",
             schema()),
         Tool("factory_create_release", "Create a release (a named plan of issues) in this project. It starts nothing. " +
             "Only create one when the person asks for it.",
@@ -133,11 +138,15 @@ class McpServer(
                 Triple("description", "string", "Optional description"), required = listOf("name"))),
         Tool("factory_assign_issues", "Put open issues into a release of this project, appended in the given order. " +
             "An issue that is in another release is moved. In a workspace project an issue needs exactly one member label (none " +
-            "means the workspace repository itself in a submodule workspace); a refusal says which label to add.",
+            "means the workspace repository itself in a submodule workspace); a refusal says which label to add. pullNumbers puts " +
+            "open pull requests that someone opened against the release branch of a started release into its order; at its turn " +
+            "Agern reviews and merges each through a review run. Give issueNumbers, pullNumbers or both.",
             schema(Triple("release", "string", "Release name or id"), Triple("issueNumbers", "integers", "Issue numbers"),
-                required = listOf("release", "issueNumbers"))),
-        Tool("factory_unassign_issues", "Take issues out of whatever release of this project they are in.",
-            schema(Triple("issueNumbers", "integers", "Issue numbers"), required = listOf("issueNumbers"))),
+                Triple("pullNumbers", "integers", "Pull request numbers (open pull requests against the release branch)"),
+                required = listOf("release"))),
+        Tool("factory_unassign_issues", "Take issues out of whatever release of this project they are in; pullNumbers takes pull " +
+            "requests out of a release order. Give issueNumbers, pullNumbers or both.",
+            schema(Triple("issueNumbers", "integers", "Issue numbers"), Triple("pullNumbers", "integers", "Pull request numbers"))),
         Tool("factory_approve_release", "Merge a release that is ready to release into the default branch (one commit per " +
             "issue), close its issues and delete its branch. Only the release's owner may do this. Call it only when the person " +
             "explicitly tells you to release that specific release. In a workspace this merges one pull request per touched " +
@@ -411,6 +420,10 @@ class McpServer(
                     "Started run ${r.id} for #${r.issueNumber} (${r.status}). Follow it with factory_get_run." +
                         dk.egernet.factory.FactoryService.overlapSentence(r)
                 }
+                "factory_start_review_run" -> {
+                    val r = factory.startReviewRun(owner, repo, int("prNumber") ?: return toolError("prNumber is required"), grant.sessionId)
+                    dk.egernet.factory.FactoryService.reviewStartedReply(r)
+                }
                 "factory_list_runs" -> AppJson.encodeToString(runs,
                     factory.listRuns(owner, repo, args["activeOnly"]?.jsonPrimitive?.contentOrNull == "true").map { it.copy(stages = emptyList()) })
                 "factory_get_run" -> {
@@ -456,16 +469,24 @@ class McpServer(
                 "factory_assign_issues" -> {
                     if (grant.runId != null) return toolError("Not available to pipeline agents")
                     val key = str("release")?.takeIf { it.isNotBlank() } ?: return toolError("release is required")
-                    val numbers = ints("issueNumbers") ?: return toolError("issueNumbers must be an array of issue numbers")
+                    val numbers = (if (args["issueNumbers"] == null) emptyList() else ints("issueNumbers"))
+                        ?: return toolError("issueNumbers must be an array of issue numbers")
+                    val pulls = (if (args["pullNumbers"] == null) emptyList() else ints("pullNumbers"))
+                        ?: return toolError("pullNumbers must be an array of pull request numbers")
+                    if (numbers.isEmpty() && pulls.isEmpty()) return toolError("Give issueNumbers, pullNumbers or both")
                     val target = releases.find(owner, repo, key)
-                    FactoryService.assignReply(target.name, releases.assign(owner, repo, numbers, target.id))
+                    FactoryService.assignReply(target.name, releases.assign(owner, repo, numbers, target.id, pulls))
                 }
                 "factory_unassign_issues" -> {
                     if (grant.runId != null) return toolError("Not available to pipeline agents")
-                    val numbers = ints("issueNumbers") ?: return toolError("issueNumbers must be an array of issue numbers")
-                    val out = releases.assign(owner, repo, numbers, null)
-                    if (out.removed.isEmpty()) "None of these issues is in a release."
-                    else "Removed ${out.removed.joinToString(", ") { "#$it" }} from their release."
+                    val numbers = (if (args["issueNumbers"] == null) emptyList() else ints("issueNumbers"))
+                        ?: return toolError("issueNumbers must be an array of issue numbers")
+                    val pulls = (if (args["pullNumbers"] == null) emptyList() else ints("pullNumbers"))
+                        ?: return toolError("pullNumbers must be an array of pull request numbers")
+                    if (numbers.isEmpty() && pulls.isEmpty()) return toolError("Give issueNumbers, pullNumbers or both")
+                    val out = releases.assign(owner, repo, numbers, null, pulls)
+                    if (out.removed.isEmpty()) "None of these issues or pull requests is in a release."
+                    else "Removed ${out.removed.joinToString(", ") { if (it in out.pulls) "PR #$it" else "#$it" }} from their release."
                 }
                 "factory_approve_release" -> {
                     if (grant.runId != null) return toolError("Not available to pipeline agents")

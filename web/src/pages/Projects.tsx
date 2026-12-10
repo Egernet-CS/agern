@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, isRunWorking, isSessionActive, type Project } from '../api';
+import { api, isReviewRun, isRunWorking, isSessionActive, runLabel, type Project } from '../api';
 import { NewProjectDialog, tokenCanCreate } from '../components/ui/NewProjectDialog';
-import { Art, Empty, ErrorBox, Loading, Notice, ProjectIcon } from '../components/ui/ui';
+import { Art, Empty, ErrorBox, Loading, Notice, ProjectIcon, TokenHelpLink } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
 import { timeAgo } from '../lib/format';
@@ -102,7 +102,15 @@ export function ProjectsPage() {
           {waiting.map((r) => (
             <Link key={r.id} to={`/p/${r.repo}/runs/${r.id}`} className="strip-item strip-item--warn">
               <span className="strip-k">needs human</span>
-              <span className="mono">{r.repo}{r.kind === 'sync' ? ' · sync' : `#${r.issueNumber}`}</span> {r.issueTitle}
+              {isReviewRun(r) ? (
+                <>
+                  <span className="mono">{r.repo}</span> {runLabel(r)}
+                </>
+              ) : (
+                <>
+                  <span className="mono">{r.repo}{r.kind === 'sync' ? ' · sync' : `#${r.issueNumber}`}</span> {r.issueTitle}
+                </>
+              )}
               <span className="muted"> · {r.owner.username}</span>
             </Link>
           ))}
@@ -143,7 +151,7 @@ export function ProjectsPage() {
       {me.hasGithubToken && projects.data && !projects.data.some((p) => p.private) && (
         <p className="muted small token-hint">
           {projects.data.length ? 'Only public repositories are listed.' : 'No repositories are listed.'} If you expected more, your GitHub token may lack access —{' '}
-          <Link to="/settings#github">check it in Settings</Link>.
+          <Link to="/settings#github">check it in Settings</Link> or see <TokenHelpLink anchor="projects">which permissions it needs</TokenHelpLink>.
         </p>
       )}
       <ul className="project-grid">

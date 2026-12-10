@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError, isReleaseFinished, isReleaseOpen, isRunWorking, isSessionActive, runRef, type AgentSession, type CheckoutInfo, type Issue, type IssueKind, type MergePolicy, type Release, type ReleaseMode, type Run, type Workspace } from '../api';
+import { api, ApiError, isReleaseFinished, isReleaseOpen, isReviewRun, isRunWorking, isSessionActive, runRef, type AgentSession, type CheckoutInfo, type Issue, type IssueKind, type MergePolicy, type Release, type ReleaseMode, type Run, type Workspace } from '../api';
 import { ChatView } from '../components/chat/ChatView';
 import { IssueImagesDialog } from '../components/images/IssueImagesDialog';
 import { REVIEWERS, roundName } from '../components/pipeline/model';
@@ -9,10 +9,7 @@ import { filesSummary } from '../components/files/FilesBits';
 import { sandboxSummary } from '../components/sandbox/SandboxBits';
 import { sandboxVmSummary } from '../components/sandboxvm/SandboxVmBits';
 import { ProjectIconControl } from '../components/ui/ProjectIconControl';
-import { MergePolicyControl } from '../components/ui/MergePolicyControl';
-import { BaseBranchControl } from '../components/ui/BaseBranchControl';
-import { ReleaseTagControl } from '../components/ui/ReleaseTagControl';
-import { ChecksRerunControl } from '../components/ui/ChecksRerunControl';
+import { ProjectSettingsControl } from '../components/ui/ProjectSettingsControl';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { Dialog, Empty, ErrorBox, KindBadge, Loading, Notice, ProjectIcon, ReleaseStatusPill, RoleBadge, RunStatusPill, Segmented, SessionStatusPill } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
@@ -152,40 +149,17 @@ export function ProjectPage() {
             </span>
           )}
           {p && <a href={p.htmlUrl} target="_blank" rel="noreferrer">GitHub ↗</a>}
+          {p?.settings && (
+            <ProjectSettingsControl
+              key={repo}
+              repo={repo}
+              settings={p.settings}
+              defaultBranch={p.defaultBranch}
+              isAdmin={me.isAdmin}
+              onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
+            />
+          )}
         </div>
-        {p?.settings && (
-          <MergePolicyControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <BaseBranchControl
-            repo={repo}
-            settings={p.settings}
-            defaultBranch={p.defaultBranch}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <ReleaseTagControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
-        {p?.settings && (
-          <ChecksRerunControl
-            repo={repo}
-            settings={p.settings}
-            isAdmin={me.isAdmin}
-            onChanged={(np) => project.setData((old) => ({ ...np, workspace: old?.workspace ?? np.workspace }))}
-          />
-        )}
         {iconError && (
           <div className="ph-alert" role="alert">
             <span>{iconError}</span>
@@ -1213,11 +1187,13 @@ function FilesSection({ repo }: { repo: string }) {
 
 export function runStageLine(r: Run): string {
   const running = r.stages.filter((s) => s.status === 'running').map((s) => s.role);
+  // A review run has one round and no build: no round name.
+  const round = isReviewRun(r) ? '' : ` · ${roundName(r.round, r)}`;
   if (r.status === 'reviewing') {
     const done = r.stages.filter((s) => REVIEWERS.includes(s.role) && s.round === r.round && s.status === 'done').length;
-    return `reviewing ${done}/4 · ${roundName(r.round, r)}`;
+    return `reviewing ${done}/4${round}`;
   }
-  if (running.length) return `${running.join(', ')} · ${roundName(r.round, r)}`;
+  if (running.length) return `${running.join(', ')}${round}`;
   if (r.status === 'merged') return r.prNumber ? `merged PR #${r.prNumber}` : 'merged';
   if (r.status === 'failed') return r.error ? inlinePlain(r.error) : 'failed';
   return r.status.replace(/_/g, ' ');
@@ -1278,7 +1254,7 @@ function ActivityPanel({
                 {s.status === 'running' && <span className="al-caret" aria-hidden>⏺</span>} {s.lastActivity ?? (s.kind === 'chat' || (s.kind === 'advisor' && s.status === 'idle') ? 'waiting for input' : 'starting…')}
               </div>
               <div className="al-meta">
-                {s.issueNumber && <span>#{s.issueNumber}</span>}
+                {s.issueNumber ? <span>#{s.issueNumber}</span> : null}
                 <span>{modelLabel(s.model)}</span>
                 <span>{timeAgo(s.updatedAt)}</span>
               </div>
@@ -1351,14 +1327,17 @@ function ActivityPanel({
           <li key={r.id}>
             <Link to={`/p/${repo}/runs/${r.id}`} className={`run-row run-row--${r.status}`}>
               <div className="rr-top">
-                <span className="mono">{runRef(r)}</span>
+                <span className="mono rr-ref">{isReviewRun(r) ? `Review of ${runRef(r)}` : runRef(r)}</span>
                 <span className="rr-title">{r.issueTitle}</span>
               </div>
               <div className="rr-bot">
                 <RunStatusPill status={r.status} kind={r.kind} />
                 <span className="rr-line">{runStageLine(r)}</span>
               </div>
-              <div className="rr-meta">{r.owner.username} · {timeAgo(r.updatedAt)}</div>
+              <div className="rr-meta">
+                {r.review && <>by @{r.review.author} · </>}
+                {r.owner.username} · {timeAgo(r.updatedAt)}
+              </div>
             </Link>
           </li>
         ))}

@@ -109,11 +109,16 @@ private val log = LoggerFactory.getLogger("dk.egernet.factory.api")
 @Serializable data class ImageSelectionReq(val issueNumber: Int, val name: String)
 @Serializable data class CreateIssueReq(val title: String, val body: String = "", val kind: String = "task")
 @Serializable data class CreateRunReq(val issueNumber: Int)
+@Serializable data class CreateReviewRunReq(val prNumber: Int)
 @Serializable data class CreateReleaseReq(val name: String, val description: String = "", val mode: String? = null)
 @Serializable data class ReleaseModeReq(val mode: String? = null)
 @Serializable data class UpdateReleaseReq(val name: String, val description: String = "")
 @Serializable data class ScheduleReq(val startAt: String)
-@Serializable data class AssignReq(val issueNumbers: List<Int>, val releaseId: String? = null)
+/**
+ * `POST /api/projects/{repo}/releases/assign`: [pullNumbers] are open pull requests against a started release's branch
+ * (docs/ARCHITECTURE.md §6 "External pull requests"); either list may be empty, not both.
+ */
+@Serializable data class AssignReq(val issueNumbers: List<Int> = emptyList(), val releaseId: String? = null, val pullNumbers: List<Int> = emptyList())
 @Serializable data class OrderReq(val issueNumbers: List<Int>)
 
 /** The body of a retry request; an empty body (older clients) is `{}`, i.e. start over. */
@@ -653,6 +658,12 @@ private fun Route.projectRoutes(s: Services) {
         val req = call.receive<CreateRunReq>()
         call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(), req.issueNumber, null))
     }
+    // A review run of a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs").
+    post("/projects/{repo}/review-runs") {
+        val u = call.requireUser(s)
+        val req = call.receive<CreateReviewRunReq>()
+        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(), req.prNumber, null))
+    }
     // Sandbox definition and its approval (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
     get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam())) }
     post("/projects/{repo}/sandbox/approval") {
@@ -969,12 +980,15 @@ private fun Route.releaseRoutes(s: Services) {
         val repo = repoParam()
         val req = call.receive<AssignReq>()
         val releaseId = req.releaseId?.let { runCatching { UUID.fromString(it) }.getOrNull() ?: throw badRequest("releaseId is not a valid id") }
-        s.releases.assign(u, repo, req.issueNumbers, releaseId)
+        s.releases.assign(u, repo, req.issueNumbers, releaseId, req.pullNumbers)
         call.respond(s.releases.list(u, repo).map { s.releaseDto(u, it) })
     }
     get("/releases/{id}") {
         val u = call.requireUser(s)
-        call.respond(s.releaseDto(u, s.releases.visible(u, uuidParam("id"))))
+        val r = s.releases.visible(u, uuidParam("id"))
+        // Its external pull requests are refreshed in the background (throttled); a change arrives as a feed frame.
+        s.releasePulls.refreshLater(r.id)
+        call.respond(s.releaseDto(u, r))
     }
     // Time and cost of the release, in total and per issue (docs/ARCHITECTURE.md §6 "Time and cost"): visible to whoever
     // may see the release; an aggregate of numbers only, so member repositories are not filtered out.
@@ -986,6 +1000,10 @@ private fun Route.releaseRoutes(s: Services) {
             Totals.forRelease(release, rows.runs, rows.sessions, s.clock.instant())
         }
         call.respond(totals)
+    }
+    get("/releases/{id}/building") {
+        val u = call.requireUser(s)
+        call.respond(s.releases.building(u, uuidParam("id")))
     }
     put("/releases/{id}") {
         val u = call.requireUser(s)

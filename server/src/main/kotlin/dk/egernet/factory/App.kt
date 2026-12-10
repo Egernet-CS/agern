@@ -219,13 +219,15 @@ class Services(
     val releaseBuilder = dk.egernet.factory.pipeline.ReleaseBuilder(
         cfg, releaseStore, runs, users, access, orchestrator, bus, scope, releaseLocks, releaseMerger, workspaceDefs, upgradeGate,
     )
+    /** External pull requests against release branches (docs/ARCHITECTURE.md §6 "External pull requests"). */
+    val releasePulls = dk.egernet.factory.pipeline.ReleasePulls(cfg, releaseStore, runs, users, access, releaseBuilder, scope, clock = clock)
     // A scheduled start goes through the same start as "start now" (ReleaseService.startScheduled), as the owner.
     val releaseScheduler: ReleaseScheduler = ReleaseScheduler(
         cfg, clock, releaseStore, users, access, bus,
         releaseStarter ?: ReleaseStarter { release, owner -> releases.startScheduled(owner, release.id) },
     )
     val releases: ReleaseService = ReleaseService(
-        cfg, access, releaseStore, bus, releaseBuilder, releaseScheduler, releaseMerger, modePolicy, workspaceDefs, projectSettings,
+        cfg, access, releaseStore, bus, releaseBuilder, releaseScheduler, releaseMerger, modePolicy, workspaceDefs, projectSettings, runs,
     )
     val projectIcons = dk.egernet.factory.db.ProjectIconStore(db)
     val memberLabels = dk.egernet.factory.workspace.MemberLabels(access)
@@ -256,6 +258,7 @@ class Services(
         orchestrator.onReleaseRunSettled = releaseBuilder::onRunSettled
         orchestrator.onReleaseRunWaitChanged = { id -> scope.launch { releaseBuilder.publish(id) } }
         orchestrator.onReleaseBranchPushed = { id -> releaseMerger.evaluateLater(id) }
+        orchestrator.onReviewRunChanged = releasePulls::onReviewRunChanged
         orchestrator.startGuard = upgradeGate::checkStart
         upgradeGate.publishRelease = { id -> scope.launch { releaseBuilder.publish(id) } }
         images.publishRun = { orchestrator.publish(it) }
@@ -314,6 +317,7 @@ class Services(
         agents.startIdleReaper()
         releaseBuilder.startTicker()
         releaseMerger.startTicker()
+        releasePulls.startTicker()
         orchestrator.startFollower()
         // Runs that need a human for failed checks: merged when the watched commit's checks pass (docs/ARCHITECTURE.md §6).
         orchestrator.startChecksWatcher()
@@ -339,6 +343,7 @@ class Services(
                 FakeGitHub.seeded(cfg.githubOrg).apply {
                     filesDir = cfg.dataDir.resolve("fake-github")
                     checksDir = cfg.dataDir.resolve("fake-github-checks")
+                    pullsDir = cfg.dataDir.resolve("fake-github-pulls")
                 }
             } else {
                 HttpGitHub(cfg.githubApiUrl, gitHost.trimEnd('/'), health)

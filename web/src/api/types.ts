@@ -81,7 +81,16 @@ export type ProjectSettings = {
    * failed on infrastructure (ARCHITECTURE §6 "Checks before a merge"). Default true.
    */
   rerunChecks: boolean;
+  /**
+   * How many releases of the project may occupy a building slot at once, 1 to 10 (ARCHITECTURE §6 "Building slots").
+   * A release paused by a person or for a missing credential occupies none. Default 1.
+   */
+  maxBuildingReleases: number;
 };
+
+/** The bounds of [ProjectSettings.maxBuildingReleases]. */
+export const MIN_BUILDING_RELEASES = 1;
+export const MAX_BUILDING_RELEASES = 10;
 
 export type GitHubReleaseMode = 'off' | 'agern' | 'workflow';
 
@@ -263,6 +272,40 @@ export type ReleaseIssue = {
   openBlockers?: number | null;
   /** How many screenshots the linked run's reviewers attached; the row links to them when there are any. */
   screenshots?: number;
+  /**
+   * An external pull request in the build order (docs/ARCHITECTURE.md §6 "External pull requests"): `number` and `title`
+   * are the pull request's, and `runId` is its latest review run of the release.
+   */
+  pull?: boolean;
+};
+
+/** The checks of an external pull request's head commit. */
+export type ReleasePullChecks = { state: 'passed' | 'failed' | 'pending' | 'none' | 'unknown'; detail: string | null };
+
+/**
+ * A pull request against a release's branch that Agern did not open (docs/ARCHITECTURE.md §6 "External pull requests").
+ * Title, author, head ref and checks detail are untrusted text from GitHub.
+ */
+export type ReleasePull = {
+  repo: string;
+  number: number;
+  title: string;
+  /** Only `https://`; null otherwise. */
+  url: string | null;
+  author: string;
+  headRef: string;
+  fork: boolean;
+  /** `owner/name` of the fork; null for the same repository or a deleted fork. */
+  headRepo: string | null;
+  draft: boolean;
+  state: 'open' | 'merged' | 'closed';
+  checks: ReleasePullChecks | null;
+  /** The newest review run of the pull request (release-linked or not); null when none, or for a member repository. */
+  review: { runId: string; status: RunStatus } | null;
+  /** An item of this release's order. */
+  ordered: boolean;
+  /** Why "Review" cannot start a review run now; null when it can, or when it is not open. */
+  reviewBlocked: string | null;
 };
 
 /**
@@ -416,6 +459,11 @@ export type Release = {
   githubRelease?: ReleaseGitHubRelease | null;
   /** Neither released nor cancelled: the tag the project's current settings would create; null when tagging is off. */
   plannedTag?: string | null;
+  /**
+   * The pull requests against `branch` that Agern did not open, in every repository of the release: open ones by
+   * ascending number, then at most 50 merged and closed ones, newest first.
+   */
+  pulls?: ReleasePull[];
 };
 
 /**
@@ -434,8 +482,18 @@ export type ReleaseSync = {
   error?: string | null;
 };
 
-/** Building or paused: at most one per project. */
+/**
+ * Building or paused: started and not yet ready. Not every one occupies a building slot of its project: one paused by a
+ * person or for a missing credential is held and does not ([isReleaseHeld]).
+ */
 export const isReleaseActive = (r: Release) => r.status === 'building' || r.status === 'paused';
+
+/** Pause reasons that wait for a person: such a release is held and occupies no building slot. */
+export const HELD_PAUSE_REASONS: readonly string[] = ['manual', 'credentials'];
+
+/** Paused by a person or for a missing credential: occupies no building slot (ARCHITECTURE §6 "Building slots"). */
+export const isReleaseHeld = (r: Pick<Release, 'status' | 'pause'>) =>
+  r.status === 'paused' && HELD_PAUSE_REASONS.includes(r.pause?.reason ?? '');
 
 /** Released or cancelled: kept as history. */
 export const isReleaseFinished = (r: Release) => r.status === 'released' || r.status === 'cancelled';
@@ -662,7 +720,9 @@ export type RunStatus =
   | 'failed'
   | 'cancelled'
   /** Passed every reviewer under policy `github`: the pull request waits on GitHub (terminal; followed until merged or closed). */
-  | 'ready';
+  | 'ready'
+  /** A review run whose reviewers asked for changes, or whose pull request cannot be merged as it is (terminal, not active). */
+  | 'changes_requested';
 
 export type Run = {
   id: string;
@@ -720,7 +780,10 @@ export type Run = {
   checkReruns: RunCheckRerun[];
   /** Set while the run waits for the network before trying again; it keeps its status meanwhile. */
   waiting?: RunWait | null;
-  /** `issue`, or `sync` for a run that brings a release up to date (it belongs to no issue: `issueNumber` is 0). */
+  /**
+   * `issue`; `sync` for a run that brings a release up to date; `review` for a review run of a pull request a person opened
+   * on GitHub (both belong to no issue: `issueNumber` is 0).
+   */
   kind?: RunKind;
   /** A sync run: the commit it last pushed to its release branch. */
   syncPushedSha?: string | null;
@@ -747,6 +810,20 @@ export type Run = {
   projectFiles?: RunProjectFiles | null;
   /** The approver's structured escalation with the owner's progress on its blockers; null without one. Kept after the run ends. */
   escalation?: RunEscalation | null;
+  /** A review run: the pull request it reviews; null (or absent) for other kinds. */
+  review?: RunReview | null;
+};
+
+/**
+ * The pull request a review run reviews (docs/ARCHITECTURE.md §6 "Review runs"). Author and refs come from GitHub
+ * (untrusted): render them as plain text. `headSha` is the reviewed commit; `linkedIssue` the issue the body closes.
+ */
+export type RunReview = {
+  author: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  linkedIssue: number | null;
 };
 
 /** A structured escalation of the approver (docs/ARCHITECTURE.md §6 "Escalation blockers"). Agent text is untrusted. */
@@ -853,13 +930,29 @@ export type RunUpdate = {
 };
 
 
-export type RunKind = 'issue' | 'sync';
+export type RunKind = 'issue' | 'sync' | 'review';
 
 /** A run that brings a release up to date (docs/ARCHITECTURE.md §6 "Bringing a release up to date"). */
 export const isSyncRun = (r: Pick<Run, 'kind'>) => r.kind === 'sync';
 
-/** How lists name a run: `#<issue>`, or `sync` for a run that belongs to no issue (never `#0`). */
-export const runRef = (r: { kind?: RunKind; issueNumber: number }) => (r.kind === 'sync' || r.issueNumber === 0 ? 'sync' : `#${r.issueNumber}`);
+/** A run that reviews and merges a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs"). */
+export const isReviewRun = (r: Pick<Run, 'kind'>) => r.kind === 'review';
+
+/** What [runRef] and [runLabel] read of a run. */
+type RunNaming = { kind?: RunKind; issueNumber: number; prNumber?: number | null };
+
+/**
+ * How lists name a run: `#<issue>`; `PR #<n>` for a review run; `sync` for a run that belongs to no issue (never `#0`).
+ */
+export const runRef = (r: RunNaming) =>
+  r.kind === 'review' ? (r.prNumber ? `PR #${r.prNumber}` : 'PR') : r.kind === 'sync' || r.issueNumber === 0 ? 'sync' : `#${r.issueNumber}`;
+
+/**
+ * A run's name with its title: `Review of PR #<n> <title>` for a review run, `#<issue> <title>`, or the title alone for a
+ * sync run (its title names the release). The title is untrusted text: render the result as plain text.
+ */
+export const runLabel = (r: RunNaming & { issueTitle: string }) =>
+  r.kind === 'review' ? `Review of ${runRef(r)} ${r.issueTitle}` : r.kind === 'sync' || r.issueNumber === 0 ? r.issueTitle : `${runRef(r)} ${r.issueTitle}`;
 
 /** One check that has not passed. Name and URL come from GitHub (untrusted); `url` is only ever an `https://` URL. */
 export type RunCheckItem = {
@@ -1278,6 +1371,9 @@ export type RunningSandbox = {
   visible: boolean;
   issueNumber: number;
   issueTitle: string | null;
+  /** The run's kind and pull request, so a review run reads `PR #<n>` (absent from servers that do not send them). */
+  kind?: RunKind;
+  prNumber?: number | null;
   runStatus: RunStatus;
   owner: Owner;
   image: string;
@@ -1552,6 +1648,30 @@ export type RunTotals = { runId: string; time: TotalsTime; cost: Cost; byRole: T
 export type IssueTotals = { number: number; runs: number; time: TotalsTime; cost: Cost };
 
 /** `GET /api/releases/{id}/totals`: `issues` in build order; the rest covers every run of the release. */
+/**
+ * `GET /api/releases/{id}/building` (ARCHITECTURE §6 "Building slots"): the project's limit of releases building at once,
+ * how many occupy a slot now (this one included when it does), and the other releases that are building or paused,
+ * oldest started first.
+ */
+export type ReleaseBuilding = {
+  limit: number;
+  inProgress: number;
+  others: ReleaseBuildingOther[];
+};
+
+export type ReleaseBuildingOther = {
+  id: string;
+  name: string;
+  status: 'building' | 'paused';
+  pauseReason: string | null;
+  /** Paused by a person or for a missing credential: occupies no building slot. */
+  held: boolean;
+  /** Username of its owner. */
+  owner: string | null;
+  /** Paths both releases' linked runs' specs name; sorted, at most 20. Empty while this release is not started. */
+  files: string[];
+};
+
 export type ReleaseTotals = {
   releaseId: string;
   time: TotalsTime;
