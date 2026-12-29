@@ -5505,6 +5505,51 @@ is one specific non-loopback address the server additionally listens on `127.0.0
 at startup) rather than refusing to start. WebSocket and mutating requests are
 rejected when their `Origin` does not match `FACTORY_PUBLIC_URL`.
 
+**Isolation.** Two system users share the work. `agern` runs the server and holds the secrets (master key, database,
+GitHub tokens). `agern-runner` runs rootless Podman and owns every container, image and work tree. Neither is in the
+other's group, and neither can read the other's directory (`/var/lib/agern` and `/var/lib/agern-runner`, both closed
+to others; `/etc/agern/agern.env` is `root:agern 0640`). The server cannot use Podman.
+
+*The runner* (`agern-runner.service`, package `dk.egernet.factory.runner`, the same jar with another main class) listens
+on `/run/agern-runner/runner.sock`, created by `agern-runner.socket` as `agern:agern 0600`; it also checks the peer's user
+(`SO_PEERCRED`). One connection carries one operation: a request frame, a reply frame, and for operations with streams,
+stdin/stdout/stderr/exit frames (`Protocol.kt`, version 1). Requests are strictly decoded (an unknown field is an error)
+and name things: a work tree (`<owner>/<repo>/main`, `…/runs/<uuid>`, `…/reviews/<uuid>`, `…/exports/<uuid>`,
+`scratch/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
+builds every command line itself (`PodmanArgs.kt`). It never connects to the server. The protocol needs a byte stream and
+nothing else, so the runner can later live on another machine.
+
+*Work trees.* Each work tree gets a slot: a directory `works/<slot>` and 65536 subordinate ids of its own. Every container
+that touches the tree maps its user to the slot's owner, and nothing else on the host has those ids. In containers the
+tree is at `/agern/workspaces/<work>`. The server uses the same paths as names; the directory does not exist on the host,
+so server code that opened such a path directly would find nothing. `WorkTrees` is the one interface for it: git commands
+and file operations are run by the runner in a short-lived container that sees only that tree. Hooks, filters and
+settings an agent wrote into a repository therefore run, if at all, with what the agent had anyway. What comes back
+is the agent's word: it is parsed as untrusted output.
+
+*Clones instead of linked worktrees.* A linked worktree needs write access to the clone it came from, which would join
+all runs of a project. A run therefore gets a repository of its own, filled from the owner's main clone by a git bundle
+the runner pipes from one container to the other; unpushed commits go back the same way when the run's tree is removed.
+A reviewer gets a fresh repository with the run's committed state: no hooks, settings, untracked files or caches.
+
+*An agent container* has a read-only root file system (the agent image), its work tree, a home of its own, `tmpfs` for
+`/tmp`, no capabilities, `no-new-privileges`, CPU, memory and process limits. The home belongs to one conversation: a
+resumed conversation gets the same one, every other session an empty one; another role is refused. Podman's socket does
+not exist (the runner starts the `podman` command itself), and the runner's socket is not mounted.
+
+*Network.* Each agent container has its own network namespace (slirp4netns) without access to the host's loopback. The
+unit's root step loads an nftables rule that rejects connections from `agern-runner` to any address of the host itself
+(DNS excepted), so the runner does not start without it. The one way to the server is a Unix socket the server listens
+on, `/run/agern-mcp/mcp/mcp.sock`, mounted into agent containers: it answers `/mcp` and nothing else, and the image's
+entry point offers it as `127.0.0.1:<port>`. Other private networks are not filtered yet.
+
+*Fail closed.* Without a reachable runner, an agent image and the limits, a session ends with the reason. There is no
+fallback. `FACTORY_DEV_HOST_AGENTS=true` runs agents as child processes of the server for development; the server refuses
+to start with it when it runs from an installed package.
+
+*Disk.* Rootless overlay storage has no quotas. The runner measures work trees while agents run and stops the container
+of one that exceeds its limit, and starts nothing when free space is low. That is a watchdog, not a hard limit.
+
 **Sandboxes.** Builds and tests can run in per-run rootless Podman containers (§5 "Sandboxes";
 `FACTORY_SANDBOX`, off by default). The containers belong to the service user; Agern and its
 PostgreSQL stay native. In this release a sandbox provides a toolchain, sidecars, limits and a clean
