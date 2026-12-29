@@ -6,7 +6,7 @@ From an empty virtual machine to a running Agern, using the Debian package, on a
 |---|---|
 | **Debian 13 (trixie)** | **Recommended.** Tested on a real machine before each release, including sandboxes. |
 | Ubuntu 24.04 LTS | Supported. Tested by CI on every pull request, including sandboxes. |
-| Debian 12 (bookworm) | Not tested any more. The package installs (CI still checks that), and sandboxes passed on it once (Podman 4.3), but nothing is verified for new releases: use Debian 13 for a new machine. |
+| Debian 12 (bookworm) | **No agents.** The package installs (CI still checks that) and the server runs, but its Podman 4.3 with crun 1.8 cannot start the agents' containers. Upgrade the machine to Debian 13. |
 
 The package is `Architecture: all` (amd64 and arm64 alike). The tarball installer (`install.sh`, also for macOS)
 is described in the [README](../README.md#production-install); do not mix the two on one host.

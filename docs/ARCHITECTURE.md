@@ -580,7 +580,7 @@ Podman's default capabilities, since setup scripts install packages; agents get 
 never Docker. In an installation the runner does it (`RunnerSandboxRuntime` sends names, `Runner` calls `PodmanRuntime`;
 §9 "Isolation"); only a development server with host agents calls Podman itself. The command lines below show what is
 run, with names where the runner fills in its own paths. Every
-sub-command and option below exists in Podman 4.3 (Debian 12), the oldest supported version. The runtime is an interface
+sub-command and option below exists in Podman 4.3; agents need 4.9 with a newer crun, so Debian 12 runs none (§9 "Isolation"). The runtime is an interface
 (`SandboxRuntime`); tests use an in-memory fake.
 
 **Definition: `.agern/sandbox.yml`** at the repository root, read from the base branch:
@@ -5594,6 +5594,10 @@ by name, limits read back from the cgroup, the shared work tree, a process over 
 busy unless `--force`, removes sandbox containers and leaves the runner on. The timer runs `agern sandbox prune`: images no
 container uses that were built more than `AGERN_SANDBOX_PRUNE_HOURS` (default 168) ago, and prepared images (§5) older than
 `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS`; `--prepared` and `--all` remove those regardless of age.
+
+*Debian 12* cannot run agents: its crun 1.8 looks up the agent image's path as the container's user, who may not pass
+`/var/lib/agern-runner` (`0700`). Opening that directory would help, but Debian 12 is not a target, so agents fail to start
+there with crun's message, and `agern doctor` names the version that is needed.
 
 *Upgrade from a version without the runner.* `postinst` creates the user, removes the sandbox units and takes the
 subordinate ids of `agern` away. Work trees are not moved: `agern`'s old `workspaces` and `containers` directories are left

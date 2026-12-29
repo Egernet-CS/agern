@@ -1642,7 +1642,8 @@ RUNNER_SOCKET_UNIT=agern-runner.socket
 RUNNER_UNIT=agern-runner.service
 RUNNER_PRUNE_TIMER=agern-runner-prune.timer
 AGENT_IMAGE_DIR="${SHARE_DIR:-/usr/share/agern}/agent-image"
-SANDBOX_PODMAN_MIN=4.3
+# Debian 12's crun (1.8) cannot start a container of another id range below the runner's closed directory.
+SANDBOX_PODMAN_MIN=4.9
 SANDBOX_TEST_IMAGE_DEFAULT=docker.io/library/busybox:1.36.1
 SANDBOX_REGISTRIES_DEFAULT=docker.io,ghcr.io,quay.io,mcr.microsoft.com
 
@@ -1721,7 +1722,7 @@ agent_image_build() {
     cg=$(systemctl show -p ControlGroup --value "$RUNNER_UNIT")
     as_runner mkdir -p "/sys/fs/cgroup$cg/build"
     info "building the agent image (this downloads about 1 GB)"
-    rpodman build --pull=missing --no-cache --network slirp4netns --cgroup-parent "$cg/build" \
+    rpodman build --pull=missing --no-cache --network private --cgroup-parent "$cg/build" \
         --tag localhost/agern-agent:latest --file "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR" >&2 || die "building the agent image failed; agents keep using ${cur:-no image}"
     # The mount points and files the container runtime needs exist already: the root file system is read-only and not the container's.
     # shellcheck disable=SC2016 # expanded by the shell that agern-runner runs
@@ -1927,7 +1928,7 @@ doctor_runner() {
     say "agents and sandboxes (containers of $RUNNER_USER)"
     local pv g dir cur avail
     pv=$(podman --version 2>/dev/null | awk '{print $NF; exit}' || true)
-    if [ -n "$pv" ] && dpkg --compare-versions "$pv" ge "$SANDBOX_PODMAN_MIN"; then ok "Podman $pv"; else bad "Podman ${pv:-not found}; $SANDBOX_PODMAN_MIN or newer is needed"; fi
+    if [ -n "$pv" ] && dpkg --compare-versions "$pv" ge "$SANDBOX_PODMAN_MIN"; then ok "Podman $pv"; else bad "Podman ${pv:-not found}; $SANDBOX_PODMAN_MIN or newer is needed, so agents do not start on Debian 12"; fi
     if ! id "$RUNNER_USER" >/dev/null 2>&1; then bad "there is no user $RUNNER_USER (sudo dpkg-reconfigure agern)"; return 0; fi
     g=$(id -nG "$RUNNER_USER")
     [ "$g" = "$RUNNER_USER" ] && ok "$RUNNER_USER is in no other group" || bad "$RUNNER_USER is in groups '$g'; it must be in its own only"
