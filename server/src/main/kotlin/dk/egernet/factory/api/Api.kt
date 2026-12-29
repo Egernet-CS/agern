@@ -38,13 +38,11 @@ import dk.egernet.factory.unprocessable
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
 import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.defaultForFilePath
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
@@ -235,14 +233,6 @@ private fun ApplicationCall.newSession(s: Services, userId: UUID, stage: String)
     setSessionCookie(s.cfg, value)
 }
 
-private fun originAllowed(cfg: Config, origin: String?): Boolean {
-    if (origin == null) return true
-    val o = Config.originOf(origin)
-    return o.isNotEmpty() && (o == cfg.publicOrigin || o in cfg.allowedOrigins)
-}
-
-private val SAFE_METHODS = setOf(HttpMethod.Get, HttpMethod.Head, HttpMethod.Options)
-
 fun Application.installApi(s: Services) {
     val cfg = s.cfg
     install(ContentNegotiation) { json(AppJson) }
@@ -263,25 +253,12 @@ fun Application.installApi(s: Services) {
             call.respond(HttpStatusCode.InternalServerError, ErrorBody(ErrorDetail("internal_error", "Internal server error")))
         }
     }
-    // CSRF guard + Origin check for mutating API requests and WebSocket upgrades.
-    install(createApplicationPlugin("AgernRequestGuard") {
-        onCall { call ->
-            val path = call.request.path()
-            if (!path.startsWith("/api/")) return@onCall
-            val isWs = path.startsWith("/api/ws/")
-            val mutating = call.request.httpMethod !in SAFE_METHODS
-            if ((mutating || isWs) && !originAllowed(cfg, call.request.header(HttpHeaders.Origin))) {
-                call.respond(HttpStatusCode.Forbidden, ErrorBody(ErrorDetail("bad_origin", "Origin not allowed")))
-                return@onCall
-            }
-            if (mutating && call.request.header("X-Factory-Request") != "1") {
-                call.respond(HttpStatusCode.Forbidden, ErrorBody(ErrorDetail("csrf", "Missing X-Factory-Request header")))
-            }
-        }
-    })
+    install(OriginGuard) { config = cfg }
 
     routing {
         route("/api") {
+            // On the route, not on the path as it was spelled: the router also accepts `//api/…` and `/%61pi/…`.
+            install(CsrfGuard)
             get("/health") { call.respond(HealthDto("ok", BuildInfo.version, "agern")) }
             // Host-local, unauthenticated: is a restart safe now? Read by `agern upgrade` / the upgrade timer
             // (docs/ARCHITECTURE.md §9). Anyone else gets the generic 404.
