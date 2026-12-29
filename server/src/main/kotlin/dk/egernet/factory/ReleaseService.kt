@@ -389,6 +389,24 @@ class ReleaseService(
      * drive); visibility first (404).
      */
     suspend fun approve(user: UserRecord, id: UUID, despiteChecks: Boolean = false, approvalKey: String? = null): ReleaseRecord {
+        approvable(user, id)
+        return merger.approve(user, id, despiteChecks, approvalKey)
+    }
+
+    /** What approving the release now would merge ([ReleaseRecord.gateSlots], [ReleaseRecord.approvalKey]); refused where [approve] is. */
+    suspend fun approvalPreview(user: UserRecord, id: UUID): ReleaseRecord {
+        val r = approvable(user, id)
+        if (r.status != ReleaseStatus.READY) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
+        if (r.approvalKey == null) {
+            throw conflict("Agern has not read the release's pull request and commit yet; use \"Check again\" on the release page first.", "release_not_ready")
+        }
+        return r
+    }
+
+    /** [ReleaseRecord.approvalKey] of a `ready` release; null otherwise. Blocking. */
+    fun approvalKey(id: UUID): String? = store.get(id)?.takeIf { it.status == ReleaseStatus.READY }?.approvalKey
+
+    private suspend fun approvable(user: UserRecord, id: UUID): ReleaseRecord {
         val r = visible(user, id)
         if (!r.started) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
         requireOwner(user, r)
@@ -399,7 +417,7 @@ class ReleaseService(
             )
         }
         access.requireClient(user)
-        return merger.approve(user, id, despiteChecks, approvalKey)
+        return r
     }
 
     /**

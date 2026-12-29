@@ -894,16 +894,10 @@ class Orchestrator(
      * commit Agern's reviewers looked at (docs/ARCHITECTURE.md §6 "What an approval covers").
      */
     suspend fun approve(user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null): RunRecord {
-        val found = runs.get(runId) ?: throw notFound("Run not found")
-        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can approve it")
-        if (found.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(found)
-        // Merged or closed on GitHub meanwhile: never a second merge (docs/ARCHITECTURE.md §6 "Pull requests merged or closed on GitHub").
-        val run = refuseIfEndedOutside(found)
-        if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human")
-        if (run.prNumber == null) throw conflict("Run has no pull request to merge")
+        val run = approvable(user, runId)
         // The owner's choice for the issue is the run's partial flag (docs/ARCHITECTURE.md §6 "Partial delivery").
         if (closeIssue != null) {
-            if (!closeIssue && (run.releaseId != null || run.isSync || run.isReview)) throw partialNotSupported()
+            requirePartialPossible(run, closeIssue)
             // A review run closes no issue: `closeIssue: true` changes nothing.
             if (!run.isReview) applyPartial(user, run, partial = !closeIssue)
         }
@@ -927,6 +921,39 @@ class Orchestrator(
         finishMerge(runId)
         return runs.get(runId)!!
     }
+
+    /** The run [user] may approve now, read again from GitHub; refusals as [approve]. */
+    private suspend fun approvable(user: UserRecord, runId: UUID): RunRecord {
+        val found = runs.get(runId) ?: throw notFound("Run not found")
+        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can approve it")
+        if (found.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(found)
+        // Merged or closed on GitHub meanwhile: never a second merge (docs/ARCHITECTURE.md §6 "Pull requests merged or closed on GitHub").
+        val run = refuseIfEndedOutside(found)
+        if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human")
+        if (run.prNumber == null) throw conflict("Run has no pull request to merge")
+        return run
+    }
+
+    private fun requirePartialPossible(run: RunRecord, closeIssue: Boolean) {
+        if (!closeIssue && (run.releaseId != null || run.isSync || run.isReview)) throw partialNotSupported()
+    }
+
+    /** What approving [run] now would merge ([target], with its protected files). */
+    class ApprovalPreview(val run: RunRecord, val target: RunMergeTargetDto)
+
+    /**
+     * What an approval of the run would cover, for a request a person confirms (docs/ARCHITECTURE.md §7 "Confirmations"):
+     * refused where [approve] is, and with [headSha] and [base] when that is not the target any more. Changes nothing.
+     */
+    suspend fun approvalPreview(user: UserRecord, runId: UUID, closeIssue: Boolean?, headSha: String? = null, base: String? = null): ApprovalPreview {
+        val run = approvable(user, runId)
+        if (closeIssue != null) requirePartialPossible(run, closeIssue)
+        val target = approvalTarget(run, headSha ?: run.mergeTarget?.headSha, base)
+        return ApprovalPreview(run, withContext(Dispatchers.IO) { withFiles(run, gh(user), target) })
+    }
+
+    /** The last known target of a run that waits for its owner; null when it does not. Blocking. */
+    fun runTarget(runId: UUID): RunMergeTargetDto? = runs.get(runId)?.takeIf { it.status == RunStatus.NEEDS_HUMAN }?.mergeTarget
 
     /**
      * The owner merges the run's pull request although its checks have not passed ("Merge anyway", web only: no MCP tool

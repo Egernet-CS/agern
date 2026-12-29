@@ -1885,3 +1885,41 @@ data class ReleaseTotalsDto(
     val issues: List<IssueTotalsDto>, val other: OtherTotalsDto?,
     val byRole: List<TotalsRowDto>, val byWork: List<TotalsRowDto>,
 )
+
+// ------------------------------------------------------------------ confirmations (docs/ARCHITECTURE.md §7 "Confirmations")
+
+object ConfirmationKind {
+    const val APPROVE_RUN = "approve_run"
+    const val UPDATE_RUN = "update_run"
+    const val APPROVE_RELEASE = "approve_release"
+    const val DEPLOY_EXEC = "deploy_exec"
+    const val DEPLOY_COPY = "deploy_copy"
+}
+
+object ConfirmationStatus {
+    const val PENDING = "pending"
+    const val RUNNING = "running"
+    const val DONE = "done"
+    const val FAILED = "failed"
+    const val DECLINED = "declined"
+    const val EXPIRED = "expired"
+    /** What it was asked for changed before it was confirmed. */
+    const val LAPSED = "lapsed"
+}
+
+/** One line of what a confirmation covers; [code]: shown verbatim in full (e.g. a command). Untrusted text. */
+@Serializable data class ConfirmationDetailDto(val label: String, val value: String, val code: Boolean = false)
+
+/**
+ * Something a chat agent or a personal MCP token asked for that its owner confirms or declines in the web UI. [details] is
+ * the exact target; [warnings] what the person should notice first. [source] `chat` ([sessionId]) or `token` ([tokenName]).
+ */
+@Serializable
+data class ConfirmationDto(
+    val id: String, val kind: String, val repo: String, val title: String,
+    val details: List<ConfirmationDetailDto>, val warnings: List<String> = emptyList(),
+    val source: String, val sessionId: String? = null, val tokenName: String? = null,
+    val status: String, val result: String? = null, val createdAt: String, val expiresAt: String, val decidedAt: String? = null,
+    /** The page about it in the web UI (a path), when there is one. */
+    val link: String? = null,
+)

@@ -333,6 +333,7 @@ fun Application.installApi(s: Services) {
             runRoutes(s)
             releaseRoutes(s)
             sessionRoutes(s)
+            confirmationRoutes(s)
             imageRoutes(s)
             adminRoutes(s)
             wsRoutes(s)
@@ -1390,6 +1391,22 @@ private fun Route.adminRoutes(s: Services) {
         val r: SoftwareRequestDto = s.softwareRequests.resolve(uuidParam("id"), req.status, req.note?.take(4000)) ?: throw notFound("Request not found")
         call.respond(r)
     }
+}
+
+// ------------------------------------------------------------------ confirmations
+
+/**
+ * Deciding what an agent asked for (docs/ARCHITECTURE.md §7 "Confirmations"). Like every route here only for a full web
+ * session (the login cookie); a request that carries a bearer is refused even with one, so no MCP credential ever decides.
+ */
+private fun Route.confirmationRoutes(s: Services) {
+    fun ApplicationCall.person(): UserRecord {
+        if (request.headers[HttpHeaders.Authorization] != null) throw unauthorized("Confirmations are decided in the web UI only")
+        return requireUser(s)
+    }
+    get("/confirmations") { call.respond(s.confirmations.list(call.person())) }
+    post("/confirmations/{id}/confirm") { call.respond(s.confirmations.confirm(call.person(), uuidParam("id"))) }
+    post("/confirmations/{id}/decline") { call.respond(s.confirmations.decline(call.person(), uuidParam("id"))) }
 }
 
 // ------------------------------------------------------------------ websockets

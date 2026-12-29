@@ -239,8 +239,12 @@ class Services(
     val mcpTokens = dk.egernet.factory.db.McpTokenStore(db)
     /** Checks the bearer of `POST /mcp`; its `limiter` throttles unknown bearers per client address. */
     val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, clock)
+    /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
+    val confirmations = Confirmations(
+        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock,
+    )
     val mcp = McpServer(
-        mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
+        confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
         projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
     )
 
@@ -308,6 +312,7 @@ class Services(
         orchestrator.resumeChecksWaits()
         sessions.recoverAfterRestart()
         webSessions.purgeExpired()
+        confirmations.recoverAfterRestart()
         mcpTokens.purgeRevokedBefore(clock.instant().minus(java.time.Duration.ofDays(30)))
     }
 

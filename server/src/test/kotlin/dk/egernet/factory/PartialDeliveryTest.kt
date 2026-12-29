@@ -275,13 +275,16 @@ class PartialDeliveryTest {
         assertTrue("closeIssue" in approve["inputSchema"]!!.jsonObject["properties"]!!.jsonObject.keys)
         val call = """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_approve_run","arguments":{"runId":"${b.id}","closeIssue":false}}}"""
         val answer = runBlocking { s.mcp.handle(token, call).second!! }
-        assertTrue(answer.contains("Run ${b.id}: merged — issue #2 stays open (partial delivery)"), answer)
+        assertTrue(answer.contains("Not done yet"), answer)
+        fun confirm() = runBlocking { s.confirmations.confirm(alice, java.util.UUID.fromString(s.confirmations.list(alice).first().id)) }
+        assertEquals("Run ${b.id}: merged — issue #2 stays open (partial delivery)", confirm().result)
         assertTrue(gh.actions.none { it == "close demo-app#2" })
 
         // Without a choice: unchanged, the issue is closed.
         val c = finished(start(issue = 3))
         val plain = """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_approve_run","arguments":{"runId":"${c.id}"}}}"""
-        assertTrue(runBlocking { s.mcp.handle(token, plain).second!! }.contains("Run ${c.id}: merged"))
+        assertTrue(runBlocking { s.mcp.handle(token, plain).second!! }.contains("Not done yet"))
+        assertEquals("Run ${c.id}: merged", confirm().result)
         assertTrue(gh.actions.contains("close demo-app#3"))
     }
 

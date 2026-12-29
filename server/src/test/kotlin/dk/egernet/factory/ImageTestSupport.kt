@@ -70,6 +70,24 @@ object Mcp {
         return Answer(r["isError"]?.jsonPrimitive?.booleanOrNull == true, r["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
     }
 
+    /**
+     * The outcome of a request ([asked], a tool's answer) once [user] confirmed it in the web UI (docs/ARCHITECTURE.md §7
+     * "Confirmations"); a refusal is returned as it is.
+     */
+    fun confirmed(w: TestWorld, asked: Answer, user: String = "alice"): Answer {
+        if (asked.isError) return asked
+        val id = java.util.UUID.fromString(asked.text.substringAfter("Confirmation id: ").take(36))
+        val owner = w.services.users.byUsername(user)!!
+        return runBlocking {
+            var c = w.services.confirmations.confirm(owner, id)
+            while (c.status == ConfirmationStatus.RUNNING) {
+                kotlinx.coroutines.delay(10)
+                c = w.services.confirmations.list(owner).single { it.id == id.toString() }
+            }
+            Answer(c.status != ConfirmationStatus.DONE, c.result.orEmpty())
+        }
+    }
+
     fun generate(w: TestWorld, token: String, args: JsonObject = buildJsonObject { put("prompt", "A squirrel icon"); put("purpose", "app icon") }) =
         call(w, token, "factory_generate_image", args)
 
