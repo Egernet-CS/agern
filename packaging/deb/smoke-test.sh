@@ -13,11 +13,10 @@
 # throwaway key as its trusted release key. The many ways a release can be wrong are in
 # scripts/signed-release-test.sh; this is the real dpkg and apt.
 #
-# Sandboxes: only what the package scripts do without systemd and Podman — files, 'agern sandbox
-# enable' without Podman (exact install hint, nothing changed), the subordinate id allocation
-# (the real function, against other users' ranges and uids), the settings surviving upgrades,
-# 'agern sandbox disable', purge. Rootless Podman itself needs a real systemd host:
-# packaging/deb/sandbox-host-test.sh (CI runs it on an Ubuntu 24.04 VM).
+# Runner: only what the package scripts do without systemd: files, the agern-runner user and its subordinate ids (against
+# other users' ranges and accounts), an old installation's sandbox settings and units, 'agern sandbox enable' refusing
+# with nothing changed, purge. Containers need a real systemd host: packaging/deb/runner-host-test.sh (CI runs it on an
+# Ubuntu 24.04 VM).
 #
 # --server also starts the server against a native PostgreSQL (without systemd: 'agern run' as
 # the agern user), checks /api/health and /api/internal/activity, and drives the automatic
@@ -156,14 +155,16 @@ eq "/usr/share/agern" "root:root 755" "$(stat_of /usr/share/agern)"
 check "agern.service at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern.service
 check "agern-upgrade.timer at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.timer
 check "agern-upgrade.path at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.path
-for u in agern-sandbox.socket agern-sandbox.service agern-sandbox-prune.service agern-sandbox-prune.timer; do
+for u in agern-runner.socket agern-runner.service agern-agent-image.service agern-runner-prune.service agern-runner-prune.timer; do
     check "$u at /usr/lib/systemd/system" test -f "/usr/lib/systemd/system/$u"
 done
-eq "/usr/lib/agern/sandbox-service" "root:root 755" "$(stat_of /usr/lib/agern/sandbox-service)"
-eq "/usr/share/agern/podman/containers.conf" "root:root 644" "$(stat_of /usr/share/agern/podman/containers.conf)"
-eq "/usr/share/agern/podman/storage.conf" "root:root 644" "$(stat_of /usr/share/agern/podman/storage.conf)"
-check "no sandbox unit enabled by the install" test ! -e /etc/systemd/system/sockets.target.wants/agern-sandbox.socket
-eq "/etc/agern" "root:root 755" "$(stat_of /etc/agern)"
+for f in runner-setup runner-start runner-firewall; do eq "/usr/lib/agern/$f" "root:root 755" "$(stat_of "/usr/lib/agern/$f")"; done
+for f in runner/containers.conf runner/storage.conf agent-image/Containerfile; do eq "/usr/share/agern/$f" "root:root 644" "$(stat_of "/usr/share/agern/$f")"; done
+check "agern-runner.socket enabled by the install" test -e /etc/systemd/system/sockets.target.wants/agern-runner.socket
+check "no prune timer enabled by the install" test ! -e /etc/systemd/system/timers.target.wants/agern-runner-prune.timer
+eq "/etc/agern (agern-runner cannot look in)" "root:agern 750" "$(stat_of /etc/agern)"
+eq "/etc/agern/runner.env" "root:root 640" "$(stat_of /etc/agern/runner.env)"
+eq "/var/lib/agern-runner" "agern-runner:agern-runner 700" "$(stat_of /var/lib/agern-runner)"
 eq "/etc/agern/agern.env" "root:agern 640" "$(stat_of /etc/agern/agern.env)"
 eq "/var/lib/agern" "agern:agern 750" "$(stat_of /var/lib/agern)"
 eq "/var/cache/agern" "root:root 755" "$(stat_of /var/cache/agern)"
@@ -178,6 +179,17 @@ eq "agern home" /var/lib/agern "$home"
 case $shell in */nologin) pass "agern shell $shell" ;; *) fail "agern shell $shell" ;; esac
 eq "agern groups (not shadow, no sudo)" agern "$(id -nG agern)"
 KEY_BEFORE=$(grep '^FACTORY_MASTER_KEY=' /etc/agern/agern.env)
+IFS=: read -r _ _ uid _ _ home shell < <(getent passwd agern-runner)
+check "agern-runner is a system user (uid $uid < 1000)" test "$uid" -lt 1000
+eq "agern-runner home" /var/lib/agern-runner "$home"
+case $shell in */nologin) pass "agern-runner shell $shell" ;; *) fail "agern-runner shell $shell" ;; esac
+eq "agern-runner groups" agern-runner "$(id -nG agern-runner)"
+check "agern-runner cannot read the server's settings" bash -c '! runuser -u agern-runner -- cat /etc/agern/agern.env'
+check "agern-runner cannot read the server's data" bash -c '! runuser -u agern-runner -- ls /var/lib/agern'
+check "agern cannot read the runner's data" bash -c '! runuser -u agern -- ls /var/lib/agern-runner'
+check "agern has no subordinate ids" bash -c '! grep -q "^agern:" /etc/subuid /etc/subgid'
+eq "subuid range of agern-runner" "agern-runner:2000000000:67108864" "$(grep '^agern-runner:' /etc/subuid)"
+eq "subgid range of agern-runner" "agern-runner:2000000000:67108864" "$(grep '^agern-runner:' /etc/subgid)"
 
 section "agern version / doctor"
 out=$(agern version 2>&1) && pass "agern version (root)" || fail "agern version (root)"
@@ -194,20 +206,9 @@ printf '%s' "$doc" | grep -q 'Agern doctor (deb install' && pass "doctor detects
 printf '%s' "$doc" | grep -q 'ok    owner root:agern, mode 640' && pass "doctor: env file permissions ok" || fail "doctor: env file permissions"
 printf '%s' "$doc" | grep -q 'ok    FACTORY_MASTER_KEY is 32 bytes' && pass "doctor: master key read" || fail "doctor: master key read"
 printf '%s' "$doc" | grep -q 'ok    agern is in group(s): agern$' && pass "doctor: agern only in its own group" || fail "doctor: agern groups"
-printf '%s' "$doc" | grep -q 'FAIL  claude not found.*claude.ai/install.sh' && pass "doctor: claude missing, with install hint" || fail "doctor: claude hint"
-printf '%s' "$doc" | grep -q 'FAIL  gh not found.*apt install gh' && pass "doctor: gh missing, with install hint" || fail "doctor: gh hint"
+printf '%s' "$doc" | grep -q 'ok    agern-runner has its subordinate ids' && pass "doctor: subordinate ids" || fail "doctor: subordinate ids"
+printf '%s' "$doc" | grep -q 'FAIL  systemd is not running: agents cannot start' && pass "doctor: no agents without systemd" || fail "doctor: no systemd"
 printf '%s' "$doc" | grep -q 'FAIL  FACTORY_GITHUB_ORG is not set' && pass "doctor: org not set" || fail "doctor: org not set"
-printf '%s' "$doc" | grep -q "ok    sandboxes off ('sudo agern sandbox enable' turns them on)" && pass "doctor: sandboxes off, one line" || fail "doctor: sandboxes off"
-# chromium is a Recommends: Debian installs the browser, Ubuntu the chromium-browser launcher for the snap.
-browser=$(command -v chromium chromium-browser google-chrome google-chrome-stable 2>/dev/null | head -n 1 || true)
-if [ -n "$browser" ] && grep -qs '/snap/' "$browser"; then
-    printf '%s' "$doc" | grep -q "warn  $browser is Ubuntu's launcher for the chromium snap" && pass "doctor: snap launcher $browser flagged" || fail "doctor: snap launcher not flagged"
-elif [ -n "$browser" ]; then
-    printf '%s' "$doc" | grep -q "ok    headless browser for the UI reviewers: $browser" && pass "doctor: headless browser $browser (Recommends) found" || fail "doctor: headless browser $browser not found"
-else
-    printf '%s' "$doc" | grep -q 'warn  no headless browser (chromium, .*apt install chromium fonts-noto-core' && pass "doctor: no headless browser, with install hint" || fail "doctor: headless browser hint"
-fi
-
 sed -i 's/^AGERN_UPGRADE_CHANNEL=stable$/AGERN_UPGRADE_CHANNEL=main/' /etc/agern/agern.env
 # Captured, not piped into 'grep -q': grep exits at the first match and, with pipefail, the SIGPIPE
 # agern then gets on its next line (the server and journal lines come after the channel) fails the check.
@@ -217,71 +218,44 @@ nobody_out=$(runuser -u nobody -- agern auto-upgrade status 2>&1 || true)
 printf '%s' "$nobody_out" | grep -q '^channel: *unknown (cannot read' && pass "auto-upgrade status without root says it cannot read the channel" || fail "auto-upgrade status without root: $nobody_out"
 sed -i 's/^AGERN_UPGRADE_CHANNEL=main$/AGERN_UPGRADE_CHANNEL=stable/' /etc/agern/agern.env
 
-section "sandboxes: package scripts without systemd and Podman"
+section "the runner: package scripts without systemd"
 out=$(agern sandbox status 2>&1) || true
-printf '%s\n' "$out"
 printf '%s' "$out" | grep -q '^sandboxes: *off$' && pass "sandbox status (root): off" || fail "sandbox status: $out"
 out=$(runuser -u nobody -- agern sandbox status 2>&1) || true
-printf '%s' "$out" | grep -q '^sandboxes: *unknown (cannot read' && pass "sandbox status without root says it cannot read the setting" || fail "sandbox status as nobody: $out"
-printf '%s' "$out" | grep -q '^containers: *unknown (only root and agern' && pass "sandbox status without root says it cannot query Podman" || fail "sandbox status as nobody (containers): $out"
-command -v podman >/dev/null 2>&1 && fail "podman is installed in the test image (the hint test needs it absent)"
+printf '%s' "$out" | grep -q '^sandboxes: *unknown' && pass "sandbox status without root says it cannot read the setting" || fail "sandbox status as nobody: $out"
 ENV_SUM=$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)
-SUBID_SUM=$(cat /etc/subuid /etc/subgid 2>/dev/null | sha256sum | cut -d' ' -f1)
 set +e
 out=$(agern sandbox enable 2>&1)
 rc=$?
 set -e
-printf '%s\n' "$out"
-[ "$rc" != 0 ] && pass "sandbox enable without Podman fails" || fail "sandbox enable without Podman (rc $rc)"
-printf '%s' "$out" | grep -qx '  sudo apt install podman uidmap netavark aardvark-dns crun slirp4netns' && pass "sandbox enable names the exact packages to install" || fail "sandbox enable install hint"
-printf '%s' "$out" | grep -q 'nothing was changed' && pass "sandbox enable says nothing was changed" || fail "sandbox enable: nothing changed message"
+[ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'need systemd' && pass "sandbox enable without systemd refuses" || fail "sandbox enable without systemd (rc $rc): $out"
 eq "agern.env unchanged by the failed enable" "$ENV_SUM" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
-eq "subordinate ids unchanged by the failed enable" "$SUBID_SUM" "$(cat /etc/subuid /etc/subgid 2>/dev/null | sha256sum | cut -d' ' -f1)"
-check "socket not enabled by the failed enable" test ! -e /etc/systemd/system/sockets.target.wants/agern-sandbox.socket
 out=$(runuser -u nobody -- agern sandbox enable 2>&1) || true
 printf '%s' "$out" | grep -q 'needs root' && pass "sandbox enable without root refused" || fail "sandbox enable as nobody: $out"
+out=$(agern agent-image status 2>&1) || true
+printf '%s' "$out" | grep -q '^agent image: *none' && pass "agent-image status: none yet" || fail "agent-image status: $out"
+out=$(runuser -u agern -- env FACTORY_DEV_HOST_AGENTS=true agern run 2>&1) || true
+printf '%s' "$out" | grep -q 'FACTORY_DEV_HOST_AGENTS' && pass "host agents are refused by the package" || fail "FACTORY_DEV_HOST_AGENTS with the package: $(printf '%s' "$out" | tail -n 3)"
 
-# The allocation of subordinate ids: the real functions from packaging/agern, against other users'
-# ranges in /etc/subuid and /etc/subgid and a real uid inside a free-looking block.
-eval "$(sed -n -e '/^subid_range() {/,/^}/p' -e '/^subid_free() {/,/^}/p' -e '/^sandbox_ensure_subids() {/,/^}/p' "$SRC_DIR/packaging/agern")"
-# shellcheck disable=SC2034 # used by the functions taken from packaging/agern
-AGERN_USER=agern SANDBOX_SUBID_COUNT=65536 SUBIDS_CHANGED=0
-# shellcheck disable=SC2317,SC2329 # called by those functions (taken in with eval above)
-info() { printf 'agern: %s\n' "$*"; }
-# shellcheck disable=SC2317,SC2329
-die() { printf 'agern: error: %s\n' "$*" >&2; return 1; }
-printf 'alice:100000:65536\nbob:165536:65536\ncarol:300000:1000\n' >/etc/subuid
-printf 'alice:100000:65536\ndave:231072:65536\n' >/etc/subgid
-useradd --uid 362144 --no-create-home bigid
-sandbox_ensure_subids
-eq "subuid range avoids other ranges and uid 362144" "agern:427680:65536" "$(grep '^agern:' /etc/subuid)"
-eq "subgid range is the same block" "agern:427680:65536" "$(grep '^agern:' /etc/subgid)"
-eq "SUBIDS_CHANGED after allocating" 1 "$SUBIDS_CHANGED"
+# The allocation of subordinate ids, against other users' ranges and a real uid inside the first block.
+printf 'alice:100000:65536\nbob:2000000000:65536\n' >/etc/subuid
+printf 'alice:100000:65536\ndave:2000100000:65536\n' >/etc/subgid
+useradd --uid 2000200000 --no-create-home --no-log-init bigid
+/usr/lib/agern/runner-setup
+R1=$(sed -n 's/^agern-runner://p' /etc/subuid)
+eq "subuid and subgid ranges are the same block" "$R1" "$(sed -n 's/^agern-runner://p' /etc/subgid)"
+check "the block lies after the other ranges and the account ($R1)" test "${R1%%:*}" -gt 2000200000
 SUBID_SUM=$(cat /etc/subuid /etc/subgid | sha256sum | cut -d' ' -f1)
-SUBIDS_CHANGED=0
-sandbox_ensure_subids
+/usr/lib/agern/runner-setup
 eq "allocation again: nothing changes" "$SUBID_SUM" "$(cat /etc/subuid /etc/subgid | sha256sum | cut -d' ' -f1)"
-eq "SUBIDS_CHANGED when kept" 0 "$SUBIDS_CHANGED"
-sed -i '/^agern:/d' /etc/subgid
-sandbox_ensure_subids
-eq "only the missing subgid range is added, clear of all ranges" "agern:493216:65536" "$(grep '^agern:' /etc/subgid)"
-eq "subuid range kept" "agern:427680:65536" "$(grep '^agern:' /etc/subuid)"
-eq "other users' ranges untouched" "alice:100000:65536 bob:165536:65536 carol:300000:1000" "$(grep -v '^agern:' /etc/subuid | tr '\n' ' ' | sed 's/ $//')"
 userdel bigid
-unset -f info die
 
-# An installation with sandboxes on (as 'agern sandbox enable' leaves agern.env): doctor's checks,
-# then the settings must survive the upgrades below.
+# An installation from before the runner, with sandboxes on: what the next upgrade makes of it.
 printf 'FACTORY_SANDBOX=podman\nFACTORY_SANDBOX_PODMAN_URL=unix:///run/agern-podman/podman.sock\nFACTORY_SANDBOX_CGROUP_PARENT=/system.slice/agern-sandbox.service/containers\n' >>/etc/agern/agern.env
-set +e
-doc=$(agern doctor 2>&1)
-set -e
-printf '%s\n' "$doc" | sed -n '/^sandboxes$/,/^service$/p'
-printf '%s' "$doc" | grep -q 'FAIL  packages for rootless Podman missing: podman uidmap netavark aardvark-dns crun slirp4netns (sudo apt install' && pass "doctor (sandboxes on): missing packages with the install command" || fail "doctor: sandbox packages"
-printf '%s' "$doc" | grep -q 'ok    subordinate ids of agern: uids 427680+65536, gids 493216+65536' && pass "doctor: subordinate ids" || fail "doctor: subordinate ids"
-printf '%s' "$doc" | grep -q 'ok    FACTORY_SANDBOX_PODMAN_URL=unix:///run/agern-podman/podman.sock' && pass "doctor: podman url" || fail "doctor: podman url"
-printf '%s' "$doc" | grep -q 'FAIL  systemd is not running: the sandbox service cannot run here' && pass "doctor: no systemd for the sandbox service" || fail "doctor: sandbox without systemd"
-printf '%s' "$doc" | grep -Eq '(ok|warn|FAIL) .*(GB|MB) free for images and caches' && pass "doctor: free disk space" || fail "doctor: free disk space"
+printf 'agern:300000:65536\n' | tee -a /etc/subuid >>/etc/subgid
+runuser -u agern -- mkdir -p /var/lib/agern/workspaces/alice /var/lib/agern/containers
+mkdir -p /etc/systemd/system/sockets.target.wants
+ln -sfn /usr/lib/systemd/system/agern-sandbox.socket /etc/systemd/system/sockets.target.wants/agern-sandbox.socket
 
 section "configuration survives an upgrade (agern upgrade --file --allow-unsigned)"
 sed -i 's/^FACTORY_GITHUB_ORG=$/FACTORY_GITHUB_ORG=smoke-test-org/' /etc/agern/agern.env
@@ -321,6 +295,11 @@ refused "a release signed by an unknown key is refused" "no trusted release key\
 refused "the timer's run refuses it too" "no trusted release key\|not signed by a trusted release key" agern auto-upgrade run
 refused "a package without a signature is refused" "has no signature" agern upgrade --file "$WORK/b.deb"
 if agern upgrade --file "$WORK/b.deb" --allow-unsigned >"$WORK/up1.log" 2>&1; then pass "agern upgrade --file b.deb --allow-unsigned"; else fail "agern upgrade --file b.deb --allow-unsigned"; cat "$WORK/up1.log"; fi
+check "the upgrade took the server's subordinate ids" bash -c '! grep -q "^agern:" /etc/subuid /etc/subgid'
+eq "and left the others" "$SUBID_SUM" "$(cat /etc/subuid /etc/subgid | sha256sum | cut -d' ' -f1)"
+check "the old sandbox unit is no longer enabled" test ! -L /etc/systemd/system/sockets.target.wants/agern-sandbox.socket
+check "the old work trees are kept" test -d /var/lib/agern/workspaces/alice
+grep -q 'no longer used' "$WORK/up1.log" && pass "and the upgrade says that nothing uses them" || fail "note about the old work trees"
 grep -q 'INSTALLING AN UNSIGNED PACKAGE' "$WORK/up1.log" && pass "with a loud warning" || { fail "unsigned warning"; cat "$WORK/up1.log"; }
 eq "now $B_SEMVER" "$(semver_to_deb "$B_SEMVER")" "$(dpkg-query -W -f='${Version}' agern)"
 eq "env file unchanged" "$SUM_BEFORE" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
@@ -375,23 +354,12 @@ wait "$HEALTH_PID" 2>/dev/null || true
 
 section "sandboxes: settings kept by the upgrades, then 'agern sandbox disable'"
 check "FACTORY_SANDBOX=podman kept" grep -qx 'FACTORY_SANDBOX=podman' /etc/agern/agern.env
-eq "subuid range kept by the upgrades" "agern:427680:65536" "$(grep '^agern:' /etc/subuid)"
-eq "subgid range kept by the upgrades" "agern:493216:65536" "$(grep '^agern:' /etc/subgid)"
+eq "subordinate ids kept by the upgrades" "$SUBID_SUM" "$(cat /etc/subuid /etc/subgid | sha256sum | cut -d' ' -f1)"
 if out=$(agern sandbox disable 2>&1); then pass "agern sandbox disable"; else fail "agern sandbox disable"; fi
 printf '%s\n' "$out"
 check "FACTORY_SANDBOX=off" grep -qx 'FACTORY_SANDBOX=off' /etc/agern/agern.env
-check "FACTORY_SANDBOX_PODMAN_URL removed" bash -c '! grep -q "^FACTORY_SANDBOX_PODMAN_URL=" /etc/agern/agern.env'
-check "FACTORY_SANDBOX_CGROUP_PARENT removed" bash -c '! grep -q "^FACTORY_SANDBOX_CGROUP_PARENT=" /etc/agern/agern.env'
-check "the commented example lines are kept" grep -q '^# FACTORY_SANDBOX_PODMAN_URL=' /etc/agern/agern.env
 eq "env file permissions after disable" "root:agern 640" "$(stat_of /etc/agern/agern.env)"
 eq "master key unchanged by disable" "$KEY_BEFORE" "$(grep '^FACTORY_MASTER_KEY=' /etc/agern/agern.env)"
-printf '%s' "$out" | grep -q 'systemd is not running here' && pass "disable says there are no units to stop here" || fail "disable without systemd message"
-printf '%s' "$out" | grep -q 'kept: images and' && pass "disable says what it kept" || fail "disable: kept message"
-set +e
-doc=$(agern doctor 2>&1)
-set -e
-printf '%s' "$doc" | grep -q "ok    sandboxes off" && pass "doctor after disable: off" || fail "doctor after disable"
-
 if [ "$SERVER" = 1 ]; then
     section "server against native PostgreSQL (no systemd: agern run as agern)"
     pgver=$(find /usr/lib/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -n 1)
@@ -436,7 +404,7 @@ if [ "$SERVER" = 1 ]; then
     set +e
     doc=$(agern doctor 2>&1)
     set -e
-    printf '%s\n' "$doc" | sed -n '/postgresql/,/agent tools/p;/^service/,$p'
+    printf '%s\n' "$doc" | sed -n '/postgresql/,/^agents/p;/^service/,$p'
     printf '%s' "$doc" | grep -q "ok    logged in to database 'factory' as 'factory'" && pass "doctor: database login ok" || fail "doctor: database login"
     printf '%s' "$doc" | grep -q 'ok    activity: idle' && pass "doctor: activity idle" || fail "doctor: activity"
 
@@ -492,20 +460,21 @@ apt-get install -y -q "$WORK/a.deb" >/dev/null 2>&1 && pass "reinstall" || fail 
 eq "master key kept" "$KEY_BEFORE" "$(grep '^FACTORY_MASTER_KEY=' /etc/agern/agern.env)"
 
 section "purge"
-# Sandbox storage as rootless Podman leaves it: owned by agern, with files of its subordinate ids.
-runuser -u agern -- mkdir -p -m 0700 /var/lib/agern/containers/storage/overlay
-runuser -u agern -- touch /var/lib/agern/containers/storage/overlay/layer-file
-chown 427680:427680 /var/lib/agern/containers/storage/overlay/layer-file
+# As rootless Podman leaves it: files of the subordinate ids. The container storage of versions before the runner goes too.
+runuser -u agern-runner -- mkdir -p /var/lib/agern-runner/works
+install -o 2100000000 -g 2100000000 -m 0600 /dev/null /var/lib/agern-runner/works/file
+install -o 300000 -g 300000 -m 0600 /dev/null /var/lib/agern/containers/file
 runuser -u agern -- touch /var/lib/agern/keep-me
 apt-get purge -y -q agern >"$WORK/purge.log" 2>&1 && pass "apt-get purge agern" || { fail "apt-get purge agern"; cat "$WORK/purge.log"; }
 grep '^agern:\|^  - ' "$WORK/purge.log" || true
-grep -q 'removing the sandbox container storage /var/lib/agern/containers' "$WORK/purge.log" && pass "purge says it removes the sandbox storage" || fail "purge: sandbox storage message"
-check "sandbox storage removed" test ! -e /var/lib/agern/containers
+grep -q 'removing /var/lib/agern-runner' "$WORK/purge.log" && pass "purge says it removes the runner's data" || fail "purge: message"
+check "the runner's data removed" test ! -e /var/lib/agern-runner
+check "old container storage removed" test ! -e /var/lib/agern/containers
 check "the rest of the data directory is kept" test -e /var/lib/agern/keep-me
-check "subuid range of agern removed with the user" bash -c '! grep -q "^agern:" /etc/subuid'
-check "subgid range of agern removed with the user" bash -c '! grep -q "^agern:" /etc/subgid'
+check "agern-runner removed" bash -c '! getent passwd agern-runner && ! getent group agern-runner'
+check "subordinate ids removed with it" bash -c '! grep -q "^agern" /etc/subuid /etc/subgid'
 check "other users' ranges kept" grep -q '^alice:100000:65536$' /etc/subuid
-for u in agern-sandbox.socket agern-sandbox.service agern-sandbox-prune.timer; do
+for u in agern-runner.socket agern-runner.service agern-agent-image.service; do
     check "$u removed" test ! -e "/usr/lib/systemd/system/$u"
 done
 check "configuration removed" test ! -e /etc/agern/agern.env

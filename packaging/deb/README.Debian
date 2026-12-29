@@ -6,7 +6,9 @@ Files
   /usr/share/agern/agern.jar       the server, with the web frontend embedded
   /etc/agern/agern.env             configuration (root:agern 0640), created on first install with
                                    a fresh FACTORY_MASTER_KEY and never overwritten by upgrades
-  /var/lib/agern                   data: git workspaces, per-user homes (home of the 'agern' user)
+  /etc/agern/runner.env            limits of the agents' containers (no secrets)
+  /var/lib/agern                   the server's data (home of the 'agern' user)
+  /var/lib/agern-runner            work trees, agents' homes, images and containers (user 'agern-runner')
   /usr/share/agern/release-signers the public keys releases must be signed with ('agern doctor' shows
                                    their fingerprints); without a key every upgrade is refused
   /var/cache/agern                 current.deb / previous.deb kept for 'agern rollback' (root)
@@ -15,22 +17,22 @@ Files
   agern-upgrade.path               with them: installs between two issues of a building release
                                    as soon as the server asks (touches /var/lib/agern/upgrade-request;
                                    at most 3 runs per 10 minutes, re-armed by the next timer run)
-  agern-sandbox.socket/.service    rootless Podman for build/test sandboxes, as the 'agern' user;
-                                   off by default ('agern sandbox enable', which names the packages
-                                   to install); storage in /var/lib/agern/containers
-  agern-sandbox-prune.timer        daily removal of unused sandbox images (on with sandboxes)
+  agern-runner.socket/.service     runs agents and sandboxes in rootless Podman containers, as the
+                                   'agern-runner' user, who cannot read the server's files
+  agern-agent-image.service        builds the image agents run in after an install or upgrade
+                                   ('agern agent-image build')
+  agern-runner-prune.timer         daily removal of unused images (on with 'agern sandbox enable')
   logs                             journald: 'agern logs' or 'journalctl -u agern'
 
 First steps
   sudo apt install postgresql && sudo agern setup-db
-  sudo apt install chromium fonts-noto-core   # recommended: the UI reviewers' headless browser
   sudoedit /etc/agern/agern.env    # FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL, FACTORY_ADMINS, FACTORY_AUTH
   sudo agern doctor && sudo agern start
 
 Removing
   apt remove agern   keeps configuration, data, the 'agern' user and the database
-  apt purge agern    also removes /etc/agern/agern.env (a copy goes to /var/backups), the
-                     package cache, the sandbox storage /var/lib/agern/containers and the
-                     'agern' user; the rest of /var/lib/agern and the database stay
+  apt purge agern    also removes /etc/agern (a copy of agern.env goes to /var/backups), the package
+                     cache, /var/lib/agern-runner with every work tree (commits that were not
+                     pushed are lost) and both users; /var/lib/agern and the database stay
 
 Full guide: https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
