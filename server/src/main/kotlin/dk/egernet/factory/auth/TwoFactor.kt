@@ -116,6 +116,7 @@ class TwoFactorService(
     fun reset(admin: UserRecord, target: UserRecord, from: AuditFrom) {
         users.resetTotp(target.id)
         store.deleteRecoveryCodes(target.id)
+        throttle.forgetSecondFactors("device:${target.id}:")
         store.audit(target.id, target.username, "totp_reset", "by ${admin.username}", from.remote, from.session)
     }
 }

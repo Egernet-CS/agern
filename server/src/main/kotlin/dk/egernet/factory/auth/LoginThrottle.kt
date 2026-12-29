@@ -99,6 +99,9 @@ class LoginThrottle(
     /** Starts checking a second factor for [bucket] (a known browser or a web session), or refuses it; locks for [maxLock] at once. */
     fun beginSecondFactor(bucket: String): Attempt = begin(listOf("second:$bucket" to userMaxFailures), maxLock)
 
+    /** Ends the locks of every bucket that starts with [prefix]. */
+    fun forgetSecondFactors(prefix: String): Unit = synchronized(counters) { counters.keys.removeIf { it.startsWith("second:$prefix") } }
+
     private fun begin(keys: List<Pair<String, Int>>, lock: Duration = firstLock): Attempt = synchronized(counters) {
         val now = clock()
         if (counters.size > 100_000) counters.keys.toList().forEach { fresh(it, now) }

@@ -511,7 +511,7 @@ private fun Route.authRoutes(s: Services) {
     post("/auth/totp") {
         val user = call.requirePending(s, "totp")
         val req = call.receive<CodeReq>()
-        val bucket = call.knownDevice(s, user.id)?.let { "device:$it" }
+        val bucket = call.knownDevice(s, user.id)?.let { "device:${user.id}:$it" }
         withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), bucket) }
         call.newSession(s, user, WebSessions.FULL, secondFactor = true)
         call.respond(LoginStepDto(next = "done", user = s.users.byId(user.id)!!.toDto()))

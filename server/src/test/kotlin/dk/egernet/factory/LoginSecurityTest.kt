@@ -301,6 +301,21 @@ class WebSessionTest {
     }
 
     @Test
+    fun `an admin's reset also ends the lock of a browser that signed in before`() = testApplication {
+        application { agernModule(s) }
+        val c = browser(); c.enrol()
+        c.send("/api/auth/logout")
+        c.send("/api/auth/login", ALICE)
+        repeat(5) { c.send("/api/auth/totp", """{"code":"000000"}""") }
+        assertEquals("locked", c.send("/api/auth/totp", """{"code":"000000"}""").code())
+        assertNull(s.users.byUsername("alice")!!.totpLockedUntil, "elsewhere the account can be used")
+        s.twoFactor.reset(world.user("root", admin = true), s.users.byUsername("alice")!!, dk.egernet.factory.auth.AuditFrom("192.0.2.1"))
+        val (_, codes) = c.enrol()
+        c.send("/api/auth/logout")
+        c.login(codes[0])
+    }
+
+    @Test
     fun `a new authenticator app replaces the old one and ends the other sessions`() = testApplication {
         application { agernModule(s) }
         val c = browser(); val (oldKey, codes) = c.enrol()
