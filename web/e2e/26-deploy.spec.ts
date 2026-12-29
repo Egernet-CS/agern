@@ -151,6 +151,29 @@ test('a chat agent deploys through the tools; the transcript shows the command a
   await expect(block).toContainText('deploy@kiosk.example.net:22');
 });
 
+test('a request shows hidden characters, every line and the end of a long command', async ({ page }) => {
+  await login(page, 'alice');
+  const command = `echo ok\u202e\u200b\n${'# padding\n'.repeat(300)}echo first${' '.repeat(3000)}; echo last`;
+  const request = {
+    id: '00000000-0000-4000-8000-000000000001', kind: 'deploy_exec', repo: 'demo-app', title: 'Run a command on ki\u2066osk', source: 'chat', status: 'pending',
+    details: [{ label: 'Command', value: command, code: true }, { label: 'To', value: '/opt/\u00a0a' }],
+    createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  };
+  await page.route('**/api/confirmations', (r) => r.fulfill({ json: [request] }));
+  await page.goto(`${BASE()}/confirmations`);
+  await expect(page.getByRole('heading', { name: 'Run a command on kiU+2066osk' })).toBeVisible();
+  await expect(page.locator('.notice', { hasText: 'Hidden characters' })).toContainText('4 characters here are');
+  await expect(page.locator('.hidden-char').filter({ hasText: /^U\+(202E|200B|2066|00A0)$/ })).toHaveCount(4);
+  await expect(page.getByText('302 lines, 6,031 characters, shown in full')).toBeVisible();
+  const code = page.locator('.confirmation-code');
+  await expect(code.locator('.code-line')).toHaveCount(302);
+  // Nothing is scrolled away or cut, in either direction, and the end is on the page before the buttons.
+  expect(await code.evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.scrollWidth <= e.clientWidth + 1)).toBe(true);
+  await expect(code.locator('.code-line').last()).toContainText('; echo last');
+  await page.screenshot({ path: test.info().outputPath('hidden.png') });
+  await page.unroute('**/api/confirmations');
+});
+
 test('a changed file shows the diff, and the tools refuse until it is approved again', async ({ page }) => {
   deployFile(v2);
   await login(page, 'alice');

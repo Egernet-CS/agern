@@ -4323,6 +4323,12 @@ holds for chat agents and personal tokens. `/factory` commands typed by the pers
 - **Deciding.** The owner sees requests at `/confirmations` and as a banner on every page. `POST
   /api/confirmations/{id}/confirm` and `…/decline` need a web session; a request with an `Authorization` header is
   refused with 401, so no agent or MCP credential can decide.
+- **What is read is what is done.** Titles, commands, paths and issue text come from agents or outsiders. A deploy
+  command or file path with a control, format (bidi, zero-width), filler or unusual space character is refused when it
+  is asked for; a command may contain newlines and tabs, a destination only plain ASCII (`security/HiddenText.kt`).
+  Everywhere else on the page, and in what approving a run or release covers, such characters are written out as `U+…`
+  with a warning (`web/src/lib/hiddenText.ts`). Commands and issue text are shown in full with line numbers and their
+  size; a shortened title or list says how much is missing. Look-alike letters of other scripts are not detected.
 - **Once.** `pending` becomes `running` in one conditional update, then `done`, `failed` or `lapsed`. A request expires
   after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
   `too_many_confirmations`).

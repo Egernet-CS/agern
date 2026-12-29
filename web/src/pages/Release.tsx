@@ -463,7 +463,7 @@ export function ReleasePage() {
       {multi && started && !ready && <ReleaseReposSection release={release} />}
 
       {ready && !release.approval && headReviewLine(release.headReview) && (
-        <ProtectedFiles line={`${headReviewLine(release.headReview)} Look at the release pull request before you approve it.`} paths={release.headReview?.protectedPaths ?? []} />
+        <ProtectedFiles line={`${headReviewLine(release.headReview)} Look at the release pull request before you approve it.`} paths={release.headReview?.protectedPaths ?? []} count={release.headReview?.protectedCount} />
       )}
       {ready && (
         <ReleasePullSection

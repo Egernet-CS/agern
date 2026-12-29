@@ -4,6 +4,8 @@ import dk.egernet.factory.db.RunRecord
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.deploy.DeployDefinitions
 import dk.egernet.factory.deploy.DeployManager
+import dk.egernet.factory.github.GhChangedFile
+import dk.egernet.factory.security.HiddenText
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.mcp.McpRegistry
 import dk.egernet.factory.mcp.PersonalTokenRef
@@ -199,6 +201,62 @@ class ConfirmationTest {
         confirm(only().id)
         waitFor { world.deployTransport.copies.singleOrNull() }
         assertEquals("version 2", world.deployTransport.copies.single().content.toString(Charsets.UTF_8))
+    }
+
+    /** The names of what a person could not see, as the tools must refuse it. */
+    private val invisible = listOf(
+        0x07, 0x0D, 0x1B, 0x7F, 0xA0, 0xAD, 0x61C, 0x200B, 0x200D, 0x200E, 0x200F, 0x2028, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060,
+        0x2066, 0x2067, 0x2068, 0x2069, 0x2800, 0x3164, 0xFE0F, 0xFEFF, 0xE0041,
+    )
+
+    @Test
+    fun `a deploy whose command, path or destination has invisible characters is refused when it is asked for`() {
+        ready()
+        val dir = Files.createDirectories(s.workspaces.mainDir("alice", "demo-app"))
+        for (cp in invisible) {
+            val name = "U+%04X".format(cp)
+            val c = String(Character.toChars(cp))
+            val exec = call(chatToken, "factory_deploy_exec", buildJsonObject { put("target", "kiosk"); put("command", "echo ok${c}; reboot") })
+            assertTrue(exec.isError && "$name at character 8" in exec.text, "$name: ${exec.text}")
+            val dest = call(chatToken, "factory_deploy_copy", buildJsonObject { put("target", "kiosk"); put("path", "a"); put("dest", "/opt/a$c") })
+            assertTrue(dest.isError && "dest must be" in dest.text, "$name: ${dest.text}")
+        }
+        // In a directory's name, and behind a link with an ordinary name.
+        val hidden = Files.createDirectories(dir.resolve("a\u202Eb"))
+        Files.writeString(hidden.resolve("app.bin"), "x")
+        Files.createSymbolicLink(dir.resolve("plain.bin"), hidden.resolve("app.bin"))
+        for (path in listOf("a\u202Eb/app.bin", "plain.bin")) {
+            val r = call(chatToken, "factory_deploy_copy", buildJsonObject { put("target", "kiosk"); put("path", path); put("dest", "/opt/") })
+            assertTrue(r.isError && "U+202E" in r.text, r.text)
+        }
+        assertTrue(list().isEmpty())
+        // Several lines, tabs and other scripts are fine, and a long command is kept whole.
+        val command = "if true; then\n\techo blåbær 日本 🚀\nfi\n" + "# padding\n".repeat(2000) + "echo last"
+        val ok = call(chatToken, "factory_deploy_exec", buildJsonObject { put("target", "kiosk"); put("command", command) })
+        assertFalse(ok.isError, ok.text)
+        assertEquals(command, only().details.single { it.label == "Command" }.value)
+    }
+
+    @Test
+    fun `hidden characters are written out and a cut text says so`() {
+        assertEquals("a⟨U+000A⟩.claude/x⟨U+202E⟩", HiddenText.escape("a\n.claude/x\u202E"))
+        assertEquals("⟨U+D800⟩", HiddenText.escape("\uD800"))
+        assertEquals("U+E0041 at character 3", HiddenText.find("🚀a\uDB40\uDC41"))
+        assertEquals(null, HiddenText.find("one\n\ttwo", "\n\t"))
+        assertEquals("abc", HiddenText.cut("abc", 3))
+        assertEquals("ab… (3 more characters not shown)", HiddenText.cut("abcde", 2))
+        assertEquals("a… (2 more characters not shown)", HiddenText.cut("a🚀", 2))
+    }
+
+    @Test
+    fun `a protected path cannot pass for two, or hide what it is`() {
+        val run = waiting("Paths")
+        gh.changedFiles["demo-app:${run.branch}"] = listOf(GhChangedFile(".claude/a\nREADME.md"), GhChangedFile(".agern/\u202Eab"))
+        gh.addCommit("demo-app", run.branch!!, "more files")
+        approveRun(chatToken, run.id)
+        val c = only()
+        assertEquals(".agern/⟨U+202E⟩ab\n.claude/a⟨U+000A⟩README.md", c.details.single { it.label == "Protected files" }.value)
+        assertTrue(c.warnings.any { "normally invisible" in it }, c.warnings.toString())
     }
 
     @Test

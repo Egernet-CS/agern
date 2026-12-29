@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, type Confirmation } from '../api';
 import { Empty, Loading, Notice } from '../components/ui/ui';
+import { HiddenTextNotice, VisibleCode, VisibleText } from '../components/ui/VisibleText';
 import { useAsync } from '../lib/async';
 import { confirmationSource, confirmationStatusText } from '../lib/confirmations';
 import { timeAgo } from '../lib/format';
@@ -36,12 +37,12 @@ export function ConfirmationsPage() {
             {decided.map((c) => (
               <li key={c.id} className="confirmation confirmation--decided">
                 <p>
-                  <strong>{c.title}</strong> <span className="muted">· {c.repo} · {confirmationStatusText(c.status)}</span>
+                  <strong><VisibleText text={c.title} /></strong> <span className="muted">· {c.repo} · {confirmationStatusText(c.status)}</span>
                 </p>
                 {c.result && (
                   <details>
                     <summary className="small">Outcome</summary>
-                    <pre className="confirmation-code">{c.result}</pre>
+                    <pre className="confirmation-code confirmation-code--result"><VisibleText text={c.result} multiline /></pre>
                   </details>
                 )}
               </li>
@@ -71,9 +72,9 @@ function Request({ c, onDecided }: { c: Confirmation; onDecided: () => void }) {
   const h = `confirmation-${c.id}`;
   return (
     <li className="confirmation" aria-labelledby={h}>
-      <h2 id={h}>{c.title}</h2>
+      <h2 id={h}><VisibleText text={c.title} /></h2>
       <p className="muted small">
-        {confirmationSource(c)} for <Link to={`/p/${c.repo}`}>{c.repo}</Link> · {timeAgo(c.createdAt)} · expires{' '}
+        <VisibleText text={confirmationSource(c)} /> for <Link to={`/p/${c.repo}`}>{c.repo}</Link> · {timeAgo(c.createdAt)} · expires{' '}
         {new Date(c.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
         {c.link && (
           <>
@@ -81,20 +82,23 @@ function Request({ c, onDecided }: { c: Confirmation; onDecided: () => void }) {
           </>
         )}
       </p>
+      <HiddenTextNotice
+        texts={[{ text: c.title }, { text: c.tokenName }, ...(c.warnings ?? []).map((text) => ({ text })), ...c.details.map((d) => ({ text: d.value, multiline: d.code }))]}
+      />
       {(c.warnings ?? []).map((w) => (
         <Notice key={w} tone="warn" title="Look closely">
-          <p>{w}</p>
+          <p><VisibleText text={w} /></p>
         </Notice>
       ))}
       <dl className="confirmation-details">
         {c.details.map((d, i) => (
           <div key={i}>
             <dt>{d.label}</dt>
-            <dd>{d.code ? <pre className="confirmation-code">{d.value}</pre> : d.value}</dd>
+            <dd>{d.code ? <VisibleCode text={d.value} /> : <VisibleText text={d.value} />}</dd>
           </div>
         ))}
       </dl>
-      {err && <p className="form-error" role="alert">{err}</p>}
+      {err && <p className="form-error" role="alert"><VisibleText text={err} multiline /></p>}
       <div className="confirmation-actions">
         <button type="button" className="btn btn--approve" onClick={() => void decide('confirm')} disabled={busy !== null}>
           {busy === 'confirm' ? 'Confirming…' : 'Confirm'}

@@ -14,6 +14,7 @@ import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.pipeline.Orchestrator
 import dk.egernet.factory.sandbox.SandboxAnswer
+import dk.egernet.factory.security.HiddenText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -63,27 +64,38 @@ class Confirmations(
         return ask(
             grant, owner, if (update) ConfirmationKind.UPDATE_RUN else ConfirmationKind.APPROVE_RUN, run.repo,
             ConfirmationTarget(
-                title = (if (update) "Update and merge" else "Merge") + " run of $ref: ${run.issueTitle.take(200)}",
+                title = (if (update) "Update and merge" else "Merge") + " run of $ref: ${HiddenText.cut(run.issueTitle, 200)}",
                 details = listOfNotNull(
                     ConfirmationDetailDto("Pull request", run.prUrl ?: "#${run.prNumber}"),
                     ConfirmationDetailDto("Commit", p.target.headSha, code = true),
                     ConfirmationDetailDto("Into", p.target.base, code = true),
                     issue?.let { ConfirmationDetailDto("Issue", it) },
-                    p.target.protectedPaths?.takeIf { it.isNotEmpty() }
-                        ?.let { ConfirmationDetailDto("Protected files", it.joinToString("\n"), code = true) },
-                    run.error?.let { ConfirmationDetailDto("Why it waits", it.take(2000)) },
+                    protectedDetail(p.target.protectedPaths, p.target.protectedCount),
+                    run.error?.let { ConfirmationDetailDto("Why it waits", HiddenText.cut(it, 2000), code = true) },
                 ),
                 warnings = listOfNotNull(
                     if (p.target.reviewed) null else "Agern's reviewers have not looked at this commit.",
                     if (p.target.protectedCount == 0) null else
                         "It changes ${p.target.protectedCount} protected file${if (p.target.protectedCount == 1) "" else "s"}: they decide what runs automatically or what agents are told.",
                     p.target.protectedError?.let { "$it It may change protected files." },
+                    hiddenPaths(p.target.protectedPaths),
                 ),
                 link = "/p/${run.repo}/runs/${run.id}", runId = run.id.toString(),
                 headSha = p.target.headSha, base = p.target.base, closeIssue = closeIssue.takeIf { !update },
             ),
         )
     }
+
+    /** One path per line. A path may itself contain a newline, so hidden characters are written out here already. */
+    private fun protectedDetail(paths: List<String>?, count: Int): ConfirmationDetailDto? = paths?.takeIf { it.isNotEmpty() }?.let {
+        ConfirmationDetailDto(
+            "Protected files", (it.map(HiddenText::escape) + listOfNotNull((count - it.size).takeIf { n -> n > 0 }?.let { n -> "… and $n more, not listed" })).joinToString("\n"),
+            code = true,
+        )
+    }
+
+    private fun hiddenPaths(paths: List<String>?): String? =
+        if (paths.orEmpty().any { HiddenText.find(it) != null }) "The names of protected files contain characters that are normally invisible; they are written out as ⟨U+…⟩." else null
 
     /** `factory_approve_release`: the release's merge into its target branches. */
     suspend fun requestRelease(grant: McpGrant, owner: UserRecord, releaseId: UUID): String {
@@ -100,12 +112,13 @@ class Confirmations(
                         ConfirmationDetailDto("Into", s.target.orEmpty(), code = true),
                     )
                 } + listOfNotNull(
-                    dto.headReview?.protectedPaths?.takeIf { it.isNotEmpty() }?.let { ConfirmationDetailDto("Protected files", it.joinToString("\n"), code = true) },
+                    dto.headReview?.let { protectedDetail(it.protectedPaths, it.protectedCount) },
                 ),
                 warnings = listOfNotNull(
                     dto.headReview?.error,
                     dto.headReview?.foreignCommits?.takeIf { it > 0 }?.let { "$it commit${if (it == 1) "" else "s"} on the release branch did not come from Agern's runs." },
                     dto.headReview?.protectedCount?.takeIf { it > 0 }?.let { "It changes $it protected file${if (it == 1) "" else "s"}." },
+                    hiddenPaths(dto.headReview?.protectedPaths),
                 ),
                 link = "/p/${r.repo}/releases/${r.id}", releaseId = r.id.toString(), approvalKey = r.approvalKey,
             ),
@@ -121,7 +134,7 @@ class Confirmations(
         return ask(
             grant, owner, ConfirmationKind.START_RUN, grant.repo,
             ConfirmationTarget(
-                title = "Start a run of #$number: ${i.title.take(200)}",
+                title = "Start a run of #$number: ${HiddenText.cut(i.title, 200)}",
                 details = outsideDetails(i), warnings = listOf(OUTSIDE_WARNING), link = "/p/${grant.repo}",
                 issueNumbers = listOf(number), contentSha = contentSha(listOf(i)),
             ),
@@ -138,7 +151,7 @@ class Confirmations(
         return ask(
             grant, owner, ConfirmationKind.ASSIGN_ISSUES, grant.repo,
             ConfirmationTarget(
-                title = "Put ${(issues.map { "#$it" } + pulls.map { "PR #$it" }).joinToString(", ").take(200)} into release \"${release.name}\"",
+                title = "Put ${(issues.map { "#$it" } + pulls.map { "PR #$it" }).joinToString(", ").let { HiddenText.cut(it, 200) }} into release \"${release.name}\"",
                 details = outside.flatMap { outsideDetails(it) }, warnings = listOf(OUTSIDE_WARNING), link = "/p/${grant.repo}/releases/${release.id}",
                 releaseId = release.id.toString(), issueNumbers = issues, pullNumbers = pulls, contentSha = contentSha(outside),
             ),
@@ -150,7 +163,7 @@ class Confirmations(
         factory.issues(owner, repo, numbers).filterNot { OutsideText.trusted(it.authorAssociation, it.user?.login, owner.githubLogin) }
 
     private fun outsideDetails(i: GhIssue) = listOf(
-        ConfirmationDetailDto("Issue", "#${i.number} ${i.title}".take(400)),
+        ConfirmationDetailDto("Issue", "#${i.number} ${i.title}"),
         ConfirmationDetailDto("Author", "@${i.user?.login ?: "unknown"} (${i.authorAssociation.ifEmpty { "unknown" }})"),
         ConfirmationDetailDto("Text", i.body?.trim().orEmpty().ifEmpty { "(no description)" }, code = true),
     )

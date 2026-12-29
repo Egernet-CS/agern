@@ -19,6 +19,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.notFound
 import dk.egernet.factory.sandbox.SandboxAnswer
+import dk.egernet.factory.security.HiddenText
 import dk.egernet.factory.security.SecretBox
 import dk.egernet.factory.unprocessable
 import io.ktor.http.HttpStatusCode
@@ -312,7 +313,8 @@ class DeployManager(
     private fun commandProblem(command: String, timeoutSeconds: Long?): String? = when {
         command.isBlank() -> "command must not be empty"
         command.length > MAX_COMMAND_CHARS -> "command is longer than $MAX_COMMAND_CHARS characters"
-        '\u0000' in command -> "command contains a NUL character"
+        HiddenText.find(command, "\n\t") != null ->
+            "command contains ${HiddenText.find(command, "\n\t")}, which the person who confirms it could not see; remove it or write it as an escape"
         timeoutSeconds != null && timeoutSeconds <= 0 -> "timeoutSeconds must be a positive whole number"
         else -> null
     }
@@ -478,8 +480,8 @@ class DeployManager(
         if (!real.startsWith(root)) return outside
         if (Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) return "${given.take(200)} is a directory; pack it into an archive first (e.g. tar czf app.tar.gz dir/) and copy that"
         if (!Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) return outside
-        val name = real.fileName.toString()
-        if (name.any { it.isISOControl() }) return "The file's name contains control characters; rename it first"
+        // The path as it is shown to the person who confirms the copy: the real one, whatever link was given.
+        HiddenText.find(root.relativize(real).toString())?.let { return "The file's path contains $it, which the person who confirms the copy could not see; rename it first" }
         val size = Files.size(real)
         if (size > dc.maxCopyBytes) return "The file is larger than ${Attachments.humanSize(dc.maxCopyBytes)} (FACTORY_DEPLOY_MAX_COPY_MB)"
         val mode = runCatching { Files.getPosixFilePermissions(real, LinkOption.NOFOLLOW_LINKS) }.getOrNull()?.let(::modeOf) ?: 0b110_100_100

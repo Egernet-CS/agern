@@ -4961,9 +4961,8 @@ html.app-locked #root {
 .confirmation-code {
   margin: 4px 0 0;
   padding: 8px 10px;
-  max-height: 320px;
-  overflow: auto;
-  white-space: pre-wrap;
+  /* Never cut or scrolled: what is confirmed is on the page in full, also after a long run of spaces. */
+  white-space: break-spaces;
   overflow-wrap: anywhere;
   background: var(--surface-3);
   border-radius: var(--r-sm);
@@ -4986,4 +4985,44 @@ html.app-locked #root {
   margin: 6px 0 0;
   padding-left: 18px;
   overflow-wrap: anywhere;
+}
+.confirmation-code--result {
+  max-height: 320px;
+  overflow: auto;
+}
+.confirmation-code--lines {
+  counter-reset: line;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding-left: 3.5em;
+}
+.code-line::before {
+  counter-increment: line;
+  content: counter(line);
+  position: absolute;
+  left: 0;
+  width: 2.5em;
+  text-align: right;
+  color: var(--text-2);
+  user-select: none;
+}
+.confirmation-size {
+  margin: 2px 0 0;
+}
+.hidden-char {
+  padding: 0 3px;
+  border: 1px solid var(--fail);
+  border-radius: 3px;
+  background: var(--fail-wash);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+/* Commands and paths in the order they are sent, also with letters of right-to-left scripts. */
+.confirmation-code bdi,
+.protected-files bdi {
+  direction: ltr;
+  unicode-bidi: isolate-override;
 }
