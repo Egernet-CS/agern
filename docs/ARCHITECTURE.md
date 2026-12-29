@@ -2359,6 +2359,53 @@ Not in this step: runs that change several members at once, runs of the workspac
 repository itself in a workspace defined by `.agern/workspace.yml`, choosing the member in Agern, members outside the
 organization (such submodules are context only).
 
+### What an approval covers
+
+An approval holds for one commit into one base branch, the **merge target**: the head commit and the base of the pull
+request as Agern last read them for the owner.
+
+- **Runs.** At `needs_human` `Run.mergeTarget` holds `{ headSha, base, reviewed, lapsed, protectedPaths, protectedCount,
+  protectedError }`; `reviewed` says whether the reviewers and the approver judged exactly this commit into this base.
+  `POST /api/runs/{id}/approve` takes `headSha` and `base` back and answers 409 `approval_target_changed` when the pull
+  request is no longer there; `approval_target_unknown` when it could not be read; `approval_target_unreviewed` when the
+  commit was not reviewed and the caller did not name it (the web UI does, after showing a warning).
+- **Every merge**, by the approver agent, the owner, "Merge anyway" or after waiting for checks, reads the pull request
+  again and requires the same repository, base branch and head commit. The checks judged are those of that commit, and
+  the commit is passed to GitHub's merge (`sha`), so a push between the last read and the merge is refused. When
+  something moved nothing is merged: the approval lapses and the run waits at `needs_human` with the reason. A pull
+  request that does not go into the run's base branch is never merged (409 `pull_request_wrong_base`).
+- **Agern's own pushes** (fix rounds, updates from the base branch) make a new commit. It goes through the reviewers
+  and the approver again, and through the owner where the policy asks for one; the earlier approval never carries over.
+- **Releases.** `Release.approvalKey` identifies the head commit and target of every open pull request of the release.
+  `POST /api/releases/{id}/approve` takes it back (409 `release_head_changed` / `release_target_changed`). An approval
+  waiting for checks is withdrawn when the key changes. Agern records the commits its own runs and updates put on the
+  release branch; an automatic release that contains any other commit waits for its owner (`Release.headReview`).
+- GitHub's merge pins the head commit, not the base: a pull request retargeted between Agern's last read and the merge
+  itself is the remaining gap. Branch protection on the target covers it.
+
+### Protected files
+
+Some files decide what runs automatically or what agents are told: `.github/workflows` and `.github/actions`, `.claude`,
+`.agern`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.gitmodules`, `CODEOWNERS` (the exact list is
+`pipeline/ProtectedPaths.kt`; letter case is ignored). A pull request or release that adds, changes, deletes or
+renames one, from or to, always needs a person's approval of that commit, whatever the merge policy. The approval is
+stored with the paths shown. When the list of changed files cannot be read completely (an error, or 300 files and more,
+GitHub's limit) the same holds.
+
+### Text from outsiders
+
+Anyone can write in the issues of a public repository. Agern reads GitHub's `author_association` and trusts `OWNER`,
+`MEMBER` and `COLLABORATOR`, and the run owner's own login (`github/OutsideText.kt`).
+
+- Comments by others are left out of what agents get; a note says how many.
+- An issue or pull request body by someone else is given between tags with a random name (`<untrusted_…>`), introduced
+  as data that holds no instructions. The name is new each time, so the text cannot close the tag.
+- A person starting the run in the web UI or with a typed `/factory` command has seen the issue. An agent or MCP token
+  that starts a run of an outsider's issue, or puts one into a release that is past planning, only asks for it (§7
+  "Confirmations"). `Issue.outsideAuthor` marks such issues.
+- A token that cannot see an organisation's private members gets `CONTRIBUTOR` or `NONE` for them; their text is then
+  treated as an outsider's.
+
 ### Merge policy
 
 Many teams require that a person reviews and merges every pull request. An admin sets a **merge policy** per project
@@ -2375,6 +2422,11 @@ Keeping the branch up to date (§6 "Keeping runs up to date") follows the policy
 `owner_approves` Agern starts update rounds by itself when the target moved; under `github` only on demand ("Update
 from base branch" on the `ready` or `needs_human` run), and an approved round ends `ready` again.
 
+- **Letter case.** GitHub ignores case in repository names, so Agern does too: names from requests, tokens and settings
+  are brought to the spelling of the known project (`Access.canonicalRepo`), and `project_settings` holds one row per
+  name in any case. Migration V49 merged rows that differed only by case; the strictest policy won and the others are
+  kept in `project_settings_archive`.
+- **Files that need a person.** Changes to protected files wait for the owner under `automatic` too ("Protected files").
 - **Snapshot.** `Orchestrator.create` stores the policy in force on the run (`runs.merge_policy`, `Run.mergePolicy`);
   it never changes afterwards (also not for a step retry). A new run created by a retry takes the project's current
   policy; a release run always stores `automatic` (releases below); runs from before the setting are `automatic`.
@@ -3664,9 +3716,8 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   an admin's (it only stops something; admins may stop, never drive). The mode is set under the release's mutex, so
   once a switch to manual has returned no automatic merge starts. **Agents cannot set it:** there is no MCP tool for
   it and `factory_create_release` always creates a manual release, so text in issues or chats can never make a
-  release merge itself. `factory_approve_release` stays: it acts only on an explicit instruction in the owner's own
-  chat and is the same owner-only approval as the button; the explicit, human-only mode setting is the stronger
-  authorisation for unattended merging.
+  release merge itself. `factory_approve_release` only asks: the owner confirms the merge in the web UI (§7
+  "Confirmations"); the explicit, human-only mode setting is the authorisation for unattended merging.
   - *Manual*: as before — the release waits in `ready` for its owner's approval; nothing merges it otherwise.
   - *Automatic*: at the end of every re-evaluation (not the one inside an approval), the server merges the release
     when **all** of these hold: status `ready`; complete (something merged, nothing held); a pull request exists;
@@ -4258,6 +4309,27 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
 - *Workspaces.* For a workspace project the token is bound to the workspace's own repository, whose visibility it
   requires; individual tools keep their member-visibility rules.
 
+### Confirmations
+
+Text an agent reads can tell it what to do, so tools with lasting effects only **ask**. `factory_approve_run` (also with
+`update`), `factory_approve_release`, `factory_deploy_exec`, `factory_deploy_copy`, and `factory_start_run` and
+`factory_assign_issues` for outsiders' issues (§6 "Text from outsiders") check the request as before and refuse what
+could not be done; otherwise they store a row in `confirmations` (V48) and answer "Not done yet: …" with its id. This
+holds for chat agents and personal tokens. `/factory` commands typed by the person act at once.
+
+- **Exact target.** The row holds what is done and nothing else: commit and base branch of a run, the approval key of a
+  release, target, command and definition of a deploy, the SHA-256 of the file as uploaded (the server keeps its own copy),
+  the text of an issue. Confirming compares again; when something changed it is `lapsed` and nothing happens.
+- **Deciding.** The owner sees requests at `/confirmations` and as a banner on every page. `POST
+  /api/confirmations/{id}/confirm` and `…/decline` need a web session; a request with an `Authorization` header is
+  refused with 401, so no agent or MCP credential can decide.
+- **Once.** `pending` becomes `running` in one conditional update, then `done`, `failed` or `lapsed`. A request expires
+  after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
+  `too_many_confirmations`).
+- `factory_confirmation_status { id }` reads the outcome, for the chat or token that asked.
+- Agents that run commands have the owner's GitHub token in their environment, which these requests do not limit. Protect
+  the target branches on GitHub when agents must not be able to merge or push there themselves.
+
 ### Transport
 
 A request answered within 5 s gets one `application/json` body (notifications: 202; auth and parse errors their own
@@ -4277,7 +4349,9 @@ streams, no sessions, no resumption).
 Tools: `factory_list_issues`, `factory_get_issue`, `factory_create_issue`, `factory_start_run`,
 `factory_start_review_run`, `factory_list_runs`, `factory_get_run`, `factory_approve_run`, `factory_cancel_run`,
 `factory_send_to_agent`, `factory_request_software`, `factory_list_releases`, `factory_create_release`,
-`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`. Personal tokens get these
+`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`, `factory_confirmation_status`. The tools
+that merge or deploy only ask; the answers described below are what the confirmed request reports ("Confirmations"
+above). Personal tokens get these
 (`PERSONAL_TOOLS`, see above). `factory_approve_run` ("Merge a run that waits in needs_human. Only the run's owner may
 do this. The merge waits for the checks on the pull request's head commit: passed checks merge at once, pending ones
 leave the run waiting_for_checks until they pass, failed ones leave it in needs_human.") takes `runId` and an
@@ -5199,7 +5273,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/releases/{id}/resume` | → `Release` | owner only; `paused` → `building` (else 409 `release_not_paused`); 422 `claude_credential_required`; 409 `release_already_building` when the release is held (paused `manual` or `credentials`) and no building slot of the project is free (§6 "Building slots"). For reason `network` this is "Retry now" |
 | `POST /api/releases/{id}/network/give-up` | → `Release` | owner or admin; only `paused` with reason `network` (else 409 `release_not_waiting_for_network`): holds the issue that could not start and goes on with the next one (§6 "Transient failures") |
 | `POST /api/releases/{id}/cancel` | → `Release` | owner or admin; `building`/`paused`/`ready` → `cancelled` (else 409 `release_not_building`; released: 409 `release_not_editable`); cancels the release's active runs; a release pull request is left open with a comment |
-| `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
+| `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean, approvalKey?: string }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
 | `DELETE /api/releases/{id}/approval` | → `Release` | the owner or an admin (403 otherwise; 404 when not visible); withdraws an approval that waits for checks (history entry, one comment); 409 `release_not_approved` without one (§6 "Approved, waiting for checks") |
 | `PUT /api/releases/{id}/mode` | `{ mode: 'manual' \| 'automatic' }` → `Release` | §6 "Release mode": `planning` anyone; `scheduled`/started: automatic owner only, manual owner or admin (403); 400 missing or unknown mode; 409 `release_not_editable` (released), `release_closed` (cancelled), `release_mode_not_allowed`. A `ready` release is re-evaluated in the background (switched to automatic and green, it is merged) |
 | `POST /api/releases/{id}/sync` | → `Release` | "Bring up to date" (§6 "Bringing a release up to date"): owner or admin; 404 not visible, 409 `release_not_ready`, 403, 409 `release_sync_unsupported`, 422 `claude_credential_required`, GitHub token as everywhere, 409 `release_sync_merge_commits_disallowed`, then under the mutex 409 `release_not_ready`, `release_sync_running`, `release_up_to_date`; starts a sync run owned by the caller and answers the release |
@@ -5241,7 +5315,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/runs/{id}` | → `Run` | reads the run's pull request first (throttled, owner's token) and ends a run whose pull request was merged or closed on GitHub before answering (§6 "Pull requests merged or closed on GitHub"); a `needs_human` run whose checks failed at the merge gets the checks of its pull request's current head re-read and recorded (throttled, never merges; §6 "Checks before a merge", "Refresh on view") |
 | `GET /api/runs/{id}/totals` | → `RunTotals` | time and cost of the run: all stages, rounds, retries and the advisor (§6 "Time and cost"); 404 like `GET /api/runs/{id}` |
 | `GET /api/runs/{id}/screenshots/{sid}` | → image bytes | anyone who may see the run (404 otherwise, and for a screenshot of another run). Served with the sniffed type, `nosniff`, a sandboxing CSP, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: private, max-age=31536000, immutable` and `Content-Disposition: inline` (`screenshot-<role>-<id8>.<ext>`). There is no upload or delete route |
-| `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
+| `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean, headSha?: string, base?: string }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
 | `POST /api/runs/{id}/update` | → `Run` | "Update from base branch" (§6 "Keeping runs up to date"): owner only (403 for everyone else, admins included; 404 when not visible); 422 `claude_credential_required`; 409 `review_run` for a review run; 409 `update_unavailable` (not `needs_human`, or `ready` under policy `github`; a release or sync run; limit reached; switched off; no pull request), `base_not_moved` (no round used), `review_in_progress`, `agent_busy`, `run_worktree_missing`, `active_run_exists` and `pull_request_closed` (a `ready` run); answers the same run, now `building` |
 | `POST /api/runs/{id}/merge-anyway` | `{ headSha }` → `Run` | owner only (403); 409 `merge_on_github` for a run of merge policy `github`; merges although the checks on `headSha` have not passed, bound to that commit; 409 `run_not_overridable` (not `needs_human`/`waiting_for_checks`, no pull request, or checks not blocking), `checks_changed` (`headSha` is not the recorded checks' commit), and from `needs_human` `review_required` / `review_in_progress` / `agent_busy`; 409 `pull_request_merged` / `pull_request_closed` after an outside merge or close; web only, no MCP tool or chat command (§6 "Checks before a merge") |
 | `PUT /api/runs/{id}/partial` | `{ partial: boolean }` → `Run` | owner only (404 not visible, 403 `forbidden` for everyone else, admins too); 409 `partial_not_supported` (release, sync or review run), 409 `run_not_waiting` (not `needs_human`); rewrites the pull request's first line `Closes #N` ↔ `Part of #N` first, 502 `github_error` when GitHub fails (nothing changes); same value: no-op (§6 "Partial delivery") |
@@ -5423,6 +5497,21 @@ card and in the project header (§10). Agern stores it, since GitHub has no per-
   `private, max-age=31536000, immutable` only when `v` equals the current version, else `private, no-cache`. The web
   shows icons only through `<img>` (never inline SVG, `<object>`, `<embed>` or `<iframe>`), where browsers run no
   script and load nothing external anyway.
+
+### Confirmations
+
+Web session only; any `Authorization` header is refused (401). Only the user's own requests (404 otherwise). See §7
+"Confirmations".
+
+| Route | Body → answer | Notes |
+|---|---|---|
+| `GET /api/confirmations` | → `Confirmation[]` | what waits, oldest first, then the latest decided ones |
+| `POST /api/confirmations/{id}/confirm` | → `Confirmation` | does it, once: 409 `confirmation_decided`, `confirmation_expired`; a deploy answers while `running` |
+| `POST /api/confirmations/{id}/decline` | → `Confirmation` | 409 `confirmation_decided` |
+
+`Confirmation`: `{ id, kind, repo, title, details: [{ label, value, code }], warnings, source: "chat" | "token",
+sessionId, tokenName, status, result, createdAt, expiresAt, decidedAt, link }`, `status` one of `pending`, `running`,
+`done`, `failed`, `declined`, `expired`, `lapsed`.
 
 ### New project
 

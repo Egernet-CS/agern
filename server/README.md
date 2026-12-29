@@ -102,7 +102,8 @@ tests `FACTORY_2FA=off` is accepted when `dev` is the only provider.
     `factory_sandbox_exec` (`echo built in the sandbox && ls`) through MCP and report both answers.
 
     A chat message containing `fake:deploy` makes the chat agent call `factory_deploy_targets` and then
-    `factory_deploy_exec` with the command `echo deployed` on the first target it lists, and report both answers
+    `factory_deploy_exec` with the command `echo deployed` on the first target it lists, and report both answers;
+    the second only asks, so confirm it on `/confirmations` to see it run
     (needs an approved `.agern/deploy.yml` and a key, see `FACTORY_DEPLOY=fake` below).
 
     Put `fake:sandbox-vm` in the issue body to make the builder, after its commit, call
