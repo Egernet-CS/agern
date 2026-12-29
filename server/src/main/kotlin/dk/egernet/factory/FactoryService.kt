@@ -454,11 +454,26 @@ class FactoryService(
         return visible.map { runs.toDto(it) }
     }
 
-    /** [closeIssue]: false keeps the issue open (partial delivery), true closes it, null merges as the run is marked. */
-    suspend fun approveRun(user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null): RunDto {
+    /**
+     * [closeIssue]: false keeps the issue open (partial delivery), true closes it, null merges as the run is marked. Without a
+     * [fresh] second factor (docs/ARCHITECTURE.md §4 "Step-up") a commit that changes protected files is refused; what was
+     * looked at for that is then exactly what is approved.
+     */
+    suspend fun approveRun(
+        user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null, fresh: Boolean = true,
+    ): RunDto {
         visibleRun(user, runId)
+        if (!fresh) {
+            val t = orchestrator.approvalPreview(user, runId, closeIssue, headSha, base).target
+            if (!t.filesKnown || t.needsPerson) throw stepUpRequired()
+            return runs.toDto(orchestrator.approve(user, runId, closeIssue, t.headSha, t.base))
+        }
         return runs.toDto(orchestrator.approve(user, runId, closeIssue, headSha, base))
     }
+
+    /** Whether "Update and merge" of [run] would merge protected files, or it is not known that it would not. */
+    private fun touchesProtected(run: dk.egernet.factory.db.RunRecord): Boolean =
+        run.status == RunStatus.NEEDS_HUMAN && run.mergeTarget.let { it == null || !it.filesKnown || it.needsPerson }
 
     /** The owner marks a `needs_human` run as a partial delivery or a complete one (docs/ARCHITECTURE.md §6 "Partial delivery"). */
     suspend fun setRunPartial(user: UserRecord, runId: UUID, partial: Boolean): RunDto {
@@ -535,8 +550,9 @@ class FactoryService(
     }
 
     /** Retries a failed or cancelled single run as its owner; [mode] null = `start_over`. Returns the run now at work. */
-    suspend fun retryRun(user: UserRecord, runId: UUID, mode: String?): RunDto {
-        visibleRun(user, runId)
+    suspend fun retryRun(user: UserRecord, runId: UUID, mode: String?, fresh: Boolean = true): RunDto {
+        val run = visibleRun(user, runId)
+        if (!fresh && mayMerge(mode) && touchesProtected(run)) throw stepUpRequired()
         return runs.toDto(orchestrator.retry(user, runId, mode))
     }
 
@@ -766,6 +782,21 @@ class FactoryService(
     }
 
     companion object {
+        /** Retry modes that may end in a merge without another approval. */
+        fun mayMerge(mode: String?) = mode == RetryMode.UPDATE || mode == RetryMode.RECOMMENDED
+
+        /** Whether chat input [text] is a `/factory` command that merges, or may. */
+        fun commandMayMerge(text: String): Boolean {
+            val parts = text.trim().lowercase().split(Regex("\\s+"))
+            if (parts.first() != "/factory") return false
+            return when (parts.getOrNull(1)) {
+                "approve" -> true
+                "release" -> parts.getOrNull(2) == "approve"
+                "retry" -> parts.drop(2).any { it == "update" || it == "recommended" }
+                else -> false
+            }
+        }
+
         /** `5`, `#5` and `#5,`; null when there is none or one is not an issue number. */
         fun parseIssueTokens(tokens: List<String>): List<Int>? {
             val nums = tokens.flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }

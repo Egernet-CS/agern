@@ -1420,6 +1420,16 @@ class AgentManager(
         }
     }.toString()
 
+    /** Kills every process of a user whose account ended; chats and runs show it like a stop. */
+    fun stopAllOf(userId: UUID) {
+        for (l in live.values.filter { it.ownerId == userId }) {
+            systemEvent(l.sessionId, "warn", "Stopped: the owner's account is no longer active")
+            l.stopReason = "stopped"
+            l.proc.closeInput()
+            l.proc.kill()
+        }
+    }
+
     /** Kills every process (server shutdown). */
     fun shutdown() {
         for (l in live.values) {

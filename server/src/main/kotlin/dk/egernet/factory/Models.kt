@@ -25,6 +25,8 @@ class ApiException(
 fun badRequest(msg: String) = ApiException(HttpStatusCode.BadRequest, "bad_request", msg)
 fun unauthorized(msg: String = "Not logged in") = ApiException(HttpStatusCode.Unauthorized, "unauthorized", msg)
 fun forbidden(msg: String) = ApiException(HttpStatusCode.Forbidden, "forbidden", msg)
+/** The caller must prove the second factor again (`POST /api/auth/step-up`), then may repeat the request. */
+fun stepUpRequired() = ApiException(HttpStatusCode.Forbidden, "step_up_required", "Confirm with your second factor first")
 fun notFound(msg: String) = ApiException(HttpStatusCode.NotFound, "not_found", msg)
 fun conflict(msg: String, code: String = "conflict") = ApiException(HttpStatusCode.Conflict, code, msg)
 fun locked(msg: String, until: java.time.Instant? = null) =
@@ -55,6 +57,23 @@ data class UserDto(
     /** The image provider id and model (docs/ARCHITECTURE.md §6 "Generated images"); null without a stored key. Never the key. */
     val imageProvider: String? = null,
     val imageModel: String? = null,
+    /** An admin closed the account. */
+    val disabled: Boolean = false,
+    /** The login provider says the account does not exist any more. */
+    val missing: Boolean = false,
+)
+
+/** One of the caller's web sessions (docs/ARCHITECTURE.md §4 "Sessions"); [current]: the one that asks. */
+@Serializable
+data class WebSessionDto(
+    val id: String, val createdAt: String, val lastUsedAt: String, val expiresAt: String,
+    val remote: String?, val userAgent: String?, val current: Boolean,
+)
+
+/** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"). [detail] may hold text from outside: show it as plain text. */
+@Serializable
+data class AuditEntryDto(
+    val id: Long, val at: String, val event: String, val username: String?, val detail: String?, val remote: String?, val sessionId: String?,
 )
 
 @Serializable
@@ -578,10 +597,10 @@ object ReleaseEventKind {
 @Serializable
 data class McpTokenDto(
     val id: String, val name: String, val repo: String, val owner: OwnerDto, val createdAt: String,
-    val lastUsedAt: String?, val expiresAt: String?, val expired: Boolean,
+    val lastUsedAt: String?, val expiresAt: String, val expired: Boolean,
 )
 
-/** `expiresInDays`: null = never, else 1…366. */
+/** `expiresInDays`: 1…366, required; nullable only so a missing one gets a clear answer. */
 @Serializable data class CreateMcpTokenReq(val name: String, val repo: String, val expiresInDays: Int? = null)
 
 /** The answer to creating a token: the only place [secret] ever appears. */

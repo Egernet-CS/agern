@@ -20,6 +20,7 @@ class TwoFactorService(
     private val users: UserStore,
     private val store: TwoFactorStore,
     private val box: SecretBox,
+    private val throttle: LoginThrottle = LoginThrottle(),
     private val nowSeconds: () -> Long = { Instant.now().epochSecond },
 ) {
     companion object {
@@ -44,54 +45,65 @@ class TwoFactorService(
         }
     }
 
-    private fun fail(u: UserRecord, remote: String?, reason: String): Nothing {
-        store.audit(u.id, u.username, "totp_failed", reason, remote)
-        val lockedUntil = users.recordTotpFailure(u.id, MAX_FAILURES, LOCK_MINUTES)
-        if (lockedUntil != null) {
-            store.audit(u.id, u.username, "totp_locked", "locked for $LOCK_MINUTES minutes", remote)
-            throw locked("Too many wrong codes. Two-factor sign-in is locked for $LOCK_MINUTES minutes.", lockedUntil)
+    /**
+     * Runs [check] as one counted try, null meaning a wrong code. With a [bucket] (a browser that signed in before, or a
+     * web session) only that one is counted and locked; otherwise the account is, in the database.
+     */
+    private fun <T : Any> attempt(u: UserRecord, from: AuditFrom, bucket: String?, reason: String, check: () -> T?): T {
+        val since = Instant.now()
+        fun fail(lock: () -> Instant?): Nothing {
+            store.audit(u.id, u.username, "totp_failed", reason, from.remote, from.session)
+            val until = lock() ?: throw unprocessable("Invalid code", "invalid_code")
+            store.audit(u.id, u.username, "totp_locked", "until $until", from.remote, from.session)
+            throw locked("Too many wrong codes. The second factor is locked until $until.", until)
         }
-        throw unprocessable("Invalid code", "invalid_code")
+        if (bucket != null) {
+            throttle.beginSecondFactor(bucket).use { a ->
+                a.refusedUntil?.let { throw locked("Too many wrong codes. Try again after $it.", it) }
+                return check()?.also { a.succeeded() } ?: fail { a.failed().maxOfOrNull { it.until } }
+            }
+        }
+        ensureNotLocked(u)
+        if (!users.beginTotpAttempt(u.id, MAX_FAILURES, since)) {
+            // Locked meanwhile, or as many tries as allowed are being checked right now.
+            val until = users.lockTotp(u.id, MAX_FAILURES, LOCK_MINUTES, since) ?: users.byId(u.id)?.totpLockedUntil ?: since.plusSeconds(60)
+            throw locked("Too many wrong codes. The second factor is locked until $until.", until)
+        }
+        return check()?.also { users.resetTotpFailures(u.id) } ?: fail { users.lockTotp(u.id, MAX_FAILURES, LOCK_MINUTES, since) }
     }
 
-    /** Second step of login. [code] is a TOTP code or a recovery code. */
-    fun verifyLogin(u: UserRecord, code: String, remote: String?) {
-        ensureNotLocked(u)
+    /** Accepts a TOTP [code] of [u]'s secret at most once; null when it is wrong or was used before. */
+    private fun acceptCode(u: UserRecord, secretEnc: ByteArray, code: String): Long? =
+        Totp.verify(Base32.decode(box.decrypt(secretEnc, ad(u))), code, nowSeconds(), u.totpLastStep)?.takeIf { users.acceptTotpStep(u.id, it) }
+
+    /** Proves the second factor, at login and for a step-up. [code] is a TOTP code or a recovery code; each works once. */
+    fun verify(u: UserRecord, code: String, from: AuditFrom, bucket: String?) {
         val secretEnc = u.totpSecretEnc
         if (!u.totpEnabled || secretEnc == null) throw unprocessable("Two-factor authentication is not set up", "not_enrolled")
         if (RecoveryCodes.looksLikeRecoveryCode(code)) {
-            if (store.consumeRecoveryCode(u.id, RecoveryCodes.hash(code))) {
-                users.resetTotpFailures(u.id)
-                store.audit(u.id, u.username, "recovery_used", null, remote)
-                return
-            }
-            fail(u, remote, "bad recovery code")
+            attempt(u, from, bucket, "bad recovery code") { true.takeIf { store.consumeRecoveryCode(u.id, RecoveryCodes.hash(code)) } }
+            store.audit(u.id, u.username, "recovery_used", null, from.remote, from.session)
+        } else {
+            attempt(u, from, bucket, "bad totp code") { acceptCode(u, secretEnc, code) }
         }
-        val secret = Base32.decode(box.decrypt(secretEnc, ad(u)))
-        val step = Totp.verify(secret, code, nowSeconds(), u.totpLastStep) ?: fail(u, remote, "bad totp code")
-        if (!users.acceptTotpStep(u.id, step)) fail(u, remote, "replayed totp code")
     }
 
-    /** Confirms the pending secret; returns the fresh recovery codes (shown once). */
-    fun confirmEnrolment(u: UserRecord, code: String, remote: String?): List<String> {
-        ensureNotLocked(u)
+    /** Confirms the pending secret, which replaces the one in use; returns the fresh recovery codes (shown once). */
+    fun confirmEnrolment(u: UserRecord, code: String, from: AuditFrom, bucket: String? = null): List<String> {
         val pending = u.totpPendingEnc ?: throw unprocessable("No enrolment in progress; log in again", "no_enrolment")
         val b32 = box.decrypt(pending, ad(u))
-        val step = Totp.verify(Base32.decode(b32), code, nowSeconds(), null) ?: fail(u, remote, "bad enrolment code")
+        val step = attempt(u, from, bucket, "bad enrolment code") { Totp.verify(Base32.decode(b32), code, nowSeconds(), null) }
         users.confirmTotp(u.id, box.encrypt(b32, ad(u)), step)
         val codes = newRecoveryCodes(u)
-        store.audit(u.id, u.username, "totp_enrolled", null, remote)
+        store.audit(u.id, u.username, if (u.totpEnabled) "totp_replaced" else "totp_enrolled", null, from.remote, from.session)
         return codes
     }
 
-    fun regenerateRecoveryCodes(u: UserRecord, code: String, remote: String?): List<String> {
-        ensureNotLocked(u)
+    fun regenerateRecoveryCodes(u: UserRecord, code: String, from: AuditFrom, bucket: String?): List<String> {
         val secretEnc = u.totpSecretEnc ?: throw unprocessable("Two-factor authentication is not set up", "not_enrolled")
-        val step = Totp.verify(Base32.decode(box.decrypt(secretEnc, ad(u))), code, nowSeconds(), u.totpLastStep)
-            ?: fail(u, remote, "bad totp code (recovery regeneration)")
-        if (!users.acceptTotpStep(u.id, step)) fail(u, remote, "replayed totp code")
+        attempt(u, from, bucket, "bad totp code (recovery regeneration)") { acceptCode(u, secretEnc, code) }
         val codes = newRecoveryCodes(u)
-        store.audit(u.id, u.username, "recovery_regenerated", null, remote)
+        store.audit(u.id, u.username, "recovery_regenerated", null, from.remote, from.session)
         return codes
     }
 
@@ -101,9 +113,9 @@ class TwoFactorService(
         return codes
     }
 
-    fun reset(admin: UserRecord, target: UserRecord, remote: String?) {
+    fun reset(admin: UserRecord, target: UserRecord, from: AuditFrom) {
         users.resetTotp(target.id)
         store.deleteRecoveryCodes(target.id)
-        store.audit(target.id, target.username, "totp_reset", "by ${admin.username}", remote)
+        store.audit(target.id, target.username, "totp_reset", "by ${admin.username}", from.remote, from.session)
     }
 }

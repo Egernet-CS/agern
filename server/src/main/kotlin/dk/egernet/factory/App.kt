@@ -115,14 +115,17 @@ class Services(
     // Second-factor secrets are never in use outside this process.
     val box = SecretBox(cfg.masterKey) { about, secret -> if (!about.startsWith("totp:")) redactor.register(secret) }
     val users = UserStore(db)
-    val webSessions = WebSessionStore(db)
+    private val webSessionStore = WebSessionStore(db)
+    val webSessions = dk.egernet.factory.auth.WebSessions(cfg, webSessionStore, clock)
+    val deviceCookies = dk.egernet.factory.auth.DeviceCookies(cfg.masterKey) { clock.instant() }
     val sessions = SessionStore(db)
     val events = EventStore(db)
     val runs = RunStore(db, clock)
     val settings = SettingsStore(db)
     val softwareRequests = SoftwareRequestStore(db)
-    val twoFactorStore = TwoFactorStore(db)
-    val twoFactor = TwoFactorService(users, twoFactorStore, box)
+    val auditLog = dk.egernet.factory.auth.AuditLog(db, redactor::redact)
+    val twoFactorStore = TwoFactorStore(db, auditLog)
+    val twoFactor = TwoFactorService(users, twoFactorStore, box, loginThrottle)
     val access = Access(cfg, users, box, github)
     /** `GET /api/github/status`: official status, recorded outcomes, verdict and rate limits. */
     val githubStatus = dk.egernet.factory.github.GitHubStatusService(
@@ -246,7 +249,7 @@ class Services(
     /** Personal MCP tokens (docs/ARCHITECTURE.md §7 "Personal tokens"). */
     val mcpTokens = dk.egernet.factory.db.McpTokenStore(db)
     /** Checks the bearer of `POST /mcp`; its `limiter` throttles unknown bearers per client address. */
-    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, clock)
+    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, cfg.twoFactorRequired, clock)
     /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
     val confirmations = Confirmations(
         dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact,
@@ -255,6 +258,14 @@ class Services(
         confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
         projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
     )
+
+    val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, mcpTokens, auditLog, clock) { accountEnded(it) }
+
+    /** What ends with a closed account: its web sessions and every agent running in its name. */
+    fun accountEnded(userId: java.util.UUID) {
+        webSessions.endAll(userId)
+        agents.stopAllOf(userId)
+    }
 
     /** The admins, who approve sandbox and deploy definitions: known admins plus FACTORY_ADMINS who never logged in. */
     private fun adminApprovers(): List<OwnerDto> {
@@ -319,7 +330,9 @@ class Services(
         // Runs that were waiting for the checks on their pull request go on waiting, with their original deadline.
         orchestrator.resumeChecksWaits()
         sessions.recoverAfterRestart()
-        webSessions.purgeExpired()
+        // An admin right lasts as long as the name is in FACTORY_ADMINS, not until the next login.
+        for (name in users.demoteAdminsExcept(cfg.admins)) auditLog.record(null, name, "admin_removed", "no longer in FACTORY_ADMINS")
+        accounts.endExpiredSessions()
         confirmations.recoverAfterRestart()
         mcpTokens.purgeRevokedBefore(clock.instant().minus(java.time.Duration.ofDays(30)))
     }
@@ -328,6 +341,7 @@ class Services(
         recoverAfterRestart()
         releaseScheduler.start(scope)
         agents.startIdleReaper()
+        accounts.start(scope)
         releaseBuilder.startTicker()
         releaseMerger.startTicker()
         releasePulls.startTicker()

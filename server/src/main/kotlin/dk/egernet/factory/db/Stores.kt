@@ -36,7 +36,14 @@ data class UserRecord(
     val totpLastStep: Long? = null, val totpFailures: Int = 0, val totpLockedUntil: Instant? = null,
     val githubTokenKind: String? = null, val githubTokenScopes: List<String>? = null,
     val imageProvider: String? = null, val imageModel: String? = null, val imageKeyEnc: ByteArray? = null,
+    /** An admin closed the account. */
+    val disabledAt: Instant? = null,
+    /** Since when the login provider says the account does not exist any more. */
+    val missingSince: Instant? = null,
 ) {
+    /** The account may be used: no session or token of any other is accepted (docs/ARCHITECTURE.md §4 "Removed users"). */
+    val active: Boolean get() = disabledAt == null && missingSince == null
+
     fun toDto() = UserDto(
         id = id.toString(), username = username, displayName = displayName, isAdmin = isAdmin,
         githubLogin = githubLogin, hasGithubToken = githubTokenEnc != null,
@@ -47,6 +54,7 @@ data class UserRecord(
         githubTokenScopes = if (githubTokenEnc != null) githubTokenScopes else null,
         imageProvider = if (imageKeyEnc != null) imageProvider else null,
         imageModel = if (imageKeyEnc != null) imageModel else null,
+        disabled = disabledAt != null, missing = missingSince != null,
     )
     fun owner() = OwnerDto(username, displayName)
     override fun toString() = "UserRecord($username)"
@@ -63,6 +71,7 @@ class UserStore(private val db: Db) {
         rs.getString("github_token_kind"),
         rs.getString("github_token_scopes")?.let { s -> s.split(',').filter { it.isNotEmpty() } },
         rs.getString("image_provider"), rs.getString("image_model"), rs.getBytes("image_key_enc"),
+        rs.instantOrNull("disabled_at"), rs.instantOrNull("missing_since"),
     )
 
     fun byId(id: UUID) = db.queryOne("SELECT * FROM users WHERE id = ?", id, map = ::map)
@@ -74,11 +83,58 @@ class UserStore(private val db: Db) {
         db.update(
             """INSERT INTO users(id, username, display_name, is_admin, last_login_at) VALUES (?, ?, ?, ?, now())
                ON CONFLICT (username) DO UPDATE SET display_name = EXCLUDED.display_name,
-                 is_admin = EXCLUDED.is_admin, last_login_at = now()""",
+                 is_admin = EXCLUDED.is_admin, last_login_at = now(), missing_since = NULL""",
             UUID.randomUUID(), username, displayName, isAdmin,
         )
         return byUsername(username)!!
     }
+
+    /**
+     * The account of a person whose password [auth] was just checked, created on their first login. Where the provider
+     * takes a name in any letter case, all spellings, and all names of one directory entry, are one account: a new one
+     * would have no second factor. Null when the provider does tell the case apart and another account differs only in
+     * that: which of the two people it is cannot be told. [isAdmin] decides on the account's own name.
+     */
+    fun signIn(auth: dk.egernet.factory.auth.AuthResult, isAdmin: (username: String) -> Boolean): UserRecord? = db.tx { c ->
+        fun rows(sql: String, vararg params: Any?): List<UserRecord> = c.prepare(sql, params).use { ps ->
+            ps.executeQuery().use { rs -> buildList { while (rs.next()) add(map(rs)) } }
+        }
+        fun run(sql: String, vararg params: Any?) = c.prepare(sql, params).use { it.executeUpdate() }
+        // Two first logins at once must not create two spellings.
+        c.prepare("SELECT pg_advisory_xact_lock(hashtext(lower(?)))", arrayOf(auth.username)).use { it.execute() }
+        // The one with a second factor first, then the oldest: a later spelling never replaces an enrolled account.
+        val sameName = rows("SELECT * FROM users WHERE lower(username) = lower(?) ORDER BY totp_enabled DESC, created_at, id", auth.username)
+        val found = when {
+            !auth.anyCase -> sameName.firstOrNull { it.username == auth.username } ?: if (sameName.isEmpty()) null else return@tx null
+            else -> auth.directoryDn?.let { rows("SELECT * FROM users WHERE directory_dn = ?", it).firstOrNull() } ?: sameName.firstOrNull()
+        }
+        val id = found?.id ?: UUID.randomUUID()
+        val name = found?.username ?: auth.username
+        if (found == null) run("INSERT INTO users(id, username, display_name) VALUES (?, ?, ?)", id, name, auth.displayName)
+        run(
+            "UPDATE users SET display_name = ?, is_admin = ?, last_login_at = now(), missing_since = NULL, directory_dn = COALESCE(?, directory_dn) WHERE id = ?",
+            auth.displayName, isAdmin(name), auth.directoryDn, id,
+        )
+        rows("SELECT * FROM users WHERE id = ?", id).single()
+    }
+
+    /** Accounts whose name differs from [username] at most in letter case, the one [signIn] would choose first. */
+    fun byUsernameAnyCase(username: String): UserRecord? =
+        db.queryOne("SELECT * FROM users WHERE lower(username) = lower(?) ORDER BY totp_enabled DESC, created_at, id", username, map = ::map)
+
+    fun isActive(id: UUID): Boolean =
+        db.queryOne("SELECT 1 AS x FROM users WHERE id = ? AND disabled_at IS NULL AND missing_since IS NULL", id) { true } ?: false
+
+    fun setDisabled(id: UUID, at: Instant?) = db.update("UPDATE users SET disabled_at = ? WHERE id = ?", at, id)
+
+    /** Records whether the login provider still knows the account; true when that changed. */
+    fun setMissing(id: UUID, since: Instant?): Boolean = db.update(
+        "UPDATE users SET missing_since = ? WHERE id = ? AND (missing_since IS NULL) <> (?::timestamptz IS NULL)", since, id, since,
+    ) > 0
+
+    /** Takes the admin right from everyone not named in [admins] any more; returns their names. */
+    fun demoteAdminsExcept(admins: Set<String>): List<String> = all().filter { u -> u.isAdmin && admins.none { it.equals(u.username, ignoreCase = true) } }
+        .onEach { db.update("UPDATE users SET is_admin = FALSE WHERE id = ?", it.id) }.map { it.username }
 
     /** [scopes]: classic token scopes (null = unknown, e.g. fine-grained); stored as a comma list. Not secret. */
     fun setGithub(id: UUID, login: String?, tokenEnc: ByteArray?, kind: String? = null, scopes: List<String>? = null) = db.update(
@@ -121,10 +177,19 @@ class UserStore(private val db: Db) {
 
     fun resetTotpFailures(id: UUID) = db.update("UPDATE users SET totp_failures = 0 WHERE id = ?", id)
 
-    /** Counts a failure; locks for [lockMinutes] when [maxFailures] is reached. Returns the lock end if now locked. */
-    fun recordTotpFailure(id: UUID, maxFailures: Int, lockMinutes: Long): Instant? {
-        db.update("UPDATE users SET totp_failures = totp_failures + 1 WHERE id = ?", id)
-        val until = Instant.now().plus(lockMinutes, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MILLIS)
+    /**
+     * Counts a try before its code is checked, so tries made at the same time cannot outnumber the limit. False when the
+     * account is locked or [maxFailures] tries are already counted.
+     */
+    fun beginTotpAttempt(id: UUID, maxFailures: Int, now: Instant): Boolean = db.update(
+        """UPDATE users SET totp_failures = totp_failures + 1
+           WHERE id = ? AND totp_failures < ? AND (totp_locked_until IS NULL OR totp_locked_until <= ?)""",
+        id, maxFailures, now,
+    ) == 1
+
+    /** Locks for [lockMinutes] when [maxFailures] tries are counted. Returns the lock end if this call locked. */
+    fun lockTotp(id: UUID, maxFailures: Int, lockMinutes: Long, now: Instant): Instant? {
+        val until = now.plus(lockMinutes, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MILLIS)
         return until.takeIf {
             db.update("UPDATE users SET totp_failures = 0, totp_locked_until = ? WHERE id = ? AND totp_failures >= ?", until, id, maxFailures) == 1
         }
@@ -136,7 +201,7 @@ class UserStore(private val db: Db) {
     )
 }
 
-class TwoFactorStore(private val db: Db) {
+class TwoFactorStore(private val db: Db, val auditLog: dk.egernet.factory.auth.AuditLog = dk.egernet.factory.auth.AuditLog(db)) {
     fun replaceRecoveryCodes(userId: UUID, hashes: List<String>) = db.tx { c ->
         c.prepare("DELETE FROM recovery_codes WHERE user_id = ?", arrayOf<Any?>(userId)).use { it.executeUpdate() }
         for (h in hashes) {
@@ -158,37 +223,67 @@ class TwoFactorStore(private val db: Db) {
 
     fun deleteRecoveryCodes(userId: UUID) = db.update("DELETE FROM recovery_codes WHERE user_id = ?", userId)
 
-    fun audit(userId: UUID?, username: String?, event: String, detail: String? = null, remote: String? = null) =
-        db.update("INSERT INTO auth_audit(user_id, username, event, detail, remote) VALUES (?, ?, ?, ?, ?)", userId, username, event, detail, remote)
+    fun audit(userId: UUID?, username: String?, event: String, detail: String? = null, remote: String? = null, session: UUID? = null) =
+        auditLog.record(userId, username, event, detail, remote, session)
 
     fun auditEvents(userId: UUID): List<String> = db.query("SELECT event FROM auth_audit WHERE user_id = ? ORDER BY id", userId) { it.getString("event") }
 }
 
 // ---------------------------------------------------------------- web sessions
 
-data class WebSession(val userId: UUID, val stage: String)
+/** One login of a browser. [id] names it in lists and logs; the cookie value itself is stored only as a hash. */
+data class WebSession(
+    val id: UUID, val userId: UUID, val stage: String, val createdAt: Instant, val lastUsedAt: Instant, val expiresAt: Instant,
+    val remote: String?, val userAgent: String?,
+    /** When this session last proved the second factor. */
+    val secondFactorAt: Instant?,
+)
 
 class WebSessionStore(private val db: Db) {
-    /** [stage]: `totp` / `enroll` (pending second factor, short-lived) or `full`. */
-    fun create(userId: UUID, cookieValue: String, stage: String) {
-        val ttl = if (stage == "full") Instant.now().plus(14, ChronoUnit.DAYS) else Instant.now().plus(10, ChronoUnit.MINUTES)
+    private fun hash(cookieValue: String) = dk.egernet.factory.security.Tokens.sha256Hex(cookieValue)
+
+    private fun map(rs: ResultSet) = WebSession(
+        rs.uuid("public_id"), rs.uuid("user_id"), rs.getString("stage"), rs.instant("created_at"), rs.instant("last_used_at"),
+        rs.instant("expires_at"), rs.getString("remote"), rs.getString("user_agent"), rs.instantOrNull("second_factor_at"),
+    )
+
+    fun create(cookieValue: String, s: WebSession) {
         db.update(
-            "INSERT INTO web_sessions(id, user_id, stage, expires_at) VALUES (?, ?, ?, ?)",
-            dk.egernet.factory.security.Tokens.sha256Hex(cookieValue), userId, stage, ttl,
+            """INSERT INTO web_sessions(id, public_id, user_id, stage, created_at, last_used_at, expires_at, remote, user_agent, second_factor_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            hash(cookieValue), s.id, s.userId, s.stage, s.createdAt, s.lastUsedAt, s.expiresAt, s.remote, s.userAgent, s.secondFactorAt,
         )
     }
 
-    fun find(cookieValue: String): WebSession? = db.queryOne(
-        "SELECT user_id, stage FROM web_sessions WHERE id = ? AND expires_at > now()",
-        dk.egernet.factory.security.Tokens.sha256Hex(cookieValue),
-    ) { WebSession(it.uuid("user_id"), it.getString("stage")) }
+    fun find(cookieValue: String, now: Instant, idleSince: Instant): WebSession? = db.queryOne(
+        "SELECT * FROM web_sessions WHERE id = ? AND expires_at > ? AND last_used_at > ?", hash(cookieValue), now, idleSince, map = ::map,
+    )
 
-    fun deleteAllFor(userId: UUID) = db.update("DELETE FROM web_sessions WHERE user_id = ?", userId)
+    fun get(id: UUID): WebSession? = db.queryOne("SELECT * FROM web_sessions WHERE public_id = ?", id, map = ::map)
 
-    fun delete(cookieValue: String) =
-        db.update("DELETE FROM web_sessions WHERE id = ?", dk.egernet.factory.security.Tokens.sha256Hex(cookieValue))
+    fun listFull(userId: UUID, now: Instant, idleSince: Instant): List<WebSession> = db.query(
+        "SELECT * FROM web_sessions WHERE user_id = ? AND stage = 'full' AND expires_at > ? AND last_used_at > ? ORDER BY last_used_at DESC, public_id",
+        userId, now, idleSince, map = ::map,
+    )
 
-    fun purgeExpired() = db.update("DELETE FROM web_sessions WHERE expires_at <= now()")
+    fun touch(id: UUID, at: Instant, remote: String?) =
+        db.update("UPDATE web_sessions SET last_used_at = ?, remote = COALESCE(?, remote) WHERE public_id = ? AND last_used_at < ?", at, remote, id, at)
+
+    fun setSecondFactor(id: UUID, at: Instant) = db.update("UPDATE web_sessions SET second_factor_at = ? WHERE public_id = ?", at, id)
+
+    fun delete(id: UUID): Boolean = db.update("DELETE FROM web_sessions WHERE public_id = ?", id) > 0
+
+    /** Every session of [userId], pending logins too, except [keep]; returns those removed. */
+    fun deleteAllFor(userId: UUID, keep: UUID? = null): List<WebSession> = db.query(
+        "DELETE FROM web_sessions WHERE user_id = ? AND (?::uuid IS NULL OR public_id <> ?) RETURNING *", userId, keep, keep, map = ::map,
+    )
+
+    /** Removes and returns what is over at [now] or was not used since [idleSince]. */
+    fun deleteExpired(now: Instant, idleSince: Instant): List<WebSession> =
+        db.query("DELETE FROM web_sessions WHERE expires_at <= ? OR last_used_at <= ? RETURNING *", now, idleSince, map = ::map)
+
+    /** The users with a session. */
+    fun userIds(): Set<UUID> = db.query("SELECT DISTINCT user_id FROM web_sessions") { it.uuid("user_id") }.toSet()
 }
 
 // ---------------------------------------------------------------- agent sessions

@@ -29,10 +29,11 @@ class Access(
 
     val org get() = cfg.githubOrg
 
-    fun githubToken(u: UserRecord): String? = u.githubTokenEnc?.let { box.decrypt(it, u.username) }
+    /** Null also for a closed account, whatever still runs in its name (docs/ARCHITECTURE.md §4 "Removed users"). */
+    fun githubToken(u: UserRecord): String? = u.githubTokenEnc?.takeIf { users.isActive(u.id) }?.let { box.decrypt(it, u.username) }
 
     fun claudeCredential(u: UserRecord): ClaudeCredential? {
-        val enc = u.claudeCredEnc ?: return null
+        val enc = u.claudeCredEnc?.takeIf { users.isActive(u.id) } ?: return null
         return ClaudeCredential(u.claudeCredKind ?: "oauth_token", box.decrypt(enc, u.username))
     }
 

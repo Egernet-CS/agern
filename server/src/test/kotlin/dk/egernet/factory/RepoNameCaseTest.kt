@@ -84,7 +84,7 @@ class RepoNameCaseTest {
 
         // A token stored before with another spelling.
         val secret = McpAuthenticator.newToken()
-        s.mcpTokens.create(alice.id, "DEMO-APP", "old", Tokens.sha256Hex(secret), s.clock.instant(), null)
+        s.mcpTokens.create(alice.id, "DEMO-APP", "old", Tokens.sha256Hex(secret), s.clock.instant(), s.clock.instant().plusSeconds(3600))
         val grant = runBlocking { s.mcpAuth.authenticate(secret, "local") } as dk.egernet.factory.mcp.McpAuth.Granted
         assertEquals("demo-app", grant.grant.repo)
     }

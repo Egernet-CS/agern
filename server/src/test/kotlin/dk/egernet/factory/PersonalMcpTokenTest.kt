@@ -35,7 +35,7 @@ import kotlin.test.assertTrue
 /** Personal MCP tokens (docs/ARCHITECTURE.md §7 "Personal tokens"). */
 class PersonalMcpTokenTest {
     private val clock = MutableClock()
-    private val world = TestWorld(twoFactor = false, clock = clock, tweak = { it.copy(publicUrl = "http://agern.example/") })
+    private val world = TestWorld(twoFactor = false, clock = clock, tweak = { it.copy(publicUrl = "http://agern.localhost/") })
     private val s = world.services
     @AfterTest fun tearDown() = world.close()
 
@@ -60,7 +60,7 @@ class PersonalMcpTokenTest {
     private fun json(r: String) = AppJson.parseToJsonElement(r)
 
     /** A token created directly through the store, as the create endpoint does. */
-    private fun token(user: String, repo: String = "demo-app", name: String = "laptop", expiresAt: java.time.Instant? = null): Pair<UUID, String> {
+    private fun token(user: String, repo: String = "demo-app", name: String = "laptop", expiresAt: java.time.Instant = clock.instant().plus(Duration.ofDays(90))): Pair<UUID, String> {
         val u = s.users.byUsername(user) ?: world.user(user)
         val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
         val rec = s.mcpTokens.create(u.id, repo, name, Tokens.sha256Hex(secret), clock.instant(), expiresAt)
@@ -108,8 +108,8 @@ class PersonalMcpTokenTest {
         val body = json(created.bodyAsText()).jsonObject
         val secret = body["secret"]!!.jsonPrimitive.content
         assertTrue(secret.startsWith("agern_pat_") && secret.length > 40, secret)
-        assertEquals("http://agern.example/mcp", body["mcpUrl"]!!.jsonPrimitive.content)
-        assertEquals("agern-example-demo-app", body["serverName"]!!.jsonPrimitive.content)
+        assertEquals("http://agern.localhost/mcp", body["mcpUrl"]!!.jsonPrimitive.content)
+        assertEquals("agern-localhost-demo-app", body["serverName"]!!.jsonPrimitive.content)
         val dto = body["token"]!!.jsonObject
         assertEquals("laptop", dto["name"]!!.jsonPrimitive.content)
         assertEquals("demo-app", dto["repo"]!!.jsonPrimitive.content)
@@ -119,10 +119,11 @@ class PersonalMcpTokenTest {
         val id = dto["id"]!!.jsonPrimitive.content
 
         // Same name (case-insensitive) for the same project: 409; another project is fine.
-        assertEquals("mcp_token_name_taken", json(alice.create("""{"name":"LAPTOP","repo":"demo-app","expiresInDays":null}""").bodyAsText())
+        assertEquals("mcp_token_name_taken", json(alice.create("""{"name":"LAPTOP","repo":"demo-app","expiresInDays":30}""").bodyAsText())
             .jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
         clock.advance(Duration.ofSeconds(1))
-        assertEquals(200, alice.create("""{"name":"laptop","repo":"private-lab","expiresInDays":null}""").status.value)
+        assertEquals(200, alice.create("""{"name":"laptop","repo":"private-lab","expiresInDays":30}""").status.value)
+        assertEquals(400, alice.create("""{"name":"forever","repo":"demo-app","expiresInDays":null}""").status.value, "every token expires")
 
         // The secret appears in no other answer.
         val list = alice.get("/api/me/mcp-tokens").bodyAsText()
@@ -137,15 +138,15 @@ class PersonalMcpTokenTest {
         assertEquals(2, json(all).jsonArray.size)
         assertFalse(all.contains(secret) || all.contains(Tokens.sha256Hex(secret)))
 
-        // It works on /mcp, through a reverse proxy too.
+        // It works on /mcp.
         val mcp = createClient { }
         suspend fun init(secretValue: String) = mcp.post("/mcp") {
-            header("Authorization", "Bearer $secretValue"); header("X-Forwarded-For", "203.0.113.9")
+            header("Authorization", "Bearer $secretValue")
             contentType(ContentType.Application.Json); setBody(rpcBody("initialize"))
         }
         assertEquals(200, init(secret).status.value)
         // Browsers may not call it.
-        assertEquals(403, mcp.post("/mcp") { header("Origin", "http://agern.example"); header("Authorization", "Bearer $secret"); setBody(rpcBody("ping")) }.status.value)
+        assertEquals(403, mcp.post("/mcp") { header("Origin", "http://agern.localhost"); header("Authorization", "Bearer $secret"); setBody(rpcBody("ping")) }.status.value)
 
         // Revoke: another user's token or an unknown id is 404; the owner's revocation is immediate.
         assertEquals(404, bob.revoke("/api/me/mcp-tokens/$id").status.value)
@@ -171,7 +172,7 @@ class PersonalMcpTokenTest {
                 "mcp_token_created \"laptop\" for demo-app", "mcp_token_created \"laptop\" for private-lab",
                 "mcp_token_revoked \"laptop\" for demo-app", "mcp_token_revoked \"laptop\" for private-lab by admin root",
             ),
-            audit,
+            audit.map { it.substringBefore(", expires ") },
         )
         val anyRow = s.db.query("SELECT * FROM auth_audit") { rs -> (1..rs.metaData.columnCount).joinToString { rs.getString(it) ?: "" } }
         assertFalse(anyRow.any { it.contains(secret) })
@@ -266,14 +267,14 @@ class PersonalMcpTokenTest {
 
     @Test
     fun `server names are derived from the instance and the project`() {
-        assertEquals("agern-example-agern", McpIdentity.serverName("https://agern.example", "agern"))
+        assertEquals("agern-localhost-agern", McpIdentity.serverName("https://agern.localhost", "agern"))
         assertEquals("agern-localhost-8080-demo-app", McpIdentity.serverName("http://localhost:8080", "demo-app"))
         assertEquals("agern-lab-internal-tools", McpIdentity.serverName("https://LAB:443/", "Internal.Tools"))
         assertEquals("agern-factory-example-org-my-repo", McpIdentity.serverName("https://factory.example.org", "--my__repo--"))
         assertEquals("localhost:8080", McpIdentity.instance("http://localhost:8080/"))
-        val long = McpIdentity.serverName("https://agern.example", "a".repeat(40) + "-" + "b".repeat(40))
+        val long = McpIdentity.serverName("https://agern.localhost", "a".repeat(40) + "-" + "b".repeat(40))
         assertEquals(64, long.length)
-        val cut = McpIdentity.serverName("https://agern.example", "x".repeat(44) + "-yyyy")
+        val cut = McpIdentity.serverName("https://agern.localhost", "x".repeat(44) + "-yyyy")
         assertTrue(cut.length <= 64 && !cut.endsWith("-") && Regex("^[a-z0-9][a-z0-9-]*$").matches(cut), cut)
     }
 
@@ -283,15 +284,15 @@ class PersonalMcpTokenTest {
         val (_, secret) = token("alice")
         val init = result(secret, rpcBody("initialize", """{"protocolVersion":"2025-06-18"}"""))
         val info = init["serverInfo"]!!.jsonObject
-        assertEquals("agern-example-demo-app", info["name"]!!.jsonPrimitive.content)
-        assertEquals("Agern · test-org/demo-app (agern.example)", info["title"]!!.jsonPrimitive.content)
+        assertEquals("agern-localhost-demo-app", info["name"]!!.jsonPrimitive.content)
+        assertEquals("Agern · test-org/demo-app (agern.localhost)", info["title"]!!.jsonPrimitive.content)
         val instructions = init["instructions"]!!.jsonPrimitive.content
-        assertTrue(instructions.contains("http://agern.example") && instructions.contains("test-org/demo-app") && instructions.contains("alice"), instructions)
+        assertTrue(instructions.contains("http://agern.localhost") && instructions.contains("test-org/demo-app") && instructions.contains("alice"), instructions)
 
         val tools = result(secret, rpcBody("tools/list"))["tools"]!!.jsonArray.map { it.jsonObject }
         assertEquals(McpRegistry.PERSONAL_TOOLS, tools.map { it["name"]!!.jsonPrimitive.content }.toSet())
         assertFalse("factory_generate_image" in McpRegistry.PERSONAL_TOOLS)
-        assertTrue(tools.all { it["description"]!!.jsonPrimitive.content.startsWith("[test-org/demo-app on agern.example] ") })
+        assertTrue(tools.all { it["description"]!!.jsonPrimitive.content.startsWith("[test-org/demo-app on agern.localhost] ") })
     }
 
     @Test
@@ -441,7 +442,7 @@ class PersonalMcpTokenTest {
             streaming.user("alice")
             val u = streaming.services.users.byUsername("alice")!!
             val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
-            streaming.services.mcpTokens.create(u.id, "demo-app", "laptop", Tokens.sha256Hex(secret), clock.instant(), null)
+            streaming.services.mcpTokens.create(u.id, "demo-app", "laptop", Tokens.sha256Hex(secret), clock.instant(), clock.instant().plus(Duration.ofDays(90)))
             testApplication {
                 application { agernModule(streaming.services) }
                 val r = createClient { }.post("/mcp") {
