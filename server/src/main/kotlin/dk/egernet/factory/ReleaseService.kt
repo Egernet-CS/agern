@@ -388,7 +388,7 @@ class ReleaseService(
      * checks no GitHub rule requires. Only the release's owner, admins included in the refusal (§4: they may stop, never
      * drive); visibility first (404).
      */
-    suspend fun approve(user: UserRecord, id: UUID, despiteChecks: Boolean = false): ReleaseRecord {
+    suspend fun approve(user: UserRecord, id: UUID, despiteChecks: Boolean = false, approvalKey: String? = null): ReleaseRecord {
         val r = visible(user, id)
         if (!r.started) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
         requireOwner(user, r)
@@ -399,7 +399,7 @@ class ReleaseService(
             )
         }
         access.requireClient(user)
-        return merger.approve(user, id, despiteChecks)
+        return merger.approve(user, id, despiteChecks, approvalKey)
     }
 
     /**

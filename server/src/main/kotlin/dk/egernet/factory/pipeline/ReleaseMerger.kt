@@ -12,6 +12,7 @@ import dk.egernet.factory.ReleaseEventKind
 import dk.egernet.factory.ReleaseGateDto
 import dk.egernet.factory.ReleaseGateState
 import dk.egernet.factory.RunCheckItemDto
+import dk.egernet.factory.ReleaseHeadReviewDto
 import dk.egernet.factory.RunChecksDto
 import dk.egernet.factory.ReleaseMergeMethod
 import dk.egernet.factory.ReleaseMergeState
@@ -323,11 +324,13 @@ class ReleaseMerger(
     /**
      * Merges a `ready`, complete, conflict-free release into the default branch as its [owner] (already checked to be
      * the owner): rebase (or a merge commit where rebase merging is disabled or GitHub cannot rebase the branch), never
-     * squash. Refusals change nothing on GitHub. Serialised per release: a second approval finds the release `released` (409 `release_not_ready`).
+     * squash. The approval covers the head commits and target branches [approvalKey] names ([ReleaseRecord.approvalKey]), or
+     * without it the ones Agern last recorded, never newer ones (409 `release_head_changed`; docs/ARCHITECTURE.md §6 "What
+     * an approval covers"). Refusals change nothing on GitHub. Serialised per release: a second approval finds the release `released` (409 `release_not_ready`).
      */
-    suspend fun approve(owner: UserRecord, id: UUID, despiteChecks: Boolean = false): ReleaseRecord {
+    suspend fun approve(owner: UserRecord, id: UUID, despiteChecks: Boolean = false, approvalKey: String? = null): ReleaseRecord {
         try {
-            locks.of(id).withLock { approveLocked(owner, id, despiteChecks) }
+            locks.of(id).withLock { approveLocked(owner, id, despiteChecks, approvalKey) }
         } finally {
             publish(id)
         }
@@ -713,6 +716,7 @@ class ReleaseMerger(
             )
             return
         }
+        if (needsPerson(id, client)) return
         log.info("Release {} is ready, clean and green: merging it automatically for {}", id, owner.username)
         try {
             mergeLocked(owner, r, pr, method, headSha, client, automatic = true)
@@ -899,8 +903,18 @@ class ReleaseMerger(
 
     private fun notReady(r: ReleaseRecord) = conflict("Release is ${statusLabel(r.status)}, not ready to release", "release_not_ready")
 
-    private suspend fun approveLocked(owner: UserRecord, id: UUID, despiteChecks: Boolean) {
+    /** 409 `release_head_changed` unless what [now] would merge is what [seen], the approver's view, named. */
+    private fun requireSeen(now: ReleaseRecord, seen: String?) {
+        if (now.approvalKey != null && now.approvalKey == seen) return
+        throw conflict(
+            "The commits or target of release \"${now.name}\" changed since you looked. Nothing was merged. Look at the release again, then approve.",
+            "release_head_changed",
+        )
+    }
+
+    private suspend fun approveLocked(owner: UserRecord, id: UUID, despiteChecks: Boolean, approvalKey: String?) {
         val r = current(id)
+        val seen = approvalKey ?: r.approvalKey
         if (r.status != ReleaseStatus.READY) throw notReady(r)
         if (r.syncState == ReleaseSyncState.RUNNING) {
             throw conflict(
@@ -918,7 +932,7 @@ class ReleaseMerger(
         if (r.merged.isEmpty()) throw conflict("Nothing was merged into the release branch, so there is nothing to release.", "release_empty")
         val client = access.client(owner) ?: throw dk.egernet.factory.unprocessable("Register a GitHub token in Settings first", "github_token_missing")
         if (r.multiRepo) {
-            approveMultiLocked(owner, id, client, despiteChecks)
+            approveMultiLocked(owner, id, client, despiteChecks, seen)
             return
         }
 
@@ -939,6 +953,7 @@ class ReleaseMerger(
             )
             else -> throw conflict(now.notice ?: "Could not read the repository's merge settings; check again.", "release_merge_failed")
         }
+        requireSeen(now, seen)
         // A fresh read for the head commit: GitHub refuses the merge if the release branch moves after this.
         val head = io { client.getPull(org, now.repo, pr) }
         if (head?.mergeable == false) {
@@ -1009,8 +1024,8 @@ class ReleaseMerger(
      */
     private suspend fun recordApproval(owner: UserRecord, r: ReleaseRecord, clearNotice: Boolean) {
         val key = r.headKey ?: throw conflict("The head commit of the release pull request is not known yet; check again.", "release_merge_failed")
-        if (r.approvalPending && r.approvedKey == key) return
-        io { store.setApproval(r.id, owner.id, clock.instant(), key) }
+        if (r.approvalPending && r.approvedKey == key && r.approvedBase == r.targetKey) return
+        io { store.setApproval(r.id, owner.id, clock.instant(), key, r.targetKey) }
         if (clearNotice) setNotice(r.id, null)
         val g = r.gate()
         val sha7 = r.gateSlots.orEmpty().mapNotNull { it.sha?.take(7) }.joinToString(", ")
@@ -1075,6 +1090,10 @@ class ReleaseMerger(
                 "`$branch` has a new commit (`${r.approvedKey.take(7)}` → `${key.take(7)}`)"
             } else "`$branch` has new commits"
             withdrawLocked(r, "The approval by $name was withdrawn: $what. Look at it, then approve again.")
+            return true
+        }
+        if (key != null && r.targetKey != r.approvedBase) {
+            withdrawLocked(r, "The approval by $name was withdrawn: it was not given for the branch the release merges into now. Look at it, then approve again.")
             return true
         }
         if (refusal != null) {
@@ -1208,6 +1227,7 @@ class ReleaseMerger(
             setNotice(now.id, p.text)
             throw conflict(p.text, "release_${p.code}")
         }
+        requireTarget(now, pr, headSha, client)
         suspend fun merge(m: String) = io {
             client.mergePull(org, now.repo, pr, m, if (m == ReleaseMergeMethod.MERGE) "Release ${now.release.name} (#$pr)" else null, headSha)
         }
@@ -1240,6 +1260,72 @@ class ReleaseMerger(
         }
         if (used != method) io { store.setMergeMethod(now.id, used, now.memberRepo) }
         return used to sha
+    }
+
+    /**
+     * The last read before a merge (docs/ARCHITECTURE.md §6 "What an approval covers"): the pull request still has head
+     * [headSha] and still merges into the slot's target in the slot's repository. GitHub's merge pins only the head.
+     */
+    private suspend fun requireTarget(now: Slot, pr: Int, headSha: String?, client: GitHubClient) {
+        val info = try {
+            io { client.getPull(org, now.repo, pr) }
+        } catch (e: GitHubException) {
+            throw conflict("Could not read pull request ${prRef(now, pr)} before merging it: ${e.message}. Nothing was merged.", "release_merge_failed")
+        }
+        val repo = info?.base?.repo?.fullName.orEmpty()
+        val problem = when {
+            info == null -> "it could not be read"
+            repo.isNotEmpty() && !repo.equals("$org/${now.repo}", ignoreCase = true) -> "it now belongs to another repository"
+            now.target == null || info.base.ref != now.target ->
+                "it merges into `${info.base.ref.replace("`", "'").take(200)}`, not into `${now.target ?: "the default branch"}`; change its base branch back on GitHub"
+            headSha == null || info.head.sha != headSha -> "${branchText(now)} has new commits"
+            else -> return
+        }
+        val text = "Pull request ${prRef(now, pr)} is not what was approved: $problem. Look at it, then approve again."
+        refusedEvent(now, text)
+        setNotice(now.id, text)
+        throw conflict(text, "release_target_changed")
+    }
+
+    /**
+     * What the current head commits of release [id] contain that no run of Agern put there (docs/ARCHITECTURE.md §6 "What an
+     * approval covers"), stored for the release page. A person's approval covers it; an automatic release waits for one.
+     * Anything that cannot be read completely counts as something to look at. Null while the head commits are not known.
+     */
+    private suspend fun reviewHead(id: UUID, client: GitHubClient): ReleaseHeadReviewDto? {
+        val r = current(id)
+        val key = r.headKey ?: return null
+        r.headReview?.takeIf { it.key == key && it.clean }?.let { return it }
+        var foreign = 0
+        var error: String? = null
+        for (s in r.gateSlots.orEmpty()) {
+            val cmp = try {
+                io { client.compare(org, s.repo, s.target ?: return@io null, s.sha!!) }
+            } catch (e: GitHubException) {
+                log.info("Release {}: the commits of {} could not be read: {}", id, s.ref, e.message)
+                null
+            }
+            if (cmp == null || !cmp.commitsComplete) {
+                error = "The commits of pull request ${s.ref} could not all be read."
+                continue
+            }
+            val known = io { store.commits(id, s.repo) }
+            foreign += cmp.commits.count { it !in known }
+        }
+        val review = ReleaseHeadReviewDto(key, foreign, error)
+        if (review != r.headReview) io { store.setHeadReview(id, review) }
+        return review
+    }
+
+    /** Whether an automatic release must wait for a person because of [reviewHead]; the notice then says why. */
+    private suspend fun needsPerson(id: UUID, client: GitHubClient): Boolean {
+        val h = reviewHead(id, client) ?: return true
+        if (h.clean) return false
+        val r = current(id)
+        val why = h.error ?: ("${h.foreignCommits} commit${if (h.foreignCommits == 1) "" else "s"} on `${r.branch}` " +
+            "${if (h.foreignCommits == 1) "was" else "were"} not put there by Agern's runs.")
+        setNotice(id, "$why The release is not merged automatically: look at its pull request, then approve it by hand.")
+        return true
     }
 
     private fun methodUnavailable(msg: String) = conflict(msg, "release_merge_method_unavailable")
@@ -1633,6 +1719,7 @@ class ReleaseMerger(
                     "Release ${r.name}: point ${changed.keys.joinToString(", ")} at $branch"
                 }
                 val commit = io { client.createGitlinksCommit(org, r.repo, tip, changed, message) }
+                io { store.addCommits(r.id, r.repo, listOf(commit)) }
                 io { client.forceUpdateBranch(org, r.repo, branch, commit, force = false) }
                 log.info("Release {}: moved the submodule pointers {} on {}", r.id, changed.keys, branch)
                 return null
@@ -1680,7 +1767,7 @@ class ReleaseMerger(
      * that changes nothing on GitHub is checked for all unmerged release pull requests first ([planMerges]), then
      * [mergeMulti] merges them in order. Merged pull requests are never merged again.
      */
-    private suspend fun approveMultiLocked(owner: UserRecord, id: UUID, client: GitHubClient, despiteChecks: Boolean) {
+    private suspend fun approveMultiLocked(owner: UserRecord, id: UUID, client: GitHubClient, despiteChecks: Boolean, seen: String?) {
         evaluateLocked(id, becameReady = false, Trigger.APPROVAL)
         val now = current(id)
         if (now.status == ReleaseStatus.RELEASED) return
@@ -1691,6 +1778,7 @@ class ReleaseMerger(
         } catch (e: ApiException) {
             throw stopPartway(id, client, attempt, e, emptyList())
         }
+        requireSeen(now, seen)
         // The gate after every refusal that changes nothing on GitHub (docs/ARCHITECTURE.md §6 "Approving a release").
         if (!gateStep(owner, current(id), despiteChecks)) return
         mergeApproved(owner, id) { mergeMulti(owner, id, plan, client, automatic = false, attempt) }
@@ -1782,11 +1870,26 @@ class ReleaseMerger(
                 recordMergeState(projectSlot(r), ReleaseMergeState.CONFLICT, client)
                 throw conflict("`$branch` no longer merges cleanly into `${r.targetBranch}`.", "release_conflict")
             }
-            val (used, sha) = mergeSlot(owner, projectSlot(r), project.pr, project.method, fresh?.head?.sha?.takeIf { it.isNotEmpty() }, client)
+            val head = fresh?.head?.sha?.takeIf { it.isNotEmpty() }
+            requireOnlyPointers(r, project, head, client)
+            val (used, sha) = mergeSlot(owner, projectSlot(r), project.pr, project.method, head, client)
             finishLocked(id, used, sha, owner, automatic)
         } catch (e: Exception) {
             throw stopPartway(id, client, attempt, e, emptyList())
         }
+    }
+
+    /**
+     * After the submodule pointers moved, the project repository's release branch may differ from the approved commit
+     * only by commits Agern made itself: 409 `release_target_changed` otherwise, also when that cannot be read.
+     */
+    private suspend fun requireOnlyPointers(r: ReleaseRecord, project: Planned, head: String?, client: GitHubClient) {
+        val approved = project.headSha
+        if (head != null && head == approved) return
+        val ours = io { store.commits(r.id, r.repo) }
+        val cmp = if (head == null || approved == null) null else runCatching { io { client.compare(org, r.repo, approved, head) } }.getOrNull()
+        if (cmp != null && cmp.commitsComplete && cmp.behindBy == 0 && cmp.commits.all { it in ours }) return
+        throw conflict("`${r.branch}` has new commits since the approval. Look at it, then approve again.", "release_target_changed")
     }
 
     /**
@@ -1894,6 +1997,7 @@ class ReleaseMerger(
             )
             return
         }
+        if (needsPerson(id, client)) return
         log.info("Release {} is ready, clean and green in every repository: merging it automatically for {}", id, owner.username)
         val attempt = Attempt()
         try {

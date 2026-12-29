@@ -160,6 +160,9 @@ interface GitOps {
     fun commitsAhead(worktree: Path, baseRef: String, home: Path): Int
     /** The commit the worktree has checked out (`git rev-parse HEAD`). */
     fun head(worktree: Path, home: Path): String
+
+    /** The commits reachable from [head] but from none of [known] (commits or refs), newest first. Blocking. */
+    fun newCommits(worktree: Path, head: String, known: List<String>, home: Path): List<String> = emptyList()
     /**
      * Writes `git archive --format=tar.gz <sha>` of [worktree] to [file] (a sandbox VM deploy, docs/SANDBOX-VMS.md):
      * only committed content, no submodule content. [sha] is a full commit id. Throws [GitException] when git fails.
@@ -644,6 +647,9 @@ class CliGitOps(
         git(worktree, home, null, "rev-list", "--count", "$baseRef..HEAD").trim().toIntOrNull() ?: 0
 
     override fun head(worktree: Path, home: Path): String = git(worktree, home, null, "rev-parse", "HEAD", timeoutSec = 60).trim()
+
+    override fun newCommits(worktree: Path, head: String, known: List<String>, home: Path): List<String> =
+        git(worktree, home, null, "rev-list", head, "--not", *known.toTypedArray(), "--", timeoutSec = 120).lines().map { it.trim() }.filter { it.isNotEmpty() }
 
     override fun archiveHead(worktree: Path, sha: String, file: Path, home: Path) {
         require(SHA_RE.matches(sha)) { "Invalid commit id" }

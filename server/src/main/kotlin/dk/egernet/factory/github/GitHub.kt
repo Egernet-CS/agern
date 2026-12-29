@@ -121,6 +121,32 @@ data class GhComment(val user: GhLogin? = null, val body: String? = null, @Seria
 /** The repository of a pull request's head or base: `owner/name`. */
 @Serializable data class GhHeadRepo(@SerialName("full_name") val fullName: String = "")
 
+/** One file a comparison changes; [previousFilename] is set for a renamed file. */
+@Serializable data class GhChangedFile(
+    val filename: String = "", val status: String = "modified", @SerialName("previous_filename") val previousFilename: String? = null,
+)
+
+@Serializable private data class GhCommitRef(val sha: String = "")
+
+@Serializable private data class GhComparisonPage(
+    @SerialName("total_commits") val totalCommits: Int = 0, @SerialName("behind_by") val behindBy: Int = 0,
+    val commits: List<GhCommitRef> = emptyList(), val files: List<GhChangedFile> = emptyList(),
+)
+
+/**
+ * What commit `head` has that `base` has not ([GitHubClient.compare]): its [commits] (SHAs, oldest first) and the [files]
+ * they change since the merge base. [commitsComplete] and [filesComplete] are false when GitHub did not list all of them:
+ * the caller must then not conclude anything from what is missing. [behindBy]: commits only `base` has.
+ */
+data class GhComparison(
+    val commits: List<String>, val commitsComplete: Boolean, val files: List<GhChangedFile>, val filesComplete: Boolean, val behindBy: Int = 0,
+) {
+    companion object {
+        /** GitHub lists at most this many files of a comparison, without saying when there are more. */
+        const val MAX_FILES = 300
+    }
+}
+
 /** A GitHub release ([GitHubClient.releaseByTag], [GitHubClient.createRelease]): its page. */
 @Serializable data class GhRelease(@SerialName("html_url") val htmlUrl: String = "")
 
@@ -623,6 +649,11 @@ interface GitHubClient {
         throw GitHubException(501, "Re-running workflow runs is not supported")
     /** How many users approve pull request [number] ([GhBranchRules.approvals] over its reviews). */
     fun approvingReviews(org: String, repo: String, number: Int): Int = 0
+    /**
+     * Compares [head] (a commit SHA) with [base] (a branch or commit): `GET /repos/{o}/{r}/compare/{base}...{head}`. Bound
+     * to that commit, whatever the pull request's head is meanwhile. Refusals surface as [GitHubException].
+     */
+    fun compare(org: String, repo: String, base: String, head: String): GhComparison
     /** Whether commit [sha] exists in [repo] (`GET /repos/{o}/{r}/commits/{sha}`: 404 and 422 mean it does not). */
     fun commitExists(org: String, repo: String, sha: String): Boolean
     /** The commit the gitlink (submodule pointer) at [path] points at on [ref]; null when [path] is no gitlink there. */
@@ -1006,6 +1037,25 @@ class HttpGitHub(
             val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/pulls/$number")
             if (r.statusCode() == 404) return null
             return AppJson.decodeFromString(GhPullInfo.serializer(), ok(r, "GET pull request"))
+        }
+
+        override fun compare(org: String, repo: String, base: String, head: String): GhComparison {
+            val commits = mutableListOf<String>()
+            var first: GhComparisonPage? = null
+            var page = 1
+            while (true) {
+                val r = send("GET", "/repos/${enc(org)}/${enc(repo)}/compare/${enc(base)}...${enc(head)}?per_page=100&page=$page")
+                val p = AppJson.decodeFromString(GhComparisonPage.serializer(), ok(r, "compare commits"))
+                // The files come with the first page only.
+                if (first == null) first = p
+                commits += p.commits.map { it.sha }
+                if (p.commits.isEmpty() || commits.size >= first.totalCommits || page >= 20) break
+                page++
+            }
+            return GhComparison(
+                commits, commits.size == first!!.totalCommits && commits.none { it.isEmpty() },
+                first.files, first.files.size < GhComparison.MAX_FILES && first.files.none { it.filename.isEmpty() }, first.behindBy,
+            )
         }
 
         override fun listPulls(org: String, repo: String, base: String, state: String): List<GhPullListItem> = paged(

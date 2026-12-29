@@ -164,6 +164,10 @@ data class ReleaseRecord(
     /** The owner's approval that waits for the checks (docs/ARCHITECTURE.md §6 "Releasing"): who, when, for which head. */
     val approvedById: UUID? = null, val approvedByUsername: String? = null, val approvedByDisplayName: String? = null,
     val approvedAt: Instant? = null, val approvedKey: String? = null,
+    /** The target branches the approval was given for ([targetKey]). */
+    val approvedBase: String? = null,
+    /** What the last looked at head commits contain that a person must look at. */
+    val headReview: dk.egernet.factory.ReleaseHeadReviewDto? = null,
     /** The head key GitHub last refused to merge because of its required checks, and when (§6 "GitHub refuses the merge"). */
     val mergeBlockedKey: String? = null, val mergeBlockedAt: Instant? = null,
     /** The approval history, newest first (only [ReleaseStore.get] loads it). */
@@ -250,6 +254,20 @@ data class ReleaseRecord(
             if (slots.any { it.sha == null }) return null
             if (!multiRepo) return slots.single().sha
             val text = slots.map { "${it.repo}:${it.sha}" }.sorted().joinToString("\n")
+            return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+        }
+
+    /** The target branches of the unmerged release pull requests, `<repo>:<branch>` sorted; null when one is not known. */
+    val targetKey: String?
+        get() {
+            val slots = gateSlots ?: return null
+            return slots.map { "${it.repo}:${it.target ?: return null}" }.sorted().joinToString("\n")
+        }
+
+    /** [headKey] and [targetKey] as one value: what an approval given now covers. */
+    val approvalKey: String?
+        get() {
+            val text = "${headKey ?: return null}\n${targetKey ?: return null}"
             return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
         }
 
@@ -379,6 +397,8 @@ data class ReleaseRecord(
             ReleaseGitHubReleaseDto(githubReleaseMode, githubReleaseState, githubReleaseUrl, githubReleaseDetail)
         } else null,
         pulls = pullsDto(),
+        approvalKey = if (status == ReleaseStatus.READY) approvalKey else null,
+        headReview = headReview?.takeIf { it.key == headKey && status == ReleaseStatus.READY },
     )
 
     /** The open external pull requests that are not items of the order (a warning when the release is ready). */
@@ -562,7 +582,10 @@ class ReleaseStore(private val db: Db) {
         checksInfo = decodeInfo(rs.getString("checks_info")),
         approvedById = rs.uuidOrNull("approved_by"), approvedByUsername = rs.getString("approved_by_username"),
         approvedByDisplayName = rs.getString("approved_by_display_name"), approvedAt = rs.instantOrNull("approved_at"),
-        approvedKey = rs.getString("approved_key"), mergeBlockedKey = rs.getString("merge_blocked_key"),
+        approvedKey = rs.getString("approved_key"), approvedBase = rs.getString("approved_base"),
+        headReview = rs.getString("head_review")?.let {
+            runCatching { AppJson.decodeFromString(dk.egernet.factory.ReleaseHeadReviewDto.serializer(), it) }.getOrNull()
+        }, mergeBlockedKey = rs.getString("merge_blocked_key"),
         mergeBlockedAt = rs.instantOrNull("merge_blocked_at"),
         tagName = rs.getString("tag_name"), tagState = rs.getString("tag_state"), tagSha = rs.getString("tag_sha"),
         tagDetail = rs.getString("tag_detail"), githubReleaseMode = rs.getString("github_release_mode"),
@@ -770,14 +793,28 @@ class ReleaseStore(private val db: Db) {
         id, at, kind, actor, text.take(2000),
     )
 
-    /** Records the approval of a `ready` release by [by] for head key [key]; false when it is not ready. */
-    fun setApproval(id: UUID, by: UUID, at: Instant, key: String): Boolean = db.update(
-        "UPDATE releases SET approved_by = ?, approved_at = ?, approved_key = ? WHERE id = ? AND status = 'ready'", by, at, key, id,
+    /** Records the approval of a `ready` release by [by] for head key [key] into [targets]; false when it is not ready. */
+    fun setApproval(id: UUID, by: UUID, at: Instant, key: String, targets: String?): Boolean = db.update(
+        "UPDATE releases SET approved_by = ?, approved_at = ?, approved_key = ?, approved_base = ? WHERE id = ? AND status = 'ready'", by, at, key, targets, id,
     ) == 1
+
+    /** Remembers that Agern put [shas] on release [id]'s branch in [repo] (docs/ARCHITECTURE.md §6 "What an approval covers"). */
+    fun addCommits(id: UUID, repo: String, shas: Collection<String>) {
+        for (sha in shas) db.update("INSERT INTO release_commits(release_id, repo, sha) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", id, repo, sha)
+    }
+
+    /** The commits Agern put on release [id]'s branch in [repo]. */
+    fun commits(id: UUID, repo: String): Set<String> =
+        db.query("SELECT sha FROM release_commits WHERE release_id = ? AND repo = ?", id, repo) { it.getString("sha") }.toSet()
+
+    fun setHeadReview(id: UUID, review: dk.egernet.factory.ReleaseHeadReviewDto) = db.update(
+        "UPDATE releases SET head_review = ? WHERE id = ?",
+        JsonbParam(AppJson.encodeToString(dk.egernet.factory.ReleaseHeadReviewDto.serializer(), review)), id,
+    )
 
     /** Clears a pending approval; true when there was one. */
     fun clearApproval(id: UUID): Boolean = db.update(
-        "UPDATE releases SET approved_by = NULL, approved_at = NULL, approved_key = NULL WHERE id = ? AND approved_at IS NOT NULL", id,
+        "UPDATE releases SET approved_by = NULL, approved_at = NULL, approved_key = NULL, approved_base = NULL WHERE id = ? AND approved_at IS NOT NULL", id,
     ) == 1
 
     /** GitHub refused to merge head key [key] because of its required checks, at [at]; null clears it. */

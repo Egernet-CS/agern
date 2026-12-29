@@ -466,6 +466,13 @@ data class ReleaseDto(
      * §6 "External pull requests"): open ones by ascending number, then at most 50 merged and closed ones, newest first.
      */
     val pulls: List<ReleasePullDto> = emptyList(),
+    /**
+     * What an approval given now covers (docs/ARCHITECTURE.md §6 "What an approval covers"): the head commits and target
+     * branches of the open release pull requests, as one opaque value the approval sends back; null when not known.
+     */
+    val approvalKey: String? = null,
+    /** What the current head commits contain that a person must look at; null until they were looked at. */
+    val headReview: ReleaseHeadReviewDto? = null,
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -930,6 +937,16 @@ data class RunChecksDto(
     val name: String, val state: String, val conclusion: String? = null, val url: String? = null,
     val required: Boolean = false, val expected: Boolean = false,
 )
+
+/**
+ * What the head commits [key] of a release contain that a person must look at, so that an automatic release waits for one
+ * (docs/ARCHITECTURE.md §6 "What an approval covers"): [foreignCommits] that no run of Agern put there. [error]: why it
+ * could not be determined (counts as something to look at).
+ */
+@Serializable
+data class ReleaseHeadReviewDto(val key: String, val foreignCommits: Int = 0, val error: String? = null) {
+    val clean: Boolean get() = foreignCommits == 0 && error == null
+}
 
 /** Ways to retry a failed run (docs/ARCHITECTURE.md §6 "Retrying a run"). */
 object RetryMode {

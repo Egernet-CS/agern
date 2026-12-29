@@ -196,6 +196,28 @@ class ReleaseSyncGitTest {
     // ------------------------------------------------------------ CliGitOps against a local bare remote
 
     @Test
+    fun `the new commits of a sync are its own, not the target's and not those already on the release branch`() {
+        val git = CliGitOps(System.getenv("PATH") ?: "/usr/bin:/bin", "https://github.invalid/", localOnly = true)
+        val repo = Files.createDirectories(tmp.resolve("new-commits"))
+        gitIn(repo, "init", "-q", "-b", "main")
+        fun commit(name: String): String {
+            write(repo, name, name)
+            gitIn(repo, "add", "-A"); gitIn(repo, "commit", "-q", "-m", name)
+            return sha(repo, "HEAD")
+        }
+        commit("base")
+        gitIn(repo, "checkout", "-q", "-b", "release/x")
+        val start = commit("already-there")
+        gitIn(repo, "checkout", "-q", "main")
+        commit("target")
+        gitIn(repo, "checkout", "-q", "release/x")
+        gitIn(repo, "merge", "-q", "--no-edit", "main")
+        val merge = sha(repo, "HEAD")
+        val fix = commit("fix")
+        assertEquals(listOf(fix, merge), git.newCommits(repo, fix, listOf(start, "main"), tmp))
+    }
+
+    @Test
     fun `behind counts, merge states and fast-forward-only pushes`() {
         val home = tmp.resolve("home").also { Files.createDirectories(it) }
         val git = CliGitOps(System.getenv("PATH") ?: "/usr/bin:/bin", "https://github.invalid/", localOnly = false)

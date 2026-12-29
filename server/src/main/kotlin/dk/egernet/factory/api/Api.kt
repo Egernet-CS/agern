@@ -142,7 +142,11 @@ private suspend fun ApplicationCall.approveReq(): dk.egernet.factory.ApproveReq 
     }
 }
 /** `POST /api/releases/{id}/approve`: [despiteChecks] releases over checks no GitHub rule requires (web only). */
-@Serializable data class ApproveReleaseReq(val despiteChecks: Boolean = false)
+@Serializable data class ApproveReleaseReq(
+    val despiteChecks: Boolean = false,
+    /** [dk.egernet.factory.ReleaseDto.approvalKey] as the owner saw it. */
+    val approvalKey: String? = null,
+)
 private suspend fun ApplicationCall.approveReleaseReq(): ApproveReleaseReq {
     val text = receiveText()
     if (text.isBlank()) return ApproveReleaseReq()
@@ -1052,7 +1056,8 @@ private fun Route.releaseRoutes(s: Services) {
     post("/releases/{id}/approve") {
         val u = call.requireUser(s)
         val id = uuidParam("id")
-        call.respond(s.releaseDto(u, s.releases.approve(u, id, despiteChecks = call.approveReleaseReq().despiteChecks)))
+        val req = call.approveReleaseReq()
+        call.respond(s.releaseDto(u, s.releases.approve(u, id, req.despiteChecks, req.approvalKey)))
     }
     // Withdraws an approval that waits for checks (docs/ARCHITECTURE.md §6 "Approved, waiting for checks"): owner or admin.
     delete("/releases/{id}/approval") {

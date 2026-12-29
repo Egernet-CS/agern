@@ -42,6 +42,15 @@ class HttpGitHubPullFieldsTest {
                      "base":{"ref":"release/1.0"}},
                     {"number":13,"html_url":"https://github.com/acme/app/pull/13","state":"closed","title":"Gone fork",
                      "head":{"ref":"x","sha":"f","repo":null},"base":{"ref":"release/1.0"}}]"""
+                // 150 commits on two pages, the files on the first; then a comparison with as many files as GitHub ever lists.
+                path == "/repos/acme/app/compare/release%2F1.0...${"a".repeat(40)}" -> {
+                    val second = ex.requestURI.rawQuery.contains("&page=2")
+                    val commits = (if (second) 101..150 else 1..100).joinToString(",") { """{"sha":"c$it"}""" }
+                    val files = if (second) "[]" else """[{"filename":"b.txt","status":"renamed","previous_filename":".github/workflows/a.yml"}]"""
+                    200 to """{"status":"ahead","total_commits":150,"behind_by":2,"commits":[$commits],"files":$files}"""
+                }
+                path == "/repos/acme/app/compare/main...many" ->
+                    200 to """{"total_commits":2,"commits":[{"sha":"c1"}],"files":[${(1..300).joinToString(",") { """{"filename":"f$it"}""" }}]}"""
                 else -> 404 to """{"message":"Not Found"}"""
             }
             val bytes = out.toByteArray()
@@ -65,6 +74,18 @@ class HttpGitHubPullFieldsTest {
         assertFalse(old.draft)
         assertNull(old.user)
         assertNull(old.head.repo)
+    }
+
+    @Test
+    fun `a comparison reads every page of commits and says when GitHub did not list everything`() {
+        val c = client.compare("acme", "app", "release/1.0", "a".repeat(40))
+        assertEquals((1..150).map { "c$it" }, c.commits)
+        assertTrue(c.commitsComplete && c.filesComplete)
+        assertEquals(2, c.behindBy)
+        assertEquals("b.txt" to ".github/workflows/a.yml", c.files.single().let { it.filename to it.previousFilename })
+        val cut = client.compare("acme", "app", "main", "many")
+        assertFalse(cut.commitsComplete)
+        assertFalse(cut.filesComplete)
     }
 
     @Test

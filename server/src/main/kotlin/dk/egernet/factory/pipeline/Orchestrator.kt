@@ -3462,7 +3462,7 @@ class Orchestrator(
             }
             finishStage(run.id, "builder", round, null, firstParagraph(summary), emptyList())
             if (head != lastPushed) {
-                pushSync(run.id, id, root, home, releaseBranch, target, head, lastPushed, ctx.baseRef, builderSessionId)
+                pushSync(run.id, id, root, home, releaseBranch, target, head, lastPushed, ctx.baseRef, builderSessionId, start)
                 lastPushed = head
                 syncPushedComment(runs.get(run.id)!!, owner, client, release, target, head, round)
             }
@@ -3565,7 +3565,7 @@ class Orchestrator(
      */
     private suspend fun pushSync(
         runId: UUID, id: AgentIdentity, root: Path, home: Path, releaseBranch: String, target: String, head: String, lastPushed: String?,
-        baseRef: String, warnSession: UUID?,
+        baseRef: String, warnSession: UUID?, start: String,
     ) {
         val blocked = withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, root, baseRef, home, warnSession) }
         if (blocked != null) {
@@ -3588,6 +3588,7 @@ class Orchestrator(
                 }
             }
         }
+        withContext(Dispatchers.IO) { bestEffort { recordSyncCommits(runId, root, home, head, target, start) } }
         runs.setSyncPushed(runId, head)
         publish(runId)
         runs.get(runId)?.releaseId?.let { rid ->
@@ -3597,6 +3598,25 @@ class Orchestrator(
                 log.warn("Release callback after the push of run {} failed: {}", runId, e.message)
             }
         }
+    }
+
+    /**
+     * Remembers the commits sync run [runId] made ([head] and those before it that neither the release branch at [start], where
+     * the run found it, nor [target] had) as Agern's own on the release branch. Blocking.
+     */
+    private fun recordSyncCommits(runId: UUID, root: Path, home: Path, head: String, target: String, start: String) {
+        val run = runs.get(runId) ?: return
+        val store = releaseStore ?: return
+        val release = store.get(run.releaseId ?: return) ?: return
+        val shas = if (access.github.isFake) {
+            // The fake GitHub has its own commit ids: its release branch as it is now.
+            val client = access.client(owner(run)) ?: return
+            val now = release.prNumber?.let { client.getPull(org, run.repo, it) }?.head?.sha ?: return
+            client.compare(org, run.repo, target, now).commits
+        } else {
+            workspaces.git.newCommits(root, head, listOf(start, workspaces.git.baseRef(target)), home)
+        }
+        store.addCommits(release.id, run.repo, shas)
     }
 
     /** After a sync run's push: one comment on the release pull request (best effort, with the run owner's token). */
@@ -5218,6 +5238,10 @@ class Orchestrator(
      * [humanApprover]: who merged it anyway; otherwise the run's recorded approver (null: the approver agent).
      */
     private fun afterMerge(run: RunRecord, client: GitHubClient, pr: Int, approval: String, humanApprover: String? = null) {
+        // What Agern put on a release branch is what an automatic release may merge (§6 "What an approval covers").
+        run.releaseId?.let { rid ->
+            bestEffort { client.getPull(org, prRepo(run), pr)?.mergeCommitSha?.let { releaseStore?.addCommits(rid, prRepo(run), listOf(it)) } }
+        }
         if (run.isReview) {
             // Only the pull request is told; GitHub's own `Fixes #N` handling closes a linked issue (§6 "Review runs").
             bestEffort { client.removeLabel(org, prRepo(run), pr, "needs-human") }

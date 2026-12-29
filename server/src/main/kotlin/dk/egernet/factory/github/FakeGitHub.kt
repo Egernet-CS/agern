@@ -100,6 +100,12 @@ class FakeGitHub(private val org: String) : GitHub {
     @Volatile var hideRebaseable = false
     /** The next this many `getPull` reads fail (502), as a transient GitHub or network error does. */
     @Volatile var getPullFailures = 0
+    /** The files the pull request from a head branch (`"<repo>:<branch>"`) changes; `src/App.kt` for every other one. */
+    val changedFiles = java.util.concurrent.ConcurrentHashMap<String, List<GhChangedFile>>()
+    /** [Client.compare] says it could not list every changed file. */
+    @Volatile var filesIncomplete = false
+    /** Lets tests make comparing commits fail with this HTTP status (e.g. 502). */
+    @Volatile var compareFailure: Int? = null
     /** Called right before a pull request is merged, squashed or not (repository, number): what somebody does in that moment. */
     @Volatile var beforeMerge: ((String, Int) -> Unit)? = null
     /** Called before a pull request is read, with how often one was read before. */
@@ -1144,6 +1150,9 @@ class FakeGitHub(private val org: String) : GitHub {
                 if (m.state != "open") throw GitHubException(405, "Pull Request is not mergeable")
                 if (failMerge || conflicts(repo, m.head)) throw GitHubException(405, "Pull Request is not mergeable")
                 if (failingMerge(repo)) throw GitHubException(405, "Base branch was modified. Review and try the merge again.")
+                if (expectedHeadSha != null && expectedHeadSha != "sha-${m.head}-${commitList(repo, m.head).size}") {
+                    throw GitHubException(409, "GitHub merge pull request failed: 409 Head branch was modified. Review and try the merge again.")
+                }
                 if (method == "rebase" && "$repo:${m.head}" in notRebaseable) throw GitHubException(405, "This branch can't be rebased")
                 if (commitTitle != null) m.title = commitTitle
                 val sha = applyMerge(m, number, method)
@@ -1271,6 +1280,19 @@ class FakeGitHub(private val org: String) : GitHub {
             outage()
             repo(org, repo)
             approvals[number]?.size ?: 0
+        }
+
+        /** The commits of a fake head `sha-<branch>-<n>` are the first n titles of its branch, with those SHAs. */
+        override fun compare(org: String, repo: String, base: String, head: String): GhComparison = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            compareFailure?.let { throw failure(it, "compare commits", "GitHub compare commits failed: $it") }
+            val branch = branchOfSha(head)
+            val n = head.substringAfterLast('-').toIntOrNull() ?: 0
+            fun titles(b: String, count: Int = Int.MAX_VALUE) = commitList(repo, b).take(count)
+            val own = if (base.startsWith("sha-")) titles(branchOfSha(base), base.substringAfterLast('-').toIntOrNull() ?: Int.MAX_VALUE) else titles(base)
+            val commits = titles(branch, n).mapIndexedNotNull { i, t -> if (t in own) null else "sha-$branch-${i + 1}" }
+            GhComparison(commits, true, changedFiles["$repo:$branch"] ?: listOf(GhChangedFile("src/App.kt")), !filesIncomplete)
         }
 
         override fun commitExists(org: String, repo: String, sha: String): Boolean = synchronized(this@FakeGitHub) {
