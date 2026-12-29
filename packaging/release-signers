@@ -1,0 +1,15 @@
+# Trusted release keys of Agern (ssh-keygen "allowed signers" format).
+#
+# *** PLACEHOLDER: NO KEY IS CONFIGURED YET ***
+# Without a key line below, every upgrade and download is refused, and scripts/package.sh refuses to
+# build a release. Remove this notice when the first key is added.
+#
+# This file is installed with Agern (root-owned). An installed Agern accepts a release only when its
+# MANIFEST is signed by one of the keys in its own copy, so a new key reaches a host with a release
+# that is signed by a key the host already trusts. To rotate: add the new key next to the old one,
+# publish at least one release signed with the old key, then sign with the new one, and remove the
+# old key in a later release.
+#
+# One line per key, exactly in this form (public keys only; ssh-ed25519, sk-ssh-ed25519@openssh.com or
+# sk-ecdsa-sha2-nistp256@openssh.com):
+#   agern-release namespaces="agern-release-manifest" sk-ssh-ed25519@openssh.com AAAA... comment
