@@ -65,6 +65,19 @@ data class UserDto(
 
 /** One of the caller's web sessions (docs/ARCHITECTURE.md §4 "Sessions"); [current]: the one that asks. */
 @Serializable
+data class BlockedDataDto(
+    val runs: Int, val releases: Int, val files: Int, val tokens: Int, val deployKey: Boolean, val deployApproval: Boolean, val settings: Boolean,
+)
+
+/** A name that now belongs to another repository (docs/ARCHITECTURE.md §4 "Repository identity"), for the Admin page. */
+@Serializable
+data class BlockedRepositoryDto(val name: String, val knownId: Long?, val newId: Long, val since: String, val data: BlockedDataDto)
+
+/** `POST /api/admin/repositories/{name}`; [decision]: `same` or `different`. */
+@Serializable
+data class RepositoryDecisionRequest(val githubId: Long, val decision: String)
+
+@Serializable
 data class WebSessionDto(
     val id: String, val createdAt: String, val lastUsedAt: String, val expiresAt: String,
     val remote: String?, val userAgent: String?, val current: Boolean,

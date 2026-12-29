@@ -90,7 +90,7 @@ class DeployManager(
 
     /** The file on [repo]'s default branch, read with [user]'s token (404 when [user] cannot see the project). */
     private fun read(user: UserRecord, repo: String): Read {
-        val r = access.requireVisible(user, repo)
+        val r = access.requireVisibleNow(user, repo)
         val content = try {
             access.requireClient(user).getFile(cfg.githubOrg, repo, DEPLOY_FILE, r.defaultBranch)
         } catch (e: GitHubException) {

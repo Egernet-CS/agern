@@ -86,7 +86,7 @@ class StepUpTest {
             "POST" to "$p/sandbox-vm/approval", "PUT" to "$p/settings", "POST" to "/api/runs/$id/merge-anyway",
             "POST" to "/api/confirmations/$id/confirm", "POST" to "/api/me/mcp-tokens", "PUT" to "/api/me/github-token",
             "PUT" to "/api/me/claude-credential", "POST" to "/api/me/two-factor", "POST" to "/api/admin/users/$id/reset-2fa",
-            "POST" to "/api/admin/users/$id/disable", "POST" to "/api/admin/users/$id/enable",
+            "POST" to "/api/admin/users/$id/disable", "POST" to "/api/admin/users/$id/enable", "POST" to "/api/admin/repositories/demo-app",
         )) assertEquals("step_up_required", c.call(method, path).code(), "$method $path")
         // Taking something back does not.
         for ((method, path) in listOf("DELETE" to "$p/deploy/approval", "POST" to "/api/confirmations/$id/decline", "DELETE" to "/api/me/mcp-tokens/$id")) {

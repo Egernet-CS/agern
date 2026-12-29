@@ -69,6 +69,8 @@ fun githubTokenKind(token: String, scopes: List<String>?): String? = when {
 
 @Serializable
 data class GhRepo(
+    /** GitHub's number for the repository: stays when it is renamed, never used again after it is deleted. */
+    val id: Long,
     val name: String,
     @SerialName("full_name") val fullName: String,
     val description: String? = null,
@@ -86,6 +88,7 @@ data class GhRepo(
     /** `private`, `internal` or `public`; null when GitHub leaves it out. */
     val visibility: String? = null,
     @SerialName("is_template") val isTemplate: Boolean = false,
+    @SerialName("created_at") val createdAt: String? = null,
 )
 
 /** One license of GitHub's list (`GET /licenses`): its [key] (e.g. `mit`) and display [name]. */

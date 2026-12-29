@@ -1421,9 +1421,14 @@ class AgentManager(
     }.toString()
 
     /** Kills every process of a user whose account ended; chats and runs show it like a stop. */
-    fun stopAllOf(userId: UUID) {
-        for (l in live.values.filter { it.ownerId == userId }) {
-            systemEvent(l.sessionId, "warn", "Stopped: the owner's account is no longer active")
+    fun stopAllOf(userId: UUID) = stopAll("the owner's account is no longer active") { it.ownerId == userId }
+
+    /** Kills every process that works on [repo], which became another repository. */
+    fun stopAllIn(repo: String) = stopAll("the project's repository was replaced") { it.repo.equals(repo, ignoreCase = true) }
+
+    private fun stopAll(why: String, which: (Live) -> Boolean) {
+        for (l in live.values.filter(which)) {
+            systemEvent(l.sessionId, "warn", "Stopped: $why")
             l.stopReason = "stopped"
             l.proc.closeInput()
             l.proc.kill()

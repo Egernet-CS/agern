@@ -3,6 +3,7 @@ package dk.egernet.factory.github
 import dk.egernet.factory.Config
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.db.UserStore
+import dk.egernet.factory.conflict
 import dk.egernet.factory.forbidden
 import dk.egernet.factory.notFound
 import dk.egernet.factory.security.SecretBox
@@ -21,9 +22,14 @@ class Access(
     private val cfg: Config,
     private val users: UserStore,
     private val box: SecretBox,
-    val github: GitHub,
+    github: GitHub,
+    private val repositories: Repositories,
     private val ttlMillis: Long = 60_000,
 ) {
+    /** GitHub without the repositories nobody may use here ([Repositories.guard]). */
+    val github: GitHub = repositories.guard(github)
+    private val unguarded = github
+
     private data class Entry(val repo: GhRepo?, val expires: Long)
     private val cache = ConcurrentHashMap<Pair<UUID, String>, Entry>()
 
@@ -80,8 +86,19 @@ class Access(
     fun canSee(u: UserRecord, repo: String, alsoRepos: Collection<String>): Boolean =
         canSee(u, repo) && alsoRepos.all { canSee(u, it) }
 
-    fun requireVisible(u: UserRecord, repo: String): GhRepo =
-        visibleRepo(u, repo) ?: throw notFound("Project '$repo' not found")
+    fun requireVisible(u: UserRecord, repo: String): GhRepo = visibleRepo(u, repo) ?: run {
+        // Only for who can read the repository that has the name now: others learn nothing.
+        val replaced = repositories.get(repo)?.blockedId != null &&
+            githubToken(u)?.let { runCatching { unguarded.client(it).getRepo(cfg.githubOrg, repo) }.getOrNull() } != null
+        if (replaced) throw conflict("'$repo' is another repository on GitHub than the one Agern knows. An admin must decide on the Admin page what to do with the old project's data.", "repository_replaced")
+        throw notFound("Project '$repo' not found")
+    }
+
+    /** [requireVisible] asked of GitHub now, for what must not rest on an answer up to a minute old. */
+    fun requireVisibleNow(u: UserRecord, repo: String): GhRepo {
+        cache.remove(u.id to repo.lowercase())
+        return requireVisible(u, repo)
+    }
 
     /** Records repos learned from a listing so later checks hit the cache. */
     fun remember(u: UserRecord, repos: List<GhRepo>) {

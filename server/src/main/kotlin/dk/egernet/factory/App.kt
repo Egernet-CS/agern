@@ -126,7 +126,11 @@ class Services(
     val auditLog = dk.egernet.factory.auth.AuditLog(db, redactor::redact)
     val twoFactorStore = TwoFactorStore(db, auditLog)
     val twoFactor = TwoFactorService(users, twoFactorStore, box, loginThrottle)
-    val access = Access(cfg, users, box, github)
+    val repositoryStore = dk.egernet.factory.db.RepositoryStore(db)
+    val repositories = dk.egernet.factory.github.Repositories(repositoryStore, clock) { r ->
+        auditLog.record(null, null, "repository_blocked", "${r.name}: GitHub id ${r.githubId ?: "not recorded"} -> ${r.blockedId}")
+    }
+    val access = Access(cfg, users, box, github, repositories)
     /** `GET /api/github/status`: official status, recorded outcomes, verdict and rate limits. */
     val githubStatus = dk.egernet.factory.github.GitHubStatusService(
         githubHealth, dk.egernet.factory.github.OfficialGitHubStatus(cfg.githubStatusUrl, clock), access, clock,
@@ -265,6 +269,40 @@ class Services(
     fun accountEnded(userId: java.util.UUID) {
         webSessions.endAll(userId)
         agents.stopAllOf(userId)
+    }
+
+    /**
+     * An admin's decision about a name that now belongs to another repository (docs/ARCHITECTURE.md §4 "Repository
+     * identity"): [same] keeps everything for it; otherwise the old data is put aside and the repository starts empty.
+     * [githubId]: the repository the admin decided about.
+     */
+    fun decideRepository(name: String, githubId: Long, same: Boolean) {
+        val r = repositories.get(name)?.takeIf { it.blockedId != null } ?: throw notFound("Nothing to decide about '$name'")
+        if (r.blockedId != githubId) throw conflict("'${r.name}' belongs to yet another repository by now; reload the page")
+        if (same) {
+            repositories.adopt(r.name, githubId)
+        } else {
+            agents.stopAllIn(r.name)
+            if (agents.liveCountByRepo().any { it.key.equals(r.name, ignoreCase = true) } || repositoryStore.busy(r.name)) {
+                throw conflict("Work on '${r.name}' is still ending. Try again in a moment, or cancel its runs first.", "repository_busy")
+            }
+            val archived = "${r.name.take(70)}.replaced-${clock.instant().epochSecond}"
+            // Directories first: a failure leaves the name blocked, never the new repository with an old clone.
+            val moved = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
+            try {
+                for (dir in workspaces.dirsOf(r.name) + projectFiles.root.resolve(r.name)) {
+                    if (!java.nio.file.Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                    val to = dir.resolveSibling(archived)
+                    java.nio.file.Files.move(dir, to)
+                    moved += dir to to
+                }
+                repositories.separate(r.name, archived, githubId)
+            } catch (e: Exception) {
+                for ((from, to) in moved.asReversed()) runCatching { java.nio.file.Files.move(to, from) }
+                throw e
+            }
+        }
+        access.forgetRepo(r.name)
     }
 
     /** The admins, who approve sandbox and deploy definitions: known admins plus FACTORY_ADMINS who never logged in. */

@@ -21,7 +21,10 @@ class FakeGitHub(private val org: String) : GitHub {
                     /** A template repository (GitHub's "Use this template"). */
                     val isTemplate: Boolean = false,
                     /** `private`, `internal` or `public`; null: from [private]. */
-                    val visibility: String? = null)
+                    val visibility: String? = null,
+                    /** From the name by default: the seeded repositories are the same ones after a restart. */
+                    val id: Long = name.lowercase().hashCode().toLong() and 0xffffffffL,
+                    val createdAt: Instant = Instant.parse("2020-01-01T00:00:00Z"))
 
     val repos = mutableMapOf<String, Repo>()
     val actions = CopyOnWriteArrayList<String>()
@@ -763,6 +766,7 @@ class FakeGitHub(private val org: String) : GitHub {
         }
 
         private fun ghRepo(r: Repo) = GhRepo(
+            id = r.id, createdAt = r.createdAt.toString(),
             name = r.name, fullName = "$org/${r.name}", description = r.description, private = r.private,
             defaultBranch = "main", language = "Kotlin", openIssuesCount = r.issues.count { it.state == "open" },
             pushedAt = Instant.now().toString(), htmlUrl = "https://github.com/$org/${r.name}", cloneUrl = cloneUrl(org, r.name),

@@ -30,7 +30,7 @@ class HttpGitHubCreateRepoTest {
                 name == "taken" ->
                     422 to """{"message":"Repository creation failed.","errors":[{"resource":"Repository","code":"custom","field":"name","message":"name already exists on this account"}]}"""
                 ex.requestMethod == "POST" -> 201 to
-                    """{"name":"$name","full_name":"acme/$name","private":true,"visibility":"private","html_url":"https://github.com/acme/$name","default_branch":"main"}"""
+                    """{"id":1,"name":"$name","full_name":"acme/$name","private":true,"visibility":"private","html_url":"https://github.com/acme/$name","default_branch":"main"}"""
                 path == "/gitignore/templates" -> 200 to """["Go","Kotlin"]"""
                 path == "/licenses" -> 200 to """[{"key":"mit","name":"MIT License","spdx_id":"MIT"}]"""
                 path == "/orgs/acme" -> 200 to """{"login":"acme","members_can_create_internal_repositories":true}"""

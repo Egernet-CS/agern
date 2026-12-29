@@ -78,6 +78,13 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
     fun home(username: String): Path = cfg.dataDir.resolve("homes").resolve(requireSafeSegment(username, "username"))
     fun repoDir(username: String, repo: String): Path =
         cfg.dataDir.resolve("workspaces").resolve(requireSafeSegment(username, "username")).resolve(requireSafeSegment(repo, "repository"))
+    /** Every user's directory for [repo], also those of accounts that are closed. */
+    fun dirsOf(repo: String): List<Path> {
+        requireSafeSegment(repo, "repository")
+        val root = cfg.dataDir.resolve("workspaces")
+        if (!Files.isDirectory(root)) return emptyList()
+        return Files.list(root).use { users -> users.map { it.resolve(repo) }.filter { Files.isDirectory(it) }.toList() }
+    }
     fun mainDir(username: String, repo: String): Path = repoDir(username, repo).resolve("main")
     fun runDir(username: String, repo: String, runId: UUID): Path = repoDir(username, repo).resolve("runs").resolve(runId.toString())
     /** Where unpushed submodule commits of run [runId] are saved when its checkout is removed ([removeRunCheckout]). */

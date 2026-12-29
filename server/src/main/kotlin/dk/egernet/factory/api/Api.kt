@@ -2,7 +2,9 @@ package dk.egernet.factory.api
 
 import dk.egernet.factory.ApiException
 import dk.egernet.factory.AppJson
+import dk.egernet.factory.BlockedRepositoryDto
 import dk.egernet.factory.BuildInfo
+import dk.egernet.factory.RepositoryDecisionRequest
 import dk.egernet.factory.Config
 import dk.egernet.factory.ErrorBody
 import dk.egernet.factory.ErrorDetail
@@ -1563,6 +1565,23 @@ private fun Route.adminRoutes(s: Services) {
         val before = text("before")?.let { it.toLongOrNull() ?: throw badRequest("before must be a number") }
         val rows = withContext(Dispatchers.IO) { s.auditLog.list(before, AUDIT_PAGE, text("user"), text("event")) }
         call.respond(rows)
+    }
+    // Names that now belong to another repository (docs/ARCHITECTURE.md §4 "Repository identity").
+    suspend fun blockedRepositories() = withContext(Dispatchers.IO) {
+        s.repositories.blocked().map { BlockedRepositoryDto(it.name, it.githubId, it.blockedId!!, it.blockedSince!!.iso(), s.repositoryStore.data(it.name)) }
+    }
+    get("/admin/repositories") {
+        call.requireAdmin(s)
+        call.respond(blockedRepositories())
+    }
+    post("/admin/repositories/{name}") {
+        val admin = call.requireAdminStepUp(s)
+        val name = call.parameters["name"]!!
+        val req = call.receive<RepositoryDecisionRequest>()
+        val same = when (req.decision) { "same" -> true; "different" -> false; else -> throw badRequest("decision must be same or different") }
+        withContext(Dispatchers.IO) { s.decideRepository(name, req.githubId, same) }
+        call.audit(s, admin, "repository_decided", "$name: ${req.decision} (GitHub id ${req.githubId})")
+        call.respond(blockedRepositories())
     }
     // Sandboxes (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
     get("/admin/sandboxes") { call.respond(s.sandboxes.overview(call.requireAdmin(s))) }
