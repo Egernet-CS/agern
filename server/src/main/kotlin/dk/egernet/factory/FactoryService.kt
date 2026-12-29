@@ -444,9 +444,9 @@ class FactoryService(
     }
 
     /** [closeIssue]: false keeps the issue open (partial delivery), true closes it, null merges as the run is marked. */
-    suspend fun approveRun(user: UserRecord, runId: UUID, closeIssue: Boolean? = null): RunDto {
+    suspend fun approveRun(user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null): RunDto {
         visibleRun(user, runId)
-        return runs.toDto(orchestrator.approve(user, runId, closeIssue))
+        return runs.toDto(orchestrator.approve(user, runId, closeIssue, headSha, base))
     }
 
     /** The owner marks a `needs_human` run as a partial delivery or a complete one (docs/ARCHITECTURE.md §6 "Partial delivery"). */

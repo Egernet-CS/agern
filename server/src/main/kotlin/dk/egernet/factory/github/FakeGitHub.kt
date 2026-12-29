@@ -100,6 +100,12 @@ class FakeGitHub(private val org: String) : GitHub {
     @Volatile var hideRebaseable = false
     /** The next this many `getPull` reads fail (502), as a transient GitHub or network error does. */
     @Volatile var getPullFailures = 0
+    /** Called right before a pull request is merged, squashed or not (repository, number): what somebody does in that moment. */
+    @Volatile var beforeMerge: ((String, Int) -> Unit)? = null
+    /** Called before a pull request is read, with how often one was read before. */
+    @Volatile var beforePullRead: ((Int) -> Unit)? = null
+    /** As if someone changed the base branch of pull request [number]. */
+    fun setPullBase(number: Int, base: String) = synchronized(this) { pullMeta.getValue(number).base = base }
     /** How often a pull request was read (`getPull`). */
     val pullReads = java.util.concurrent.atomic.AtomicInteger()
     /** The next this many `getPull` reads report mergeability as not computed yet (null). */
@@ -952,6 +958,7 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?, message: String?) = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            beforeMerge?.invoke(repo, number)
             mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
             pullMeta[number]?.takeIf { it.repo == repo && it.state == "open" }?.let { m -> ruleViolation(repo, number, m)?.let { throw it } }
             if (failMerge) throw GitHubException(405, "Pull Request is not mergeable")
@@ -1034,6 +1041,7 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun getPull(org: String, repo: String, number: Int): GhPullInfo? = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            beforePullRead?.invoke(pullReads.get())
             pullReads.incrementAndGet()
             if (getPullFailures > 0) {
                 getPullFailures--
@@ -1127,6 +1135,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 outage()
                 repo(org, repo)
                 require(method in NON_SQUASH_MERGE_METHODS) { "Unsupported merge method $method" }
+                beforeMerge?.invoke(repo, number)
                 val m = pullMeta[number]?.takeIf { it.repo == repo } ?: throw GitHubException(404, "Not Found")
                 mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
                 if (m.state == "open") ruleViolation(repo, number, m)?.let { throw it }

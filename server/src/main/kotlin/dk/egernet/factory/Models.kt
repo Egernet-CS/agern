@@ -772,7 +772,17 @@ data class RunDto(
     val checkReruns: List<RunCheckRerunDto> = emptyList(),
     /** A review run: the pull request it reviews (docs/ARCHITECTURE.md §6 "Review runs"); null for every other kind. */
     val review: RunReviewDto? = null,
+    /** The commit and base branch an approval of this run covers (docs/ARCHITECTURE.md §6 "What an approval covers"); null without a pull request. */
+    val mergeTarget: RunMergeTargetDto? = null,
 )
+
+/**
+ * What an approval of a run covers (docs/ARCHITECTURE.md §6 "What an approval covers"): head commit [headSha] of its pull
+ * request into [base]. [reviewed]: Agern's reviewers looked at exactly this commit. [lapsed]: why an earlier approval no
+ * longer holds.
+ */
+@Serializable
+data class RunMergeTargetDto(val headSha: String, val base: String, val reviewed: Boolean, val lapsed: String? = null)
 
 /**
  * One automatic re-run of failed checks on head commit [sha] at [at] (docs/ARCHITECTURE.md §6 "Automatic re-run"): the
@@ -799,7 +809,11 @@ data class PartialReq(val partial: Boolean)
 
 /** Body of `POST /api/runs/{id}/approve`; [closeIssue] null = as the run is marked (a run not marked partial closes it). */
 @Serializable
-data class ApproveReq(val closeIssue: Boolean? = null)
+data class ApproveReq(
+    val closeIssue: Boolean? = null,
+    /** The commit and base branch the owner saw ([RunMergeTargetDto]); null = the target Agern's reviewers looked at. */
+    val headSha: String? = null, val base: String? = null,
+)
 
 /**
  * Another run that was active in the same project when a run started. [references]: the new issue names that run's issue,

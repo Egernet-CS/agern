@@ -881,7 +881,8 @@ private fun Route.runRoutes(s: Services) {
     post("/runs/{id}/approve") {
         val u = call.requireUser(s)
         val id = uuidParam("id")
-        call.respond(s.factory.approveRun(u, id, call.approveReq().closeIssue))
+        val req = call.approveReq()
+        call.respond(s.factory.approveRun(u, id, req.closeIssue, req.headSha, req.base))
     }
     // The owner marks a run that needs a human as a partial delivery (the issue stays open) or a complete one.
     put("/runs/{id}/partial") {

@@ -455,7 +455,21 @@ data class RunRecord(
     val checksWatchUntil: Instant? = null,
     /** JSON of [dk.egernet.factory.RunReviewInfo]: what a review run reviews; null for every other kind. */
     val reviewJson: String? = null,
+    /** The commit and base branch the last review round looked at (docs/ARCHITECTURE.md §6 "What an approval covers"). */
+    val gateSha: String? = null,
+    val gateBase: String? = null,
+    /** The reviewers of that round are done. */
+    val gateReviewed: Boolean = false,
+    /** The commit and base branch the current approval covers; null without one. */
+    val approvedSha: String? = null,
+    val approvedBase: String? = null,
+    /** JSON of [dk.egernet.factory.RunMergeTargetDto]: the target last shown to people. */
+    val mergeTargetJson: String? = null,
 ) {
+    /** [mergeTargetJson] decoded; null when there is none (or it cannot be read). */
+    val mergeTarget: dk.egernet.factory.RunMergeTargetDto?
+        get() = mergeTargetJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunMergeTargetDto.serializer(), it) }.getOrNull() }
+
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
 
     /** A review run of a pull request a person opened (docs/ARCHITECTURE.md §6 "Review runs"). */
@@ -663,6 +677,9 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         checksWatchSha = rs.getString("checks_watch_sha"),
         checksWatchUntil = rs.instantOrNull("checks_watch_until"),
         reviewJson = rs.getString("review_text"),
+        gateSha = rs.getString("gate_sha"), gateBase = rs.getString("gate_base"), gateReviewed = rs.getBoolean("gate_reviewed"),
+        approvedSha = rs.getString("approved_sha"), approvedBase = rs.getString("approved_base"),
+        mergeTargetJson = rs.getString("merge_target"),
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -1148,6 +1165,40 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         return db.queryOne("SELECT checks_head_seen_at FROM runs WHERE id = ?", id) { it.instantOrNull("checks_head_seen_at") } ?: now
     }
 
+    /**
+     * A review round looks at [target] now: what it approves is bound to that commit and base branch, and any earlier
+     * approval ends (docs/ARCHITECTURE.md §6 "What an approval covers").
+     */
+    fun setGateTarget(id: UUID, target: dk.egernet.factory.RunMergeTargetDto) = db.update(
+        """UPDATE runs SET gate_sha = ?, gate_base = ?, gate_reviewed = FALSE, merge_target = ?, approved_sha = NULL, approved_base = NULL, approved_protected = FALSE
+           WHERE id = ?""",
+        target.headSha, target.base, mergeTargetParam(target), id,
+    )
+
+    /** The review round of [setGateTarget] is done: its target is shown as reviewed, unless people see a newer one by now. */
+    fun setGateReviewed(id: UUID) = db.update(
+        """UPDATE runs SET gate_reviewed = TRUE, merge_target = CASE
+             WHEN merge_target->>'headSha' = gate_sha AND merge_target->>'base' = gate_base THEN jsonb_set(merge_target, '{reviewed}', 'true')
+             ELSE merge_target END
+           WHERE id = ? AND gate_sha IS NOT NULL""",
+        id,
+    )
+
+    /** The target people see from now on; the approval and what was reviewed stay as they are. */
+    fun setMergeTarget(id: UUID, target: dk.egernet.factory.RunMergeTargetDto) =
+        db.update("UPDATE runs SET merge_target = ? WHERE id = ?", mergeTargetParam(target), id)
+
+    private fun mergeTargetParam(t: dk.egernet.factory.RunMergeTargetDto) =
+        JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunMergeTargetDto.serializer(), t))
+
+    /** Binds the run's approval to commit [sha] into [base]. */
+    fun setApproval(id: UUID, sha: String, base: String) =
+        db.update("UPDATE runs SET approved_sha = ?, approved_base = ? WHERE id = ?", sha, base, id)
+
+    /** The run's approval no longer holds. */
+    fun clearApproval(id: UUID) =
+        db.update("UPDATE runs SET approved_sha = NULL, approved_base = NULL, approved_protected = FALSE WHERE id = ?", id)
+
     /** Who approved the merge (null: the approver agent); kept for the merge comment after a wait or a restart. */
     fun setMergeApprovedBy(id: UUID, username: String?) =
         db.update("UPDATE runs SET merge_approved_by = ? WHERE id = ?", username, id)
@@ -1325,7 +1376,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             updateOnDemand = r.updateOnDemand, overlaps = r.overlaps,
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
             projectFiles = r.projectFiles, escalation = r.escalation, checkReruns = r.checkReruns,
-            review = r.review?.toDto(),
+            review = r.review?.toDto(), mergeTarget = r.mergeTarget,
         )
     }
 
