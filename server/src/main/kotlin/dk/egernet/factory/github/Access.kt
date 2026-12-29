@@ -47,12 +47,12 @@ class Access(
 
     /** Drops the cached entries of [repo] for all users, e.g. after its open-issue count changed. */
     fun forgetRepo(repo: String) {
-        cache.keys.removeIf { it.second == repo }
+        cache.keys.removeIf { it.second.equals(repo, ignoreCase = true) }
     }
 
     /** The repository as seen with the user's token, or null if they cannot read it. */
     fun visibleRepo(u: UserRecord, repo: String): GhRepo? {
-        val key = u.id to repo
+        val key = u.id to repo.lowercase()
         val now = System.currentTimeMillis()
         cache[key]?.let { if (it.expires > now) return it.repo }
         val client = client(u) ?: return null
@@ -60,6 +60,14 @@ class Access(
         cache[key] = Entry(r, now + ttlMillis)
         return r
     }
+
+    /**
+     * [repo] as GitHub spells it: GitHub finds a repository in any letter case, but Agern records runs, releases, files
+     * and approvals under one name. Every name that comes from outside (a URL, a request body, a token) passes here first.
+     * A repository [u] cannot see, or that GitHub knows under another name now, is returned as given.
+     */
+    fun canonicalRepo(u: UserRecord, repo: String): String =
+        visibleRepo(u, repo)?.name?.takeIf { it.equals(repo, ignoreCase = true) } ?: repo
 
     fun canSee(u: UserRecord, repo: String): Boolean = visibleRepo(u, repo) != null
 
@@ -77,7 +85,7 @@ class Access(
     /** Records repos learned from a listing so later checks hit the cache. */
     fun remember(u: UserRecord, repos: List<GhRepo>) {
         val exp = System.currentTimeMillis() + ttlMillis
-        for (r in repos) cache[u.id to r.name] = Entry(r, exp)
+        for (r in repos) cache[u.id to r.name.lowercase()] = Entry(r, exp)
     }
 
     fun userById(id: UUID) = users.byId(id)

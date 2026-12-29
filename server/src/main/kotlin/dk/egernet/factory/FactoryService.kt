@@ -122,7 +122,7 @@ class FactoryService(
         val iconVersions = withContext(Dispatchers.IO) { icons.versions() }
         val settings = withContext(Dispatchers.IO) { projectSettings?.all().orEmpty() }
         return repos.sortedByDescending { it.pushedAt ?: "" }.map {
-            projectDto(it, agentsByRepo, runsByRepo, iconVersions[it.name], settings[it.name] ?: ProjectSettingsDto())
+            projectDto(it, agentsByRepo, runsByRepo, iconVersions[it.name], settings[it.name.lowercase()] ?: ProjectSettingsDto())
         }
     }
 

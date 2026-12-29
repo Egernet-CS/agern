@@ -915,7 +915,7 @@ class ReleaseStore(private val db: Db) {
     fun buildingLimit(repo: String): Int = db.conn { c -> buildingLimit(c, repo) }
 
     private fun buildingLimit(c: Connection, repo: String): Int =
-        c.prepare("SELECT max_building_releases FROM project_settings WHERE repo = ?", arrayOf<Any?>(repo)).use { ps ->
+        c.prepare("SELECT max_building_releases FROM project_settings WHERE lower(repo) = lower(?)", arrayOf<Any?>(repo)).use { ps ->
             ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else dk.egernet.factory.ProjectSettingsDto.DEFAULT_BUILDING_RELEASES }
         }
 

@@ -748,7 +748,7 @@ class FakeGitHub(private val org: String) : GitHub {
 
         private fun repo(org: String, name: String): Repo {
             if (org != this@FakeGitHub.org) throw GitHubException(404, "Not Found")
-            val r = repos[name] ?: throw GitHubException(404, "Not Found")
+            val r = (repos[name] ?: repos.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value) ?: throw GitHubException(404, "Not Found")
             if (r.visibleTo != null && login !in r.visibleTo) throw GitHubException(404, "Not Found")
             if (!canSeePrivate(r)) throw GitHubException(404, "Not Found")
             return r

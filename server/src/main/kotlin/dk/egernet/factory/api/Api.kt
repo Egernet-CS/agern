@@ -574,8 +574,8 @@ private fun Route.meRoutes(s: Services) {
         }
         val expiresInDays = req.expiresInDays
         if (expiresInDays != null && expiresInDays !in 1..366) throw badRequest("expiresInDays must be between 1 and 366, or null")
-        val repo = requireSafeSegment(req.repo.trim(), "repository name")
-        withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
+        val given = requireSafeSegment(req.repo.trim(), "repository name")
+        val repo = withContext(Dispatchers.IO) { s.access.requireVisible(u, given); s.access.canonicalRepo(u, given) }
         if (s.mcpTokens.countActive(u.id) >= MAX_MCP_TOKENS) {
             throw conflict("You have $MAX_MCP_TOKENS tokens; revoke one first", "too_many_mcp_tokens")
         }
@@ -614,7 +614,12 @@ private fun Route.meRoutes(s: Services) {
 
 // ------------------------------------------------------------------ projects, issues, runs
 
-private fun RoutingContext.repoParam(): String = requireSafeSegment(call.parameters["repo"] ?: "", "repository name")
+/** The project in the route as GitHub spells it ([dk.egernet.factory.github.Access.canonicalRepo]); for a full session only. */
+private suspend fun RoutingContext.repoParam(s: Services): String {
+    val user = call.requireUser(s)
+    val given = requireSafeSegment(call.parameters["repo"] ?: "", "repository name")
+    return withContext(Dispatchers.IO) { s.access.canonicalRepo(user, given) }
+}
 private fun RoutingContext.uuidParam(name: String): UUID =
     call.parameters[name]?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: throw notFound("Not found")
 
@@ -633,87 +638,87 @@ private fun Route.projectRoutes(s: Services) {
         log.info("User {} created the repository {}", u.username, created.auditDetail)
         call.respond(HttpStatusCode.Created, created.project)
     }
-    get("/projects/{repo}") { call.respond(s.factory.getProject(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}") { call.respond(s.factory.getProject(call.requireUser(s), repoParam(s))) }
     get("/projects/{repo}/issues") {
         val u = call.requireUser(s)
-        call.respond(s.factory.listIssues(u, repoParam(), call.request.queryParameters["state"] ?: "open"))
+        call.respond(s.factory.listIssues(u, repoParam(s), call.request.queryParameters["state"] ?: "open"))
     }
     get("/projects/{repo}/issues/{number}") {
         val u = call.requireUser(s)
         val n = call.parameters["number"]?.toIntOrNull() ?: throw notFound("Issue not found")
-        call.respond(s.factory.getIssue(u, repoParam(), n))
+        call.respond(s.factory.getIssue(u, repoParam(s), n))
     }
     post("/projects/{repo}/issues") {
         val u = call.requireUser(s)
         val req = call.receive<CreateIssueReq>()
-        call.respond(HttpStatusCode.Created, s.factory.createIssue(u, repoParam(), req.title, req.body, req.kind))
+        call.respond(HttpStatusCode.Created, s.factory.createIssue(u, repoParam(s), req.title, req.body, req.kind))
     }
     get("/projects/{repo}/runs") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(s.factory.listRuns(u, repo, activeOnly = false))
     }
     // Member labels of a workspace project (docs/ARCHITECTURE.md §5 "Member labels"), with the caller's own token.
     post("/projects/{repo}/workspace/labels") {
-        call.respond(s.factory.createMemberLabels(call.requireUser(s), repoParam()))
+        call.respond(s.factory.createMemberLabels(call.requireUser(s), repoParam(s)))
     }
     post("/projects/{repo}/runs") {
         val u = call.requireUser(s)
         val req = call.receive<CreateRunReq>()
-        call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(), req.issueNumber, null))
+        call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(s), req.issueNumber, null))
     }
     // A review run of a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs").
     post("/projects/{repo}/review-runs") {
         val u = call.requireUser(s)
         val req = call.receive<CreateReviewRunReq>()
-        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(), req.prNumber, null))
+        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(s), req.prNumber, null))
     }
     // Sandbox definition and its approval (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
-    get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/sandbox/approval") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
         call.respond(s.sandboxes.approve(u, repo, req.sha256))
     }
-    delete("/projects/{repo}/sandbox/approval") { call.respond(s.sandboxes.revoke(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/sandbox/approval") { call.respond(s.sandboxes.revoke(call.requireUser(s), repoParam(s))) }
     // Deploy targets, their approval and the project's key (docs/DEPLOY.md, docs/ARCHITECTURE.md §8).
-    get("/projects/{repo}/deploy") { call.respond(s.deploys.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/deploy") { call.respond(s.deploys.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/deploy/approval") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
         call.respond(s.deploys.approve(u, repo, req.sha256))
     }
-    delete("/projects/{repo}/deploy/approval") { call.respond(s.deploys.revoke(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/deploy/key") { call.respond(s.deploys.generateKey(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/deploy/key/rotate") { call.respond(s.deploys.rotateKey(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/deploy/approval") { call.respond(s.deploys.revoke(call.requireUser(s), repoParam(s))) }
+    post("/projects/{repo}/deploy/key") { call.respond(s.deploys.generateKey(call.requireUser(s), repoParam(s))) }
+    post("/projects/{repo}/deploy/key/rotate") { call.respond(s.deploys.rotateKey(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/deploy/targets/{name}/check") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val name = call.parameters["name"].orEmpty()
         call.respond(s.deploys.check(u, repo, name))
     }
     // The sandbox VM, its approval, check and lease (docs/SANDBOX-VMS.md, docs/ARCHITECTURE.md §8).
-    get("/projects/{repo}/sandbox-vm") { call.respond(s.sandboxVms.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/sandbox-vm") { call.respond(s.sandboxVms.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/sandbox-vm/approval") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
         call.respond(s.sandboxVms.approve(u, repo, req.sha256))
     }
-    delete("/projects/{repo}/sandbox-vm/approval") { call.respond(s.sandboxVms.revoke(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/sandbox-vm/check") { call.respond(s.sandboxVms.check(call.requireUser(s), repoParam())) }
-    delete("/projects/{repo}/sandbox-vm/lease") { call.respond(s.sandboxVms.forceRelease(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/sandbox-vm/approval") { call.respond(s.sandboxVms.revoke(call.requireUser(s), repoParam(s))) }
+    post("/projects/{repo}/sandbox-vm/check") { call.respond(s.sandboxVms.check(call.requireUser(s), repoParam(s))) }
+    delete("/projects/{repo}/sandbox-vm/lease") { call.respond(s.sandboxVms.forceRelease(call.requireUser(s), repoParam(s))) }
     projectFileRoutes(s)
     // Project icons (docs/ARCHITECTURE.md §8 "Project icons"): admins set them, everyone who sees the repo sees them.
     put("/projects/{repo}/icon") {
         val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         call.respond(
             s.factory.setProjectIcon(u, repo) {
                 val declared = call.request.header(HttpHeaders.ContentLength)?.toLongOrNull()
@@ -726,24 +731,24 @@ private fun Route.projectRoutes(s: Services) {
     // A one-time copy of an image file on the repository's default branch, read with the admin's own token.
     post("/projects/{repo}/icon/from-repository") {
         val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<IconFromRepositoryReq>()
         call.respond(s.factory.setProjectIconFromRepository(u, repo, req.path))
     }
     // Project settings (docs/ARCHITECTURE.md §6 "Merge policy"): admins set them, everyone who sees the repo sees them.
     put("/projects/{repo}/settings") {
         val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<ProjectSettingsReq>()
         call.respond(s.factory.setProjectSettings(u, repo, req))
     }
     delete("/projects/{repo}/icon") {
         val u = call.requireAdmin(s)
-        call.respond(s.factory.deleteProjectIcon(u, repoParam()))
+        call.respond(s.factory.deleteProjectIcon(u, repoParam(s)))
     }
     get("/projects/{repo}/icon") {
         val u = call.requireUser(s)
-        val m = s.factory.visibleProjectIcon(u, repoParam())
+        val m = s.factory.visibleProjectIcon(u, repoParam(s))
         val bytes = s.factory.projectIconData(m.repo)
         // Only the four raster types and validated SVGs are ever served; an SVG gets a CSP without any network access.
         if (bytes == null || m.mediaType !in ProjectIcons.STORED_TYPES) throw notFound("Icon not found")
@@ -763,12 +768,12 @@ private fun Route.projectFileRoutes(s: Services) {
     val pf = s.projectFiles
     get("/projects/{repo}/files") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         call.respond(withContext(Dispatchers.IO) { pf.list(u, repo) })
     }
     post("/projects/{repo}/file-uploads") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         // Visibility and rights before the body is read.
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         val req = call.receive<dk.egernet.factory.CreateProjectFileUploadReq>()
@@ -777,13 +782,13 @@ private fun Route.projectFileRoutes(s: Services) {
     }
     get("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         call.respond(withContext(Dispatchers.IO) { pf.upload(u, repo, id) })
     }
     put("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         val offset = call.request.queryParameters["offset"]?.toLongOrNull()?.takeIf { it >= 0 }
             ?: throw badRequest("offset must be the number of bytes the upload has received")
@@ -794,20 +799,20 @@ private fun Route.projectFileRoutes(s: Services) {
     }
     post("/projects/{repo}/file-uploads/{id}/complete") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         call.respond(withContext(Dispatchers.IO) { pf.complete(u, repo, id, call.remote()) })
     }
     delete("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         withContext(Dispatchers.IO) { pf.discard(u, repo, id) }
         call.respond(HttpStatusCode.NoContent)
     }
     put("/projects/{repo}/files/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         val req = call.receive<dk.egernet.factory.UpdateProjectFileReq>()
@@ -815,7 +820,7 @@ private fun Route.projectFileRoutes(s: Services) {
     }
     delete("/projects/{repo}/files/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         withContext(Dispatchers.IO) { pf.delete(u, repo, id, call.remote()) }
         call.respond(HttpStatusCode.NoContent)
@@ -823,7 +828,7 @@ private fun Route.projectFileRoutes(s: Services) {
     // The only route that returns a project file's bytes: an opaque download, streamed from disk.
     get("/projects/{repo}/files/{id}/content") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         val (f, input) = withContext(Dispatchers.IO) { pf.openForDownload(u, repo, id, call.remote()) }
         input.use { ins ->
@@ -838,7 +843,7 @@ private fun Route.projectFileRoutes(s: Services) {
     }
     put("/projects/{repo}/file-managers") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { pf.requireVisible(u, repo) }
         if (!u.isAdmin) throw forbidden("Only admins can choose who manages a project's files")
         val req = call.receive<dk.egernet.factory.ProjectFileManagersReq>()
@@ -974,16 +979,16 @@ private suspend fun Services.withPolicy(d: dk.egernet.factory.ReleaseDto): dk.eg
 private fun Route.releaseRoutes(s: Services) {
     get("/projects/{repo}/releases") {
         val u = call.requireUser(s)
-        call.respond(s.releases.list(u, repoParam()).map { s.releaseDto(u, it) })
+        call.respond(s.releases.list(u, repoParam(s)).map { s.releaseDto(u, it) })
     }
     post("/projects/{repo}/releases") {
         val u = call.requireUser(s)
         val req = call.receive<CreateReleaseReq>()
-        call.respond(HttpStatusCode.Created, s.releaseDto(u, s.releases.create(u, repoParam(), req.name, req.description, req.mode)))
+        call.respond(HttpStatusCode.Created, s.releaseDto(u, s.releases.create(u, repoParam(s), req.name, req.description, req.mode)))
     }
     post("/projects/{repo}/releases/assign") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<AssignReq>()
         val releaseId = req.releaseId?.let { runCatching { UUID.fromString(it) }.getOrNull() ?: throw badRequest("releaseId is not a valid id") }
         s.releases.assign(u, repo, req.issueNumbers, releaseId, req.pullNumbers)
@@ -1118,7 +1123,7 @@ private fun Route.sessionRoutes(s: Services) {
     val cfg = s.cfg
     get("/projects/{repo}/sessions") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         val list = s.sessions.list(repo, call.request.queryParameters["kind"], activeOnly = false)
         val visible = withContext(Dispatchers.IO) { list.filter { s.access.canSee(u, it.repo, it.contextRepos) } }
@@ -1126,7 +1131,7 @@ private fun Route.sessionRoutes(s: Services) {
     }
     post("/projects/{repo}/sessions") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = runCatching { call.receive<CreateSessionReq>() }.getOrDefault(CreateSessionReq())
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(HttpStatusCode.Created, s.agents.dto(s.agents.createChat(u, repo, req.model)))
@@ -1306,7 +1311,7 @@ private fun Route.imageRoutes(s: Services) {
     }
     get("/projects/{repo}/issues/{number}/images") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val n = call.parameters["number"]?.toIntOrNull() ?: throw notFound("Issue not found")
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(s.images.forIssue(u, repo, n))
@@ -1379,7 +1384,7 @@ private fun Route.adminRoutes(s: Services) {
     }
     delete("/admin/project-files/{repo}") {
         val admin = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { s.projectFiles.purge(admin, repo, call.remote()) }
         call.respond(HttpStatusCode.NoContent)
     }

@@ -438,7 +438,7 @@ class Orchestrator(
 
     /** Starts a run as [owner]. The owner's credentials are the only ones the run will ever use. */
     suspend fun start(owner: UserRecord, repo: String, issueNumber: Int, startedBySession: UUID?): RunRecord =
-        create(owner, repo, issueNumber, startedBySession, releaseId = null, baseBranch = null)
+        create(owner, canonical(owner, repo), issueNumber, startedBySession, releaseId = null, baseBranch = null)
 
     /**
      * Starts a release run as the release's [owner]: it branches from and merges into [baseBranch] (`release/<name>`,
@@ -487,7 +487,9 @@ class Orchestrator(
      * branch, or already has an active run.
      */
     suspend fun startReview(owner: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?): RunRecord =
-        createReview(owner, repo, prNumber, startedBySession, releaseId = null, releaseBranch = null)
+        createReview(owner, canonical(owner, repo), prNumber, startedBySession, releaseId = null, releaseBranch = null)
+
+    private suspend fun canonical(owner: UserRecord, repo: String): String = withContext(Dispatchers.IO) { access.canonicalRepo(owner, repo) }
 
     /**
      * Starts the release-linked review run of pull item #[prNumber] of release [releaseId] as its [owner]
