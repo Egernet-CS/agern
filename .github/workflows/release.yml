@@ -1,5 +1,9 @@
 name: Release
 
+# A tag v<version> on main builds a release and leaves it as a DRAFT without a signature. Nothing here can
+# publish or sign: a person checks and signs the draft offline (scripts/sign-release.sh) and publishes it.
+# An installed Agern refuses a release without that signature.
+
 on:
   push:
     tags: ["v*"]
@@ -12,24 +16,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build, test and publish
+  build:
+    name: Build and test
+    # Runs third-party build code (npm, Gradle, apt), so it can only read, keeps no git credentials, and
+    # uses no caches: other workflow runs can write those.
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the GitHub Release and upload its assets
+      contents: read
       packages: read # pull the manual's TeX image from GHCR
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # to check that the tag is on main
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
 
       - name: Version from tag
         id: version
@@ -42,6 +53,13 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: The tag is on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main; releases are cut from main (scripts/release.sh)"
+            exit 1
+          fi
 
       - name: Frontend checks
         working-directory: web
@@ -81,14 +99,6 @@ jobs:
       # and the PDF. A failure here stops the release before anything is published. As in ci.yml, the
       # PDF is built in the TeX image (docs/manual/Dockerfile, packages in docs/manual/apt-packages.txt),
       # pulled from GHCR or built here when the registry does not have it; this job never pushes it.
-      - name: Playwright version
-        id: playwright
-        working-directory: web
-        run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-shell-${{ runner.os }}-${{ steps.playwright.outputs.version }}
       - name: Install Chromium (headless shell)
         timeout-minutes: 10
         working-directory: web
@@ -108,21 +118,54 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: scripts/manual.sh --tex-container "$VERSION"
 
-      - name: Publish GitHub Release
+      - name: Collect the release files
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          cp "build/manual/agern-manual-$VERSION.pdf" build/release/
+          cd build/release
+          ls -l
+          # For comparison with what sign-release.sh shows.
+          sha256sum -- * | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Create the draft release
+    # The only job that can write. It checks nothing out and runs no code from the build: it only uploads files.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft GitHub Release and upload its assets
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ "$TAG" = "v$VERSION" ] || { echo "::error::built $VERSION for tag $TAG"; exit 1; }
           prerelease=()
           case $VERSION in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$TAG" \
+            --draft \
             --verify-tag \
             --title "Agern $VERSION" \
             --generate-notes \
             "${prerelease[@]}" \
-            "build/release/agern-$VERSION.tar.gz" \
-            "build/release/agern_${VERSION}_all.deb" \
-            build/release/install.sh \
-            build/release/SHA256SUMS \
-            "build/manual/agern-manual-$VERSION.pdf"
+            "release/agern-$VERSION.tar.gz" \
+            "release/agern_${VERSION}_all.deb" \
+            release/install.sh \
+            release/SHA256SUMS \
+            "release/agern-manual-$VERSION.pdf"
+          echo "Draft created. Sign it with scripts/sign-release.sh, then publish it." >> "$GITHUB_STEP_SUMMARY"

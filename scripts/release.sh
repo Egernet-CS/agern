@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Cut a release: tag v<version> on main and push the tag. GitHub Actions (release.yml) then builds,
-# tests and publishes the GitHub Release. Nothing is built locally.
+# tests and creates a draft GitHub Release. Nothing is built locally. Afterwards sign it with
+# scripts/sign-release.sh and publish the draft; no Agern installs it before that.
 #
 #   scripts/release.sh [--dry-run] <version>      e.g. scripts/release.sh 1.2.0
 #
@@ -23,7 +24,7 @@ VERSION=""
 for arg in "$@"; do
     case $arg in
         --dry-run | -n) DRY=1 ;;
-        -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) die "unknown option $arg" ;;
         *) [ -z "$VERSION" ] || die "only one version, please"; VERSION=$arg ;;
     esac
@@ -55,6 +56,8 @@ fi
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then die "tag $TAG already exists locally"; fi
 if [ -n "$(git ls-remote --tags "$REMOTE" "refs/tags/$TAG")" ]; then die "tag $TAG already exists on $REMOTE"; fi
 
+grep -q '^agern-release ' packaging/release-signers || die "packaging/release-signers has no release key; the release build would fail (docs/INSTALL-LINUX.md, \"Release signatures\")"
+
 latest=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1 || true)
 if [ -n "$latest" ]; then
     highest=$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
@@ -73,9 +76,10 @@ fi
 
 git tag -a "$TAG" -m "Agern $VERSION" HEAD
 git push "$REMOTE" "refs/tags/$TAG"
-info "pushed $TAG ($short). GitHub Actions builds and publishes the release:"
+info "pushed $TAG ($short). GitHub Actions builds a draft release:"
 url=$(git remote get-url "$REMOTE")
 case $url in
     git@github.com:*) url="https://github.com/${url#git@github.com:}" ;;
 esac
 info "  ${url%.git}/actions"
+info "When it is done: scripts/sign-release.sh --key <your release key> $VERSION"
