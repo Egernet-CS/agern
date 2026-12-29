@@ -4920,3 +4920,70 @@ html.app-locked #root {
 .release-pulls-done .ro-item {
   opacity: 0.75;
 }
+
+/* Requests a person confirms (/confirmations), and what approving a run merges. */
+.confirmations {
+  list-style: none;
+  margin: 16px 0;
+  padding: 0;
+  display: grid;
+  gap: 16px;
+}
+.confirmation {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  min-width: 0;
+}
+.confirmation h2 {
+  margin: 0 0 4px;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+.confirmation--decided p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.confirmation-details {
+  margin: 12px 0;
+  display: grid;
+  gap: 10px;
+}
+.confirmation-details dt {
+  color: var(--text-2);
+  font-size: 0.8rem;
+}
+.confirmation-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.confirmation-code {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface-3);
+  border-radius: var(--r-sm);
+  font-size: 0.85rem;
+}
+.confirmation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.merge-target {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.merge-target > p {
+  margin: 0;
+}
+.protected-files {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}

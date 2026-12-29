@@ -26,9 +26,9 @@ import java.util.UUID
 
 /**
  * Actions with lasting effects that an MCP credential can only ask for (docs/ARCHITECTURE.md §7 "Confirmations"): merging a
- * run or a release, deploying, and building what an outsider wrote. [request…][requestRun] checks the request and stores exactly what it covers; the owner
- * confirms or declines it over the web API, which only accepts a web session. A confirmation is used once, expires, and does
- * nothing when what it covers has changed: the action itself compares again.
+ * run or a release, deploying, and building what an outsider wrote. A request (such as [requestRun]) is checked and stored
+ * with exactly what it covers; the owner confirms or declines it over the web API, which only accepts a web session. A
+ * confirmation is used once, expires, and does nothing when what it covers has changed: the action itself compares again.
  */
 class Confirmations(
     private val store: ConfirmationStore,

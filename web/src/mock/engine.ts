@@ -900,6 +900,9 @@ function findRun(idOrPrefix: string) {
 function setRunStatus(r: Run, status: Run['status'], ts: string) {
   const left = r.status === 'needs_human' && status !== 'needs_human';
   r.status = status;
+  if (status === 'needs_human' && r.prNumber && r.mergePolicy !== 'github') {
+    r.mergeTarget ??= { headSha: `${r.id.replace(/[^0-9a-f]/g, '')}${'0'.repeat(40)}`.slice(0, 40), base: r.baseBranch ?? 'main', reviewed: true, protectedPaths: [], protectedCount: 0 };
+  }
   if (left) runLeftNeedsHuman(r);
   if (['merged', 'failed', 'cancelled', 'ready', 'changes_requested'].includes(status)) {
     r.endedAt = ts;

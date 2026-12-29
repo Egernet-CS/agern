@@ -15,6 +15,7 @@ import { blockerQuote, openLine } from '../components/verdict/model';
 import { Prompt } from '../components/chat/Prompt';
 import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
 import { RunScreenshots, StageScreenshots } from '../components/screenshots/Screenshots';
+import { MergeTargetInfo } from '../components/ui/MergeTargetInfo';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
@@ -225,6 +226,9 @@ export function RunPage() {
     </span>
   );
 
+  // What approving merges (docs/ARCHITECTURE.md §6 "What an approval covers"): sent with the approval, so nothing newer is merged.
+  const target = run.status === 'needs_human' && !onGitHub ? run.mergeTarget ?? null : null;
+
   const act = async (kind: 'approve' | 'cancel' | 'retry-now' | 'give-up' | 'merge-anyway', closeIssue?: boolean) => {
     setBusy(kind);
     setErr(null);
@@ -233,11 +237,13 @@ export function RunPage() {
         kind === 'merge-anyway'
           ? await api.mergeAnywayRun(run.id, checks?.sha ?? '')
           : kind === 'approve'
-            ? await api.approveRun(run.id, closeIssue)
+            ? await api.approveRun(run.id, closeIssue, target ? { headSha: target.headSha, base: target.base } : undefined)
             : await { cancel: api.cancelRun, 'retry-now': api.retryRunNow, 'give-up': api.giveUpRun }[kind](run.id);
       runQ.setData(() => r);
     } catch (e) {
       setErr((e as Error).message);
+      // The pull request or the run moved: show what it is now.
+      if (e instanceof ApiError && e.status === 409) runQ.reload();
     } finally {
       setBusy(null);
       setConfirmCancel(false);
@@ -415,6 +421,7 @@ export function RunPage() {
             <button className="btn btn--ghost btn--danger" onClick={() => setConfirmCancel(true)} disabled={busy !== null}>Cancel run</button>
           )}
         </div>
+        {target && <MergeTargetInfo target={target} />}
         {run.status === 'needs_human' && isOwner && run.updateAvailable && !review && (
           <p className="rh-update-hint muted small">
             <span id="update-hint">

@@ -120,6 +120,8 @@ test('an escalated run waits for a human; only the owner can approve, and that m
   const waiting = await (await bob.page.request.get(`${BASE()}/api/runs?status=needs_human`)).json();
   expect(waiting.map((r: { id: string }) => r.id)).toContain(runId);
 
+  // What approving merges, exactly.
+  await expect(page.getByRole('region', { name: 'What approving merges' })).toContainText(/Approving merges commit \S+ into main, and nothing newer\./);
   // The approver escalated: one click is not enough. The dialog shows its reason; "Don't merge" changes nothing.
   await page.getByRole('button', { name: '✓ Approve & merge' }).click();
   const confirm = page.getByRole('dialog', { name: 'Merge against the approver\'s advice?' });

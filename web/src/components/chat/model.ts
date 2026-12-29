@@ -588,6 +588,8 @@ export function toolArgs(name: string, input: unknown, partial?: string): string
 /** One-line summary in the style of Claude Code, or null to show the first lines of output. */
 export function toolSummary(name: string, r: ToolResult): string | null {
   if (r.isError) return null;
+  // Asked for, not done: the person decides on /confirmations (docs/ARCHITECTURE.md §7 "Confirmations").
+  if (name.includes('__factory_') && r.text.startsWith('Not done yet: ')) return 'Waits for you under Confirmations';
   const lines = r.text ? r.text.split('\n').length : 0;
   if (name === 'Read') return `Read ${lines} line${lines === 1 ? '' : 's'}`;
   if (name === 'Glob') return `Found ${lines} file${lines === 1 ? '' : 's'}`;

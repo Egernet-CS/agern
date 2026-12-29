@@ -157,6 +157,7 @@ test('deploy tool calls are summarised by target, command or copy', () => {
   assert.equal(toolSummary(dexec, result({ target: 'kiosk', exitCode: -1, output: '', truncated: false, durationMs: 5000, timedOut: true })), 'Timed out in 5.0 s · full log below');
   assert.equal(toolSummary(dcopy, result({ target: 'kiosk', dest: '/opt/app/app.tar.gz', bytes: 2048, durationMs: 800 })), 'Copied 2,048 bytes in 0.8 s');
   assert.equal(toolSummary(dexec, { text: 'Deploy targets are not approved', isError: true, images: 0 }), null);
+  assert.equal(toolSummary(dexec, { text: 'Not done yet: "Run a command on kiosk" waits for @alice', isError: false, images: 0 }), 'Waits for you under Confirmations');
 });
 
 test('a sandbox VM step in a system event is parsed into its log', () => {

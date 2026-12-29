@@ -4,6 +4,8 @@ import { api, ApiError, isReleaseActive, isReleaseFinished, releaseReadiness, ty
 import { Inline } from '../components/chat/Markdown';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog } from '../components/ui/NetworkWait';
+import { ProtectedFiles } from '../components/ui/MergeTargetInfo';
+import { headReviewLine } from '../lib/confirmations';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { CheckList, Dialog, Empty, ErrorBox, IssueStateBadge, KindBadge, Loading, Notice, ReleaseStatusPill, RunStatusPill, TokenHelpLink } from '../components/ui/ui';
 import { pullChecksLabel, pullHead, pullRef, showChecksDetail, unorderedWarning } from '../lib/releasePulls';
@@ -237,7 +239,7 @@ export function ReleasePage() {
     setChecking(false);
   };
   const doRelease = async (despiteChecks: boolean) => {
-    await change(() => api.approveRelease(release.id, despiteChecks));
+    await change(() => api.approveRelease(release.id, despiteChecks, release.approvalKey));
     setConfirmRelease(false);
   };
   /**
@@ -460,6 +462,9 @@ export function ReleasePage() {
 
       {multi && started && !ready && <ReleaseReposSection release={release} />}
 
+      {ready && !release.approval && headReviewLine(release.headReview) && (
+        <ProtectedFiles line={`${headReviewLine(release.headReview)} Look at the release pull request before you approve it.`} paths={release.headReview?.protectedPaths ?? []} />
+      )}
       {ready && (
         <ReleasePullSection
           release={release}

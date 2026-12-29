@@ -4,6 +4,7 @@ import type {
   AgentSession,
   Attachment,
   ClaudeUsage,
+  Confirmation,
   ReleaseTotals,
   ReleaseBuilding,
   RunTotals,
@@ -183,7 +184,7 @@ export interface Api {
    * 409 `release_not_ready` / `release_incomplete` / `release_empty` / `release_conflict` / `release_migration_conflict` /
    * `release_merge_failed` / `release_merge_method_unavailable` / `release_checks_blocking` / `release_rules_blocking`.
    */
-  approveRelease(id: string, despiteChecks?: boolean): Promise<Release>;
+  approveRelease(id: string, despiteChecks?: boolean, approvalKey?: string | null): Promise<Release>;
   /** Owner or admin: withdraws an approval that waits for checks. 409 `release_not_approved` when there is none. */
   withdrawReleaseApproval(id: string): Promise<Release>;
   /** Owner only: "Check again" — re-reads (or opens) the release pull request and its mergeability. 409 `release_not_ready`. */
@@ -335,7 +336,13 @@ export interface Api {
   run(id: string): Promise<Run>;
   /** Time and cost of the run, all stages, rounds and the advisor (404 like `run`). */
   runTotals(id: string): Promise<RunTotals>;
-  approveRun(id: string, closeIssue?: boolean): Promise<Run>;
+  /** [target]: the commit and base branch the owner saw; 409 `approval_target_changed` when the pull request moved since. */
+  approveRun(id: string, closeIssue?: boolean, target?: { headSha: string; base: string }): Promise<Run>;
+  /** What waits for the caller, oldest first, then their latest decided ones. */
+  confirmations(): Promise<Confirmation[]>;
+  /** Does it, once: 409 `confirmation_decided` / `confirmation_expired`. A deploy answers while it is `running`. */
+  confirm(id: string): Promise<Confirmation>;
+  decline(id: string): Promise<Confirmation>;
   /**
    * Owner only (403, admins included): marks a `needs_human` run as a partial delivery (the issue stays open after the
    * merge) or a complete one; rewrites the pull request's first line. 409 `run_not_waiting` / `partial_not_supported`

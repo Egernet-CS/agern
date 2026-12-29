@@ -164,7 +164,8 @@ export const httpApi: Api = {
   cancelRelease: (id) => post(`/api/releases/${enc(id)}/cancel`),
   retryReleaseIssue: (id, issueNumber, mode) => post(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`, mode ? { mode } : {}),
   releaseIssueRetryOptions: (id, issueNumber) => get(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`),
-  approveRelease: (id, despiteChecks) => post(`/api/releases/${enc(id)}/approve`, despiteChecks ? { despiteChecks: true } : {}),
+  approveRelease: (id, despiteChecks, approvalKey) =>
+    post(`/api/releases/${enc(id)}/approve`, { ...(despiteChecks ? { despiteChecks: true } : {}), ...(approvalKey ? { approvalKey } : {}) }),
   withdrawReleaseApproval: (id) => del(`/api/releases/${enc(id)}/approval`),
   checkRelease: (id) => post(`/api/releases/${enc(id)}/check`),
   retryReleaseTag: (id) => post(`/api/releases/${enc(id)}/tag`),
@@ -224,7 +225,11 @@ export const httpApi: Api = {
   },
   run: (id) => get(`/api/runs/${enc(id)}`),
   runTotals: (id) => get(`/api/runs/${enc(id)}/totals`),
-  approveRun: (id, closeIssue) => post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined ? undefined : { closeIssue }),
+  approveRun: (id, closeIssue, target) =>
+    post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined && !target ? undefined : { ...(closeIssue === undefined ? {} : { closeIssue }), ...target }),
+  confirmations: () => get('/api/confirmations'),
+  confirm: (id) => post(`/api/confirmations/${enc(id)}/confirm`),
+  decline: (id) => post(`/api/confirmations/${enc(id)}/decline`),
   setRunPartial: (id, partial) => put(`/api/runs/${enc(id)}/partial`, { partial }),
   setBlocker: (id, n, state, note) => put(`/api/runs/${enc(id)}/blockers/${n}`, note === undefined ? { state } : { state, note }),
   // 202 Accepted: request() drops that body, so the run is read again (it shows the check running).

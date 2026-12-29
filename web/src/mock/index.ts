@@ -11,6 +11,7 @@
 // Test hook: `window.__agernMock` (end of this file) lets the manual's screenshot tour (web/scripts/screenshots.mjs) look up
 // run and release ids, which are random per page load. This module is only bundled in mock mode.
 import { ApiError, type Api, type Channel } from '../api/api';
+import * as confirmations from './confirmations';
 import * as deploy from './deploy';
 import * as projectFiles from './files';
 import { githubStatus } from './githubStatus';
@@ -360,6 +361,13 @@ function preferences(): Preferences {
 }
 
 const byNewest = <T extends { createdAt: string }>(a: T, b: T) => b.createdAt.localeCompare(a.createdAt);
+
+function decideConfirmation(id: string, confirm: boolean) {
+  const c = confirmations.decide(id, confirm);
+  if (c === 'missing') throw new MockError(404, 'not_found', 'Confirmation not found');
+  if (c === 'decided') throw new MockError(409, 'confirmation_decided', 'This request was already decided.');
+  return c;
+}
 
 export const mockApi: Api = {
   health: () => ok(() => ({ status: 'ok' as const, version: '0.1.0-mock', name: 'agern' })),
@@ -713,9 +721,15 @@ export const mockApi: Api = {
     ),
   run: (id) => ok(() => (needGithub(), run(id))),
   runTotals: (id) => ok(() => (needGithub(), runTotalsOf(run(id)))),
-  approveRun: (id, closeIssue) =>
+  confirmations: () => ok(() => (visible() ? confirmations.all() : [])),
+  confirm: (id) => ok(() => decideConfirmation(id, true)),
+  decline: (id) => ok(() => decideConfirmation(id, false)),
+  approveRun: (id, closeIssue, target) =>
     ok(() => {
       const r = run(id);
+      if (target && r.mergeTarget && (target.headSha !== r.mergeTarget.headSha || target.base !== r.mergeTarget.base)) {
+        throw new MockError(409, 'approval_target_changed', `Pull request #${r.prNumber} changed since you looked. Look at it again before approving.`);
+      }
       approveRun(r, me(), closeIssue);
       return r;
     }),

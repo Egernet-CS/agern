@@ -120,7 +120,27 @@ test('a chat agent deploys through the tools; the transcript shows the command a
   chatId = new URL(page.url()).searchParams.get('session');
   await prompt(page).fill('please fake:deploy it');
   await prompt(page).press('Enter');
-  await expect(log(page)).toContainText('Deploy exec: {');
+  // The agent can only ask: nothing ran yet, and the request names exactly the command and the target.
+  await expect(log(page)).toContainText('Deploy exec: Not done yet:');
+  await expect(log(page).locator('.t-deploy')).toHaveCount(0);
+  await page.goto(`${BASE()}/p/demo-app`);
+  await page.getByRole('link', { name: 'Look and decide' }).click();
+  await expect(page).toHaveURL(/\/confirmations$/);
+  const request = page.getByRole('listitem').filter({ has: page.getByRole('button', { name: 'Confirm' }) });
+  await expect(request).toContainText('deploy@kiosk.example.net');
+  await expect(request.getByText('echo deployed', { exact: true })).toBeVisible();
+  // Only a web session decides: anything that sends a bearer token is refused, and another user does not see it.
+  const id = (await (await page.request.get(`${BASE()}/api/confirmations`)).json())[0].id as string;
+  const bearer = await page.request.post(`${BASE()}/api/confirmations/${id}/confirm`, { headers: { ...mutate, Authorization: 'Bearer agern_pat_x' } });
+  expect(bearer.status()).toBe(401);
+  await request.getByRole('button', { name: 'Confirm' }).click();
+  await expect(request).toHaveCount(0);
+  const earlier = page.getByRole('region', { name: 'Earlier' });
+  await expect(earlier).toContainText('Run a command on kiosk');
+  await expect(earlier).toContainText('· done');
+  expect((await page.request.post(`${BASE()}/api/confirmations/${id}/confirm`, { headers: mutate })).status()).toBe(409);
+
+  await page.goto(`${BASE()}/p/demo-app?session=${chatId}`);
   const block = log(page).locator('.t-deploy').last();
   await expect(block).toContainText('kiosk');
   await expect(block).toContainText('echo deployed');
