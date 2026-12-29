@@ -80,18 +80,20 @@ All configuration is \texttt{FACTORY\_\ldots} variables in \file{/etc/agern/ager
 \begin{lstlisting}
 sudoedit /etc/agern/agern.env
 \end{lstlisting}
-  \item Set these four lines, with your own values:
+  \item Set these five lines, with your own values:
 \begin{lstlisting}[style=conf]
 FACTORY_GITHUB_ORG=your-org
-FACTORY_PUBLIC_URL=http://agern.example.com:8080
+FACTORY_PUBLIC_URL=https://agern.example.com
+FACTORY_HOST=127.0.0.1
 FACTORY_ADMINS=alice
 FACTORY_AUTH=os
 \end{lstlisting}
     \begin{itemize}
       \item \envvar{FACTORY_GITHUB_ORG}: the GitHub organization whose repositories become the projects.
       \item \envvar{FACTORY_PUBLIC_URL}: exactly the address people will type into their browser,
-        here the server's name and Agern's port 8080. Requests from any other address are
-        refused, so \texttt{localhost} does not work from other machines (section~\ref{sec:public-url}).
+        with \texttt{https://}: nobody can sign in over plain HTTP from another machine. With
+        \envvar{FACTORY_HOST} Agern answers only the reverse proxy on this machine, which you set up as in
+        section~\ref{sec:https}.
       \item \envvar{FACTORY_ADMINS}: the user names of the admins, separated by commas. Use the
         account you create in the next section.
       \item \envvar{FACTORY_AUTH}: how people sign in: \texttt{os} for accounts on this machine,
@@ -181,7 +183,7 @@ Two-factor authentication is required for everyone. You need an authenticator ap
 
 \begin{enumerate}
   \item Open the address you set as \envvar{FACTORY_PUBLIC_URL} in your browser, for example
-    \url{http://agern.example.com:8080}. You see the sign-in page (figure~\ref{fig:login}).
+    \url{https://agern.example.com}. You see the sign-in page (figure~\ref{fig:login}).
   \item Enter your user name and password and choose \ui{Continue}.
   \item As this is your first sign-in, Agern asks you to \ui{Set up your authenticator}
     (figure~\ref{fig:enroll}). Scan the QR code with your app, or enter the key shown below it,
@@ -212,4 +214,4 @@ Agern runs on your server as the service \texttt{agern.service}, with its own da
 are signed in as its first admin with two-factor authentication. As seen in
 figure~\ref{fig:enroll-phone}, the web UI works on a phone as well. Next, finish the
 configuration (HTTPS, users) in chapter~\ref{ch:configure}, or go straight to
-chapter~\ref{ch:accounts} to connect your accounts if plain HTTP on your LAN is fine for now.
+chapter~\ref{ch:accounts} to connect your accounts if the address already works over HTTPS.

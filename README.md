@@ -75,7 +75,7 @@ The PDF lands in `build/manual/agern-manual-<version>.pdf`, the screenshots in
   a session or run (input, interrupt, approve); admins can stop or cancel but never drive.
 - **Mandatory two-factor authentication.** Login is a password (OS account via PAM, LDAP) followed by
   a TOTP code from an authenticator app, enrolled on first login, with single-use recovery codes.
-  TOTP works over plain HTTP on a LAN. It cannot be switched off outside the development login mode.
+  It cannot be switched off outside the development login mode.
 - **GitHub is the source of truth.** Projects and issues come from the organization. You see a
   project only if your own GitHub token can read the repository, and every GitHub call made for you
   uses your token, so GitHub enforces access.
@@ -196,12 +196,12 @@ deletes them). Agents can do everything the token permits.
 - Created in Settings › Claude on your computer. One token acts as you in one project with the chat
   agent's factory tools except image generation: creating issues, starting and cancelling runs,
   approving your own runs and releases, messaging running agents. It can therefore cause merges.
-- It is shown once and stored only as a hash. Expiry is 30 days, 90 days, 1 year or never; prefer an
-  expiring one.
+- It is shown once and stored only as a hash. It expires after 30 days, 90 days or 1 year; Settings
+  shows when it was last used.
 - Revoke it in Settings (admins can revoke anyone's under Admin); revocation takes effect at once. A
-  token also stops working when you lose access to the repository.
+  token also stops working when you lose access to the repository or your account is closed.
 - Treat it like a password: do not commit it or paste it into chats or issues. It is sent as a bearer
-  header to `<FACTORY_PUBLIC_URL>/mcp`, so use HTTPS wherever the network is not fully trusted.
+  header to `<FACTORY_PUBLIC_URL>/mcp`, and is refused over plain HTTP from another machine.
 
 **Network exposure.**
 
@@ -210,12 +210,24 @@ deletes them). Agents can do everything the token permits.
   connections from a browser with any other `Origin` are rejected with 403 (`FACTORY_ALLOWED_ORIGINS`
   adds exceptions), and every mutating request needs a custom header. This stops other web pages
   from acting as you.
-- The server itself speaks plain HTTP. For HTTPS put a reverse proxy in front, set
-  `FACTORY_HOST=127.0.0.1` and an `https://` public URL; the session cookie is then `Secure`
+- The server itself speaks plain HTTP and refuses logins that did not come over HTTPS, except on the machine
+  itself. Put a reverse proxy in front, set `FACTORY_HOST=127.0.0.1` and an `https://` public URL
   ([docs/INSTALL-LINUX.md §7](docs/INSTALL-LINUX.md#7-network-firewall-and-tls)).
 - `/mcp` is the tool endpoint for agents (over loopback, with per-process tokens) and for personal
   tokens (through the public URL). It ignores cookies, refuses browser requests (any `Origin` header)
   and throttles guessed tokens.
+
+**Sessions, approvals and what is recorded.**
+
+- A login lasts 12 hours without use and 7 days at most. Settings › Sign-in security shows where you are
+  signed in and signs any of it out at once.
+- Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and
+  accounts need a code from your authenticator app from the last ten minutes.
+- Secrets Agern knows are taken out of agent output before it is stored or shown. That is a safety net, not a
+  boundary: an agent that has a secret can write it in a form nothing recognises.
+- Security events are in an append-only audit log (Admin) and in the server log.
+- A repository name that comes to belong to another repository on GitHub is blocked until an admin decides
+  what happens to the old project's data and deploy access.
 
 To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 

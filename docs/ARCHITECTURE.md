@@ -50,7 +50,7 @@ together.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FACTORY_HOST` | `0.0.0.0` | Bind address. When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
+| `FACTORY_HOST` | `0.0.0.0` | Bind address; `127.0.0.1` behind a reverse proxy on the same machine (§4 "HTTPS"). When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
 | `FACTORY_PORT` | `8080` | HTTP port |
 | `FACTORY_DB_URL` | `jdbc:postgresql://localhost:5432/factory` | JDBC URL (native PostgreSQL; development overrides it to port `54329`, see `docker-compose.dev.yml`) |
 | `FACTORY_DB_USER` / `FACTORY_DB_PASSWORD` | `factory` / `factory` | DB credentials |
@@ -67,7 +67,10 @@ together.
 | `FACTORY_WEB_DIR` | unset | Built frontend directory, served with SPA fallback. Unset: the frontend embedded in `agern.jar` (classpath `web/`) is served; with neither, non-API paths answer 404 |
 | `FACTORY_CLAUDE_BIN` | `claude` | Path of the Claude CLI (tests point this at a stub) |
 | `FACTORY_CODEX_BIN` | `codex` | The OpenAI Codex CLI for the image provider `codex` (§4 "Codex login"); a bare name is resolved on `FACTORY_AGENT_PATH`. Optional: without it Codex is listed as unavailable. Tests and the e2e suite point it at `server/src/test/resources/fake-codex` |
-| `FACTORY_PUBLIC_URL` | `http://localhost:8080` | The URL browsers use. Cookie is `Secure` only when it is `https`; mutating requests and WebSocket upgrades with a different `Origin` are rejected (403). Agents reach MCP over loopback (`http://127.0.0.1:<port>/mcp`), not through this URL; personal MCP tokens (§7 "Personal tokens") reach `POST /mcp` through it (`<FACTORY_PUBLIC_URL>/mcp`), and its host (plus a non-default port) names the instance in their server name, `initialize` answer and tool descriptions. Text Agern writes on GitHub (comments, pull request bodies) links to its pages only when this is a public address; with an internal one (loopback, a private network, a name without a public domain) it names the page instead, so no internal address is published. |
+| `FACTORY_PUBLIC_URL` | `http://localhost:8080` | The URL browsers use: `https://` everywhere but on a development machine, because nobody can sign in over plain HTTP from another machine (§4 "HTTPS"); mutating requests and WebSocket upgrades with a different `Origin` are rejected (403). Agents reach MCP over loopback (`http://127.0.0.1:<port>/mcp`), not through this URL; personal MCP tokens (§7 "Personal tokens") reach `POST /mcp` through it (`<FACTORY_PUBLIC_URL>/mcp`), and its host (plus a non-default port) names the instance in their server name, `initialize` answer and tool descriptions. Text Agern writes on GitHub (comments, pull request bodies) links to its pages only when this is a public address; with an internal one (loopback, a private network, a name without a public domain) it names the page instead, so no internal address is published. |
+| `FACTORY_TRUSTED_PROXIES` | empty | IP addresses or CIDR ranges, comma list, of reverse proxies on *other* machines whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed (§4 "HTTPS"). A proxy on this machine needs no entry |
+| `FACTORY_SESSION_IDLE_MINUTES` | `720` | A web session ends after this long without use (5–720) |
+| `FACTORY_SESSION_MAX_HOURS` | `168` | A web session ends this long after the login in any case (1–168) |
 | `FACTORY_ALLOWED_ORIGINS` | empty | Extra allowed browser origins, comma list (e.g. `http://localhost:5173` for the Vite dev server) |
 | `FACTORY_MAX_AGENTS_PER_USER` | `8` | Concurrent agent processes per user |
 | `FACTORY_CHAT_IDLE_MINUTES` | `30` | Idle chat processes are stopped and resumed on next input |
@@ -114,16 +117,19 @@ together.
 ## 4. Identity and secrets
 
 **Login.** Username + password checked by the configured providers in order.
-- *Rate limit.* Failed passwords count per username (case-insensitive) and per client address
-  within a 15-minute window. Five failures for a username, or twenty from one address, lock that
-  key: login is then refused with 429 `too_many_attempts` (and `lockedUntil`) before any password is
-  checked. A lock lasts 1 minute and doubles on each repeat, capped at 15 minutes, so an attacker can
-  delay a user but never lock them out for good. Each failed attempt is answered after a short,
-  growing delay. A correct password clears the username's counter (not the address's). Failures
-  (`login_failed`) and locks (`login_locked`) are written to the audit table. The counters are kept
-  in memory (a restart forgets them); behind a reverse proxy all clients share the proxy's address.
+- *Too many attempts.* A try is counted before the password is checked, so tries made at the same time cannot outnumber
+  a limit. Within 15 minutes, five failures for an account from one client, twenty from one client (an IPv6 client is
+  its /64) or fifty for an account from anywhere lock that key: login is refused with 429 `too_many_attempts` (and
+  `lockedUntil`) without a look at the password. A lock lasts 1 minute and doubles on each repeat, capped at 15
+  minutes. The client is the address a trusted proxy reports ("HTTPS" below), so one client locks out itself, never
+  others. A browser that signed in to the account before carries a signed device cookie (180 days, `HttpOnly`, no
+  right of its own) and counts only against a key of its own: guesses from elsewhere cannot keep an account's owner
+  out of a browser they have used. From a new browser the owner may have to wait out a lock of at most 15 minutes.
+  Each failed attempt is answered after a short, growing delay. The counters are in memory (a restart forgets them).
   The MCP endpoint has its own throttle for guessed bearer tokens (§7 "Personal tokens"): 20 unknown
   bearers from one client address within 15 minutes block personal tokens from that address (429).
+- An account is one person whatever the letter case: a directory that ignores case logs `Alice` into the account
+  `alice`, with its second factor.
 - `os`: a user account on the machine the factory runs on (PAM on Linux; on macOS PAM or
   `dscl . -authonly`). The password must never appear in a process argument list.
 - `ldap`: bind against the directory. Without `FACTORY_LDAP_REQUIRED_GROUP` any successful bind is
@@ -139,7 +145,7 @@ together.
     `login_failed` audit row, throttle). Only the server log says why
     (`ldap: <user> is not in <group>`, `ldap: cannot check <group> for <user>: <result code>`).
   - It is evaluated at every password login, without caching. Removing someone from the group shuts
-    them out at their next login; sessions that already exist last up to 14 days.
+    them out at their next login; sessions that already exist end after at most 7 days ("Sessions", "Removed users").
   - Prerequisite: the directory's ACLs must let authenticated users compare (or read) the member
     attribute of the configured group entries.
   - `FACTORY_ADMINS` is unchanged; an admin must pass the group check like anyone else.
@@ -147,23 +153,92 @@ together.
   loud warning at startup when it is enabled.
 
 **Two-factor authentication.** Mandatory for every user, from the first login. The second factor
-is TOTP (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step) from an authenticator app — it works over plain
-HTTP on a LAN, which WebAuthn/passkeys do not (they can be added once Agern is served over HTTPS).
+is TOTP (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step) from an authenticator app.
 - After a correct password the session is only *pending*: it can call the two TOTP endpoints and
   nothing else (everything else, including WebSockets, answers 401).
 - A user without a confirmed TOTP secret must enrol before getting in: the server generates a
   secret, the UI shows it as a QR code (rendered in the browser from the `otpauth://` URI) and as
   text, and the user confirms with a code. Ten single-use recovery codes are then shown once.
 - The TOTP secret is encrypted like other secrets; recovery codes are stored hashed. A code cannot
-  be reused within its time step. Five failed second-factor attempts lock the account's second
-  factor for 15 minutes. Failures and resets are written to an audit table.
+  be used twice. Attempts are counted before the code is checked; five failures lock the account's second
+  factor for 15 minutes (at a step-up only that session's). A user can replace the authenticator app in Settings:
+  the old one works until a code of the new one is confirmed, which also gives new recovery codes and ends the
+  user's other sessions. Failures and resets are written to an audit table.
 - An admin can reset a user's 2FA (the user enrols again at next login); admins cannot read secrets.
 - `FACTORY_2FA` is `required` by default. `off` exists for automated tests and is accepted only
   when `dev` is the sole login provider; otherwise the server refuses to start.
 
-Sessions are server-side rows in PostgreSQL referenced by an opaque random id in an `HttpOnly`,
-`SameSite=Lax` cookie named `sf_session`. Every mutating request must carry the header
-`X-Factory-Request: 1` (CSRF guard); the server rejects it otherwise with 403.
+**HTTPS.** Agern itself speaks plain HTTP; a reverse proxy on the same machine terminates TLS (§9).
+- With an `https://` `FACTORY_PUBLIC_URL`, a request counts as secure only when a *trusted proxy* says the browser used
+  HTTPS (`X-Forwarded-Proto: https`). Trusted are peers on a loopback address and those in `FACTORY_TRUSTED_PROXIES`.
+  Forwarded headers from anyone else are ignored; the client's address is the rightmost one in `X-Forwarded-For` that is
+  not a trusted proxy. A process on the same host can therefore claim any client address; it cannot get a session by it.
+- With an `http://` one only a browser on the same machine is served: a direct loopback connection with a loopback `Host`.
+- Over any other connection logins answer 403 `https_required`, session cookies and personal MCP tokens are not
+  accepted, and `GET /api/auth/providers` says why in `insecure`. The pages themselves load, to show that text.
+- Responses carry `Content-Security-Policy` (own scripts, styles and connections only, no inline scripts,
+  `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+  `Cross-Origin-Opener-Policy`, `Permissions-Policy` and, over HTTPS, `Strict-Transport-Security` for one year.
+- A body of more than 16 KB is refused (413) before a full login, more than 2 MB after it; uploads have their own limits.
+
+**Sessions.** Rows in PostgreSQL referenced by an opaque random value in the cookie `__Host-agern_session` (`Secure`,
+`HttpOnly`, `SameSite=Strict`, `Path=/`; `agern_session` on a development server without HTTPS). Only a SHA-256 of the
+value is stored. `Strict` breaks no flow: the page a link opens needs no cookie, and its own requests are same-site.
+- A login gets a new session, and another new one once the second factor is proved. It ends after 12 hours without use
+  (`FACTORY_SESSION_IDLE_MINUTES`) and 7 days after the login (`FACTORY_SESSION_MAX_HOURS`); both can only be shortened.
+  A page nobody has touched for five minutes marks its requests `X-Agern-Background: 1`, which do not count as use.
+- Settings lists the user's sessions (signed in, last used, address, browser), each with "Sign out", and "Sign out
+  everywhere". The moment a session ends, however it does, its WebSockets close with code 4401.
+- Agern does not keep passwords, so it cannot see one change in the directory or on the machine: use "Sign out
+  everywhere" after that.
+- Every request that changes something, on any route, needs an own `Origin` (or none) and no `Sec-Fetch-Site:
+  cross-site`; those of the API also the header `X-Factory-Request: 1`. Otherwise 403.
+
+**Step-up.** These need a second factor proved in the same session within the last ten minutes (a login counts):
+confirming what an agent asked for (§7 "Confirmations"); approving a run or release that changes protected files, or
+whose files are not known, and "Update and merge" of one; "Merge anyway"; approving despite checks; `/factory` commands
+that merge; sandbox, deploy and sandbox VM approvals; deploy keys; project settings; creating MCP tokens; changing the
+GitHub token or Claude credential; replacing the authenticator app; and the Admin actions on accounts and repositories.
+Without it the answer is 403 `step_up_required`; the web UI asks for a code (`POST /api/auth/step-up`) and repeats the
+request. Taking something back (revoke, decline, sign out) never needs it.
+
+**Removed users.** An admin closes an account on the Admin page: its sessions, sockets and running agents end, and its
+stored credentials, per-process and personal MCP tokens are not used any more until it is opened again. Every ten
+minutes Agern also asks the login provider about accounts that have a session or token: one that is missing twice in a row
+is treated the same way until its next login. That works for `os`, `dev`, and `ldap` with `FACTORY_LDAP_BASE_DN` and
+`FACTORY_LDAP_BIND_DN`; with a DN template alone the directory cannot be asked: close the account by hand. Admin rights follow
+`FACTORY_ADMINS` at each start.
+
+**Repository identity.** Agern records runs, releases, files, settings, approvals, deploy keys and tokens under a
+repository's name, and GitHub gives a name to another repository once the first is deleted or renamed. So `repositories`
+keeps GitHub's numeric id for each name, recorded at the first contact.
+- When GitHub answers with another id for a name Agern has data for, the name is *blocked*: the project is missing from
+  lists, every GitHub call that names it fails inside Agern, its MCP tokens stop, nothing is deployed. Users who can
+  read the new repository get 409 `repository_replaced`. Without any data the new id is simply recorded.
+- An admin decides on the Admin page. "The same project": everything continues for the new repository. "Another project":
+  runs, releases, files, settings and clones are put aside under `<name>.replaced-<time>`, which nobody can open;
+  unfinished work is cancelled; deploy key, approvals and MCP tokens end.
+- Data from before ids were recorded: the first repository seen gets it, unless GitHub says it was created after the oldest
+  of that data (then an admin decides). What remains: a name that already belonged to another, *older* repository before the
+  upgrade is taken for the original. An admin who knows of such a case should rotate the deploy key and approvals.
+- A run checks at its next look at the repository, not at each call; clones of a replaced *member* repository inside a
+  workspace's checkouts keep their old commits on disk until they are removed.
+
+**Redaction.** One function (`security/Redactor.kt`) takes secrets out of everything an agent writes *before* it is
+stored, sent over a WebSocket or handed on: raw tool output, partial messages (a secret split over pieces is held back
+until its word ends), stderr and errors; and out of confirmation results, the audit log and the server log. It knows
+every value decrypted since the start (GitHub tokens, Claude credentials, image keys, deploy keys), the master key, the
+database and LDAP passwords, in plain, JSON-escaped, URL-encoded and base64 form (so also basic auth), and the shape of
+well-known tokens, Agern's own MCP tokens and session cookies, JWTs, private keys and passwords in URLs.
+It is a safety net, not the boundary: an agent can write a secret backwards, split it over lines or encrypt it, and
+values shorter than 8 characters (or plain words shorter than 12) are left alone because they would garble ordinary
+text. Events stored before this existed are not cleaned; rotate a credential that may be in them.
+
+**Audit log.** `auth_audit` takes rows only: a trigger refuses to change or delete them. It records logins, failures, locks,
+step-ups, confirmations, approvals, commands that merge, changes of tokens, credentials, settings and accounts, repository
+decisions and the end of sessions, with user, client address and session id, never a secret. Each row is also a line of the
+logger `agern.audit` in the server log (`event=… user="…" ip=… session=… detail="…"`), to be shipped elsewhere: whoever
+owns the database can drop the trigger. Admins read it on the Admin page.
 
 **Per-user credentials.** Each user registers their own:
 - *Claude credential* — either a long-lived OAuth token from `claude setup-token`
@@ -4253,7 +4328,7 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
 --header "Authorization: Bearer <token>"`). The token acts as that user in one project.
 
 - *Format and storage.* `agern_pat_` followed by 32 random bytes (URL-safe base64, 256 bits). Table `mcp_tokens`
-  (migration V23) holds `user_id`, `repo`, `name`, `created_at`, `expires_at` (null: never), `last_used_at`,
+  (migration V23) holds `user_id`, `repo`, `name`, `created_at`, `expires_at`, `last_used_at`,
   `revoked_at` and `token_hash` = SHA-256 (hex) of the whole token — never the token itself. A salt or a slow hash
   would add nothing with 256 random bits; lookup is by hash equality. The token is shown exactly once, in the answer
   to its creation (`Cache-Control: no-store`); it is never logged, never written to `auth_audit` and never returned
@@ -4286,10 +4361,9 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
   `127.0.0.1` cannot stop agents. Otherwise a blocked client address gets 429 with `Retry-After: <seconds>` and
   `Too many failed attempts. Try again after <ISO time>.` before the token is looked up. A failure counts only when a
   bearer was sent and matches neither a per-process token nor any stored row (revoked and expired ones are known);
-  20 counted failures from one address (the TCP peer) within 15 minutes block it until the oldest leaves the window.
+  20 counted failures from one client address within 15 minutes block it until the oldest leaves the window.
   The failure that starts a block writes `mcp_token_locked` to `auth_audit` (with `remote`) and a WARN line. State is
-  in memory; behind a reverse proxy all clients share the proxy's address, as for logins (`X-Forwarded-For` is not
-  trusted).
+  in memory; the client address is the one a trusted proxy reports, as for logins (§4 "HTTPS").
 - *Identification.* `instance` is the host of `FACTORY_PUBLIC_URL` plus `:<port>` when not the default. The suggested
   server name (`McpIdentity.serverName`) is `<instance>-<repo>` in lower case with every run of other characters than
   `[a-z0-9]` replaced by `-`, prefixed with `agern-` unless it starts with `agern`, at most 64 characters, e.g.
@@ -4609,7 +4683,15 @@ type User = { id: string; username: string; displayName: string; isAdmin: boolea
   githubTokenKind: 'classic' | 'fine_grained' | null;  // from the prefix: ghp_ → classic, github_pat_ → fine_grained
   githubTokenScopes: string[] | null;     // classic tokens: GitHub's X-OAuth-Scopes at registration; null otherwise
   imageProvider: string | null;           // image provider id (§6 "Generated images"); null without a stored key
-  imageModel: string | null };            // never the key
+  imageModel: string | null;              // never the key
+  disabled: boolean; missing: boolean };  // closed by an admin; gone from the login provider (§4 "Removed users")
+
+type WebSession = { id: string; createdAt: string; lastUsedAt: string; expiresAt: string;  // §4 "Sessions"
+  remote: string | null; userAgent: string | null; current: boolean };                     // userAgent: untrusted text
+type AuditEntry = { id: number; at: string; event: string; username: string | null; detail: string | null;
+  remote: string | null; sessionId: string | null };
+type BlockedRepository = { name: string; knownId: number | null; newId: number; since: string;  // §4 "Repository identity"
+  data: { runs: number; releases: number; files: number; tokens: number; deployKey: boolean; deployApproval: boolean; settings: boolean } };
 
 type LoginStep =
   | { next: 'totp' }                                             // enter a code
@@ -5206,7 +5288,7 @@ type SoftwareRequest = { id: string; name: string; reason: string; repo: string;
 
 type McpToken = { id: string; name: string; repo: string;            // a personal MCP token (§7); never the secret
   owner: { username: string; displayName: string }; createdAt: string;
-  lastUsedAt: string | null; expiresAt: string | null;               // null: never used / never expires
+  lastUsedAt: string | null; expiresAt: string;                      // null: never used
   expired: boolean };
 type CreatedMcpToken = { token: McpToken; secret: string;            // secret: shown once, `agern_pat_…`
   mcpUrl: string;                                                    // FACTORY_PUBLIC_URL without trailing / + "/mcp"
@@ -5222,14 +5304,22 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/internal/upgrade` | `{ event: 'available' \| 'none' \| 'installing' \| 'failed', version?, channel?: 'stable' \| 'main', message? }` → `{ accepted: true }` or, for a refused `installing`, `{ accepted: false, activeRuns, busyAgents }` | no auth, **host-local only** (as `/api/internal/activity`; `X-Factory-Request: 1` as for every POST). The upgrade service's reports (§9 "Automatic upgrades"). `version` (`^[0-9A-Za-z.+~-]{1,100}$`) is required except for `none`; `message` only for `failed`, cut to one line of ≤ 300 characters without control characters, `"` and `\`. `installing` is accepted only when no run is in progress and no agent is busy. Invalid: 400. Advisory: nothing here decides what is installed |
 | `GET /api/internal/upgrade` | → `UpgradeStatus` | no auth, **host-local only**; read by `agern auto-upgrade status` |
 | `GET /api/github/status` | → `GitHubStatus` | any logged-in user (no GitHub token needed; 401 otherwise). The same for every user except `rateLimits.own`. `?brief=1` (or `true`): `kinds` is `[]`, `rateLimits` null and no `/rate_limit` call is made — the shell's banner poll (§6 "GitHub status") |
-| `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean }` | no auth |
+| `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean, insecure: string \| null }` | no auth; `insecure`: why nobody can sign in over this connection (§4 "HTTPS") |
 | `POST /api/auth/login` | `{ username, password }` → `LoginStep` | sets cookie (pending until 2FA passes) |
 | `POST /api/auth/totp` | `{ code }` → `LoginStep` | pending session; `code` is a TOTP code or a recovery code; 423 when locked |
 | `POST /api/auth/totp/enroll` | `{ code }` → `LoginStep` | pending session in `enroll`; `done` step carries `recoveryCodes` |
+| `POST /api/auth/step-up` | `{ code }` → 204 | full session; a TOTP or recovery code makes the session's second factor fresh for ten minutes (§4 "Step-up"). 422 `invalid_code`, 423 when locked |
+| `GET /api/me/sessions` | → `WebSession[]` | the caller's web sessions, newest use first |
+| `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions` | → 204 | ends one (404 when it is not the caller's), or all of them including this one |
+| `POST /api/me/two-factor`, `POST /api/me/two-factor/confirm` | → `{ secret, otpauthUri }`; `{ code }` → `{ recoveryCodes }` | step-up. Replaces the authenticator app; confirming ends the other sessions |
+| `POST /api/admin/users/{id}/disable`, `…/enable` | → `User` | admin, step-up. Closes or opens an account (§4 "Removed users"); 409 for one's own |
+| `GET /api/admin/audit?before&user&event` | → `AuditEntry[]` | admin. 100 rows older than id `before`, newest first |
+| `GET /api/admin/repositories` | → `BlockedRepository[]` | admin. Names waiting for a decision (§4 "Repository identity") |
+| `POST /api/admin/repositories/{name}` | `{ githubId, decision: 'same' \| 'different' }` → `BlockedRepository[]` | admin, step-up. 404 nothing to decide, 409 another id by now, 409 `repository_busy` while work on it is ending |
 | `POST /api/me/recovery-codes` | `{ code }` → `{ recoveryCodes: string[] }` | regenerate; needs a current TOTP code |
 | `POST /api/admin/users/{id}/reset-2fa` | → `User` | admin |
 | `GET /api/me/mcp-tokens` | → `McpToken[]` | the caller's personal MCP tokens that are not revoked, newest first; expired ones included (`expired: true`) |
-| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays }` → `CreatedMcpToken` | full session. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` null or 1…366 (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
+| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays }` → `CreatedMcpToken` | full session, step-up. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` 1…366, required (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
 | `DELETE /api/me/mcp-tokens/{id}` | → `McpToken[]` | revokes one of the caller's tokens (404 for an unknown, another user's or an already revoked one); answers the updated list. Audit `mcp_token_revoked` |
 | `GET /api/admin/mcp-tokens` | → `McpToken[]` | admin. Every user's tokens that are not revoked, newest first |
 | `DELETE /api/admin/mcp-tokens/{id}` | → `McpToken[]` | admin. Revokes any token (404 as above); answers the updated full list. Audit `mcp_token_revoked … by admin <username>` for another user's token |
@@ -5593,8 +5683,9 @@ repository. A generated repository's content arrives shortly after GitHub answer
 ## 9. Deployment and release
 
 **Where it runs.** To begin with Agern runs on one machine on a local network, reached by browser
-at `FACTORY_PUBLIC_URL` (plain HTTP on the LAN is supported: the session cookie is marked `Secure`
-only when that URL is `https`). The server binds `FACTORY_HOST` (default `0.0.0.0`). Agents reach
+at `FACTORY_PUBLIC_URL`, over HTTPS: a reverse proxy on the same machine terminates TLS and passes requests to
+`127.0.0.1:<port>` (§4 "HTTPS", INSTALL-LINUX.md §7). The server binds `FACTORY_HOST` (default `0.0.0.0`;
+`127.0.0.1` behind the proxy). Agents reach
 the MCP endpoint over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
 is one specific non-loopback address the server additionally listens on `127.0.0.1:<port>` (logged
 at startup) rather than refusing to start. WebSocket and mutating requests are
