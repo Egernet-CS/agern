@@ -81,8 +81,8 @@ create_env_file() {
 # AGERN_JAVA=/usr/lib/jvm/java-21-openjdk-amd64/bin/java
 # Extra JVM options.
 # AGERN_JAVA_OPTS=-Xmx2g
-# Automatic upgrades (off until 'agern auto-upgrade on'): 'stable' = the latest release,
-# 'main' = a build of every commit on main (rolling pre-release).
+# Automatic upgrades (off until 'agern auto-upgrade on'): 'stable' = the latest signed release, the
+# only channel that is installed from (builds of main are unsigned and for testing).
 AGERN_UPGRADE_CHANNEL=stable
 # Postpone an automatic upgrade while runs or agents are active, for at most this many hours.
 AGERN_UPGRADE_MAX_WAIT_HOURS=24
