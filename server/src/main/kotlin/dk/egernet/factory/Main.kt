@@ -17,6 +17,7 @@ fun main() {
     log.info("Agern — the software factory {} starting: {}", BuildInfo.version, cfg)
     if (!cfg.twoFactorRequired) log.warn("!!!!!!!! FACTORY_2FA=off: second factor disabled. Only for automated tests. !!!!!!!!")
     val services = Services.production(cfg)
+    dk.egernet.factory.security.Redactor.forLogs = services.redactor
     services.start()
     val server = embeddedServer(Netty, configure = {
         connector { host = cfg.host; port = cfg.port }

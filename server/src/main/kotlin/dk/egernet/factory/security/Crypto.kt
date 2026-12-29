@@ -9,9 +9,10 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * AES-256-GCM for user secrets. Stored format: 12-byte random nonce || ciphertext+tag.
+ * [onSecret] hears every decrypted value: from then on it is in use.
  * The username is bound as associated data so a ciphertext cannot be moved to another user's row.
  */
-class SecretBox(masterKey: ByteArray) {
+class SecretBox(masterKey: ByteArray, private val onSecret: (associatedData: String, secret: String) -> Unit = { _, _ -> }) {
     init {
         require(masterKey.size == 32) { "master key must be 32 bytes" }
     }
@@ -32,7 +33,7 @@ class SecretBox(masterKey: ByteArray) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, blob, 0, NONCE_LEN))
         cipher.updateAAD(associatedData.toByteArray(Charsets.UTF_8))
-        return String(cipher.doFinal(blob, NONCE_LEN, blob.size - NONCE_LEN), Charsets.UTF_8)
+        return String(cipher.doFinal(blob, NONCE_LEN, blob.size - NONCE_LEN), Charsets.UTF_8).also { onSecret(associatedData, it) }
     }
 
     companion object {

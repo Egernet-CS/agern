@@ -36,7 +36,7 @@ class McpRegistry {
     private val grants = ConcurrentHashMap<String, McpGrant>()
 
     fun issue(grant: McpGrant): String {
-        val token = Tokens.random(32)
+        val token = PREFIX + Tokens.random(32)
         grants[Tokens.sha256Hex(token)] = grant
         return token
     }
@@ -48,6 +48,8 @@ class McpRegistry {
     }
 
     companion object {
+        /** Makes a process token recognisable wherever it turns up ([dk.egernet.factory.security.Redactor]). */
+        const val PREFIX = "agern_mcp_"
         val CHAT_TOOLS = setOf(
             "factory_list_issues", "factory_get_issue", "factory_create_issue", "factory_start_run", "factory_start_review_run",
             "factory_list_runs",

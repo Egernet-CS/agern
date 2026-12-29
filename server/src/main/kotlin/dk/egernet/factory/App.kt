@@ -106,7 +106,14 @@ class Services(
         LoggerFactory.getLogger("dk.egernet.factory").error("A background task failed", e)
         runCatching { onBackgroundFailure?.invoke(e) }
     })
-    val box = SecretBox(cfg.masterKey)
+    /** Knows the secrets in use: those of the configuration from the start, every other one once it is decrypted. */
+    val redactor = dk.egernet.factory.security.Redactor().apply {
+        register(cfg.masterKey)
+        register(cfg.dbPassword)
+        register(cfg.ldap.bindPassword)
+    }
+    // Second-factor secrets are never in use outside this process.
+    val box = SecretBox(cfg.masterKey) { about, secret -> if (!about.startsWith("totp:")) redactor.register(secret) }
     val users = UserStore(db)
     val webSessions = WebSessionStore(db)
     val sessions = SessionStore(db)
@@ -146,7 +153,8 @@ class Services(
         workspaceDefs, projectBranches,
         // Deploy tools only for chats, and only when switched on (never in McpRegistry.CHAT_TOOLS, so personal tokens cannot inherit them).
         chatExtraTools = if (cfg.deploy.enabled && deployTransport != null) dk.egernet.factory.deploy.DeployManager.TOOLS else emptySet(),
-        chatProjectFiles = { repo -> projectFiles.currentDir(repo) })
+        chatProjectFiles = { repo -> projectFiles.currentDir(repo) },
+        redactor = redactor)
     val sandboxes = SandboxManager(
         cfg, sandboxRuntime, SandboxApprovalStore(db), runs, access, git, scope,
         publishSystem = { sessionId, payload -> agents.publish(sessionId, "system", payload) },
@@ -241,7 +249,7 @@ class Services(
     val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, clock)
     /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
     val confirmations = Confirmations(
-        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock,
+        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact,
     )
     val mcp = McpServer(
         confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,

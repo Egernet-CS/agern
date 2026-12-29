@@ -41,6 +41,7 @@ class Confirmations(
     private val scope: CoroutineScope,
     publicUrl: String,
     private val clock: Clock = Clock.systemUTC(),
+    private val redact: (String) -> String = { it },
 ) {
     private val log = LoggerFactory.getLogger(Confirmations::class.java)
     private val pageUrl = publicUrl.trimEnd('/') + "/confirmations"
@@ -300,7 +301,7 @@ class Confirmations(
                 log.warn("Confirmation {} failed", id, e)
                 ConfirmationStatus.FAILED to "Internal error; see the server log."
             }
-            store.finish(id, status, text.take(MAX_RESULT_CHARS))
+            store.finish(id, status, redact(text).take(MAX_RESULT_CHARS))
         }
         if (c.kind != ConfirmationKind.DEPLOY_EXEC && c.kind != ConfirmationKind.DEPLOY_COPY) job.join()
         return withContext(Dispatchers.IO) { store.get(id)!!.toDto() }
