@@ -47,6 +47,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhPull
 import dk.egernet.factory.github.GhPullInfo
+import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.MergeRefusal
 import dk.egernet.factory.github.GitHubClient
@@ -1817,7 +1818,11 @@ class Orchestrator(
             val info = runCatching { client.getPull(org, prRepo(run), number) }
                 .onFailure { log.info("Run {}: reading pull request #{} failed: {}", run.id, number, it.message) }.getOrNull()
             val title = plain(info?.title?.takeIf { it.isNotBlank() } ?: subject).take(200)
-            dk.egernet.factory.RunUpdatePullDto(number, title, safeUrl(info?.htmlUrl)) to (info?.body ?: "").take(1500)
+            dk.egernet.factory.RunUpdatePullDto(number, title, safeUrl(info?.htmlUrl)) to when {
+                info == null || info.body.isNullOrBlank() -> ""
+                OutsideText.trusted(info.authorAssociation, info.user?.login, owner(run).githubLogin) -> info.body.take(1500)
+                else -> "(left out: written by someone who is not a member of this project)"
+            }
         }
 
     /** The fix rounds a run has used (its builder rounds that are neither the build, an update round nor a follow-up). */
@@ -2251,7 +2256,7 @@ class Orchestrator(
         val repoInfo = runCatching { client?.getRepo(org, run.repo) }.getOrNull()
         val issue = runCatching { client?.getIssue(org, run.repo, run.issueNumber) }.getOrNull()
         val comments = if (issue == null) emptyList() else runCatching { client?.listComments(org, run.repo, run.issueNumber) }.getOrNull().orEmpty()
-        val text = if (issue != null) issueText(issue, comments)
+        val text = if (issue != null) issueText(issue, comments, owner)
             else "Issue #${run.issueNumber}: ${run.issueTitle}\n(The issue body is unavailable: GitHub could not be read.)\n"
         // A member release run's release is later merged into the member's base branch, not the workspace's default branch.
         val defaultBranch = runCatching { memberReleaseBase(run) }.getOrNull() ?: repoInfo?.defaultBranch ?: "main"
@@ -2589,7 +2594,7 @@ class Orchestrator(
         val prepared = withContext(Dispatchers.IO) { images.handOver(runs.get(run.id)!!, root) }
         publish(run.id)
         val ctx = RunContext(
-            run.id, run.repo, issue, issueText(issue, comments), branch, baseRef, target, worktree, releaseName, memberBase ?: repoInfo.defaultBranch, sandbox,
+            run.id, run.repo, issue, issueText(issue, comments, owner), branch, baseRef, target, worktree, releaseName, memberBase ?: repoInfo.defaultBranch, sandbox,
             prepared, root = root, gitRepo = prRepo(run), memberDir = run.targetDir, workspaceBlock = setUp.block,
             contextRepos = runs.get(run.id)!!.contextRepos, sandboxVm = sandboxVm, projectFiles = runFiles, projectFilesDir = files?.second,
         )
@@ -3897,22 +3902,31 @@ class Orchestrator(
         val comments = runCatching { client.listComments(org, prRepo(run), pr) }.getOrDefault(emptyList())
         val linked = review.linkedIssue?.let { n ->
             runCatching {
-                client.getIssue(org, run.repo, n)?.let { issue -> issueText(issue, runCatching { client.listComments(org, run.repo, n) }.getOrDefault(emptyList())) }
+                client.getIssue(org, run.repo, n)?.let { issue -> issueText(issue, runCatching { client.listComments(org, run.repo, n) }.getOrDefault(emptyList()), owner) }
             }.getOrNull()
         }
         ReviewSetUp(
             repoInfo, baseRef, review,
             ReviewPull(
-                pr, p.title, review.author, p.head.ref, headSha, p.body?.trim().orEmpty(), pullComments(comments), linked ?: "(none)",
+                pr, p.title, review.author, p.head.ref, headSha, pullBody(p, owner), pullComments(comments, owner), linked ?: "(none)",
             ),
         )
     }
 
+    /** The pull request's description, marked when an outsider wrote it ([OutsideText]). */
+    private fun pullBody(p: GhPullInfo, owner: UserRecord): String {
+        val body = p.body?.trim().orEmpty()
+        if (body.isEmpty() || OutsideText.trusted(p.authorAssociation, p.user?.login, owner.githubLogin)) return body
+        return OutsideText.mark("description of pull request #${p.number}", p.user?.login, p.authorAssociation, body)
+    }
+
     /** The pull request's comments as a review prompt shows them: the last 30 not by Agern, as [issueText] formats them. */
-    private fun pullComments(comments: List<dk.egernet.factory.github.GhComment>): String = buildString {
-        comments.filter { !(it.body ?: "").startsWith("**Agern") }.takeLast(30).forEach {
+    private fun pullComments(comments: List<dk.egernet.factory.github.GhComment>, owner: UserRecord): String = buildString {
+        val (shown, leftOut) = OutsideText.comments(comments, owner.githubLogin)
+        shown.filter { !(it.body ?: "").startsWith("**Agern") }.takeLast(30).forEach {
             append("@${it.user?.login ?: "?"} (${it.createdAt}):\n${it.body?.trim()}\n\n")
         }
+        append(OutsideText.leftOut(leftOut))
     }.trim().ifEmpty { "(none)" }
 
     /**
@@ -6010,18 +6024,21 @@ class Orchestrator(
 
     // ------------------------------------------------------------ prompts
 
-    private fun issueText(issue: GhIssue, comments: List<dk.egernet.factory.github.GhComment>) = buildString {
+    /** The issue as the agents see it, with text by outsiders marked and their comments left out ([OutsideText]). */
+    private fun issueText(issue: GhIssue, comments: List<dk.egernet.factory.github.GhComment>, owner: UserRecord) = buildString {
         append("Issue #${issue.number}: ${issue.title}\n")
         append("Kind: ${issueKindFromLabels(issue.labels.map { it.name })}")
         if (issue.labels.isNotEmpty()) append(" · Labels: ${issue.labels.joinToString(", ") { it.name }}")
         append(" · Author: @${issue.user?.login ?: "unknown"}\n\n")
-        append("<issue_body>\n${issue.body?.trim().orEmpty().ifEmpty { "(no description)" }}\n</issue_body>\n")
-        val human = comments.filter { !(it.body ?: "").startsWith("**Agern") }
+        append("<issue_body>\n${OutsideText.issue(issue, owner.githubLogin).trimEnd()}\n</issue_body>\n")
+        val (shown, leftOut) = OutsideText.comments(comments, owner.githubLogin)
+        val human = shown.filter { !(it.body ?: "").startsWith("**Agern") }
         if (human.isNotEmpty()) {
             append("\n<issue_comments>\n")
             human.takeLast(30).forEach { append("@${it.user?.login ?: "?"} (${it.createdAt}):\n${it.body?.trim()}\n\n") }
             append("</issue_comments>\n")
         }
+        append(OutsideText.leftOut(leftOut))
     }
 
     private fun specPrompt(c: RunContext) = """

@@ -19,6 +19,8 @@ data class ConfirmationTarget(
     val runId: String? = null, val headSha: String? = null, val base: String? = null, val closeIssue: Boolean? = null,
     // Releases
     val releaseId: String? = null, val approvalKey: String? = null,
+    // Issues an outsider wrote: what goes to the agents, and the SHA-256 of the text the person sees
+    val issueNumbers: List<Int>? = null, val pullNumbers: List<Int>? = null, val contentSha: String? = null,
     // Deploys: the approved definition the target was read from, and what is sent
     val deployTarget: String? = null, val definitionSha: String? = null, val command: String? = null, val timeoutSeconds: Long? = null,
     val path: String? = null, val fileSha: String? = null, val dest: String? = null,

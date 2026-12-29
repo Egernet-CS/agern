@@ -100,6 +100,13 @@ class FakeGitHub(private val org: String) : GitHub {
     @Volatile var hideRebaseable = false
     /** The next this many `getPull` reads fail (502), as a transient GitHub or network error does. */
     @Volatile var getPullFailures = 0
+    /** The author edits issue [number]'s text. */
+    fun editIssueBody(repo: String, number: Int, body: String) = synchronized(this) {
+        repos.getValue(repo).issues.replaceAll { if (it.number == number) it.copy(body = body) else it }
+    }
+    /** What a login is to every repository, as GitHub's `author_association`; everyone else is a `MEMBER`. */
+    val associations = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun associationOf(login: String?): String = associations[login ?: ""] ?: "MEMBER"
     /** The files the pull request from a head branch (`"<repo>:<branch>"`) changes; `src/App.kt` for every other one. */
     val changedFiles = java.util.concurrent.ConcurrentHashMap<String, List<GhChangedFile>>()
     /** [Client.compare] says it could not list every changed file. */
@@ -595,7 +602,7 @@ class FakeGitHub(private val org: String) : GitHub {
         name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null, isTemplate: Boolean = false,
     ): Repo = synchronized(this) { Repo(name, description, private, visibleTo, isTemplate = isTemplate).also { repos[name] = it } }
 
-    fun addIssue(repo: String, title: String, body: String, labels: List<String> = emptyList(), author: String = "someone"): GhIssue =
+    fun addIssue(repo: String, title: String, body: String, labels: List<String> = emptyList(), author: String = "someone", association: String = associationOf(author)): GhIssue =
         synchronized(this) {
             val r = repos.getValue(repo)
             val now = Instant.now().toString()
@@ -603,6 +610,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 number = (r.issues.maxOfOrNull { it.number } ?: 0) + 1, title = title, state = "open",
                 labels = labels.map { GhLabel(it, if (it == "bug") "d73a4a" else "a2eeef") }, user = GhLogin(author),
                 createdAt = now, updatedAt = now, htmlUrl = "https://github.com/$org/$repo/issues/${(r.issues.size + 1)}", body = body,
+                authorAssociation = association,
             )
             r.issues += issue
             issue
@@ -879,7 +887,7 @@ class FakeGitHub(private val org: String) : GitHub {
             outage()
             val r = repo(org, repo)
             val id = commentIds.incrementAndGet()
-            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id)
+            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id, associationOf(login))
             r.issues.replaceAll { if (it.number == number) it.copy(comments = it.comments + 1) else it }
             actions += "comment $repo#$number ${body.lineSequence().first()}"
             onComment?.invoke(repo, number, body)
@@ -1078,6 +1086,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 base = GhRef(m.base, "sha-${m.base}", GhHeadRepo("$org/$repo")),
                 mergeCommitSha = m.mergeCommit, mergedBy = m.mergedBy?.let { GhLogin(it) },
                 title = m.title, body = pullBodies[number], draft = m.draft, user = m.author?.let { GhLogin(it) },
+                authorAssociation = associationOf(m.author),
             )
         }
 

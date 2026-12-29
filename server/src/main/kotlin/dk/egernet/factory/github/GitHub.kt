@@ -105,10 +105,15 @@ data class GhIssue(
     @SerialName("html_url") val htmlUrl: String,
     val body: String? = null,
     @SerialName("pull_request") val pullRequest: JsonObject? = null,
+    /** What its author is to the repository ([OutsideText.trusted]); empty when GitHub does not say. */
+    @SerialName("author_association") val authorAssociation: String = "",
 )
 
 @Serializable
-data class GhComment(val user: GhLogin? = null, val body: String? = null, @SerialName("created_at") val createdAt: String = "", val id: Long = 0)
+data class GhComment(
+    val user: GhLogin? = null, val body: String? = null, @SerialName("created_at") val createdAt: String = "", val id: Long = 0,
+    @SerialName("author_association") val authorAssociation: String = "",
+)
 
 @Serializable data class GhPull(val number: Int, @SerialName("html_url") val htmlUrl: String, val state: String = "open")
 
@@ -170,6 +175,7 @@ data class GhPullInfo(
     /** Who merged it; null while open or when GitHub does not report it. */
     @SerialName("merged_by") val mergedBy: GhLogin? = null,
     /** Its title and description (untrusted text; GitHub sends a null body for an empty description). */
+    @SerialName("author_association") val authorAssociation: String = "",
     val title: String = "",
     val body: String? = null,
     /** A draft pull request (not ready for review). */

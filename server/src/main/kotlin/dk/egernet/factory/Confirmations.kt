@@ -4,10 +4,13 @@ import dk.egernet.factory.agent.Attachments
 import dk.egernet.factory.db.ConfirmationRecord
 import dk.egernet.factory.db.ConfirmationStore
 import dk.egernet.factory.db.ConfirmationTarget
+import dk.egernet.factory.db.ReleaseRecord
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.db.UserStore
 import dk.egernet.factory.db.iso
 import dk.egernet.factory.deploy.DeployManager
+import dk.egernet.factory.github.GhIssue
+import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.pipeline.Orchestrator
 import dk.egernet.factory.sandbox.SandboxAnswer
@@ -23,7 +26,7 @@ import java.util.UUID
 
 /**
  * Actions with lasting effects that an MCP credential can only ask for (docs/ARCHITECTURE.md §7 "Confirmations"): merging a
- * run or a release, and deploying. [request…][requestRun] checks the request and stores exactly what it covers; the owner
+ * run or a release, deploying, and building what an outsider wrote. [request…][requestRun] checks the request and stores exactly what it covers; the owner
  * confirms or declines it over the web API, which only accepts a web session. A confirmation is used once, expires, and does
  * nothing when what it covers has changed: the action itself compares again.
  */
@@ -107,6 +110,59 @@ class Confirmations(
                 link = "/p/${r.repo}/releases/${r.id}", releaseId = r.id.toString(), approvalKey = r.approvalKey,
             ),
         )
+    }
+
+    /**
+     * `factory_start_run` for an issue an outsider wrote (docs/ARCHITECTURE.md §6 "Text from outsiders"): a person must
+     * have looked at it. Null for any other issue, which the tool starts itself.
+     */
+    suspend fun requestStart(grant: McpGrant, owner: UserRecord, number: Int): String? {
+        val i = outsideIssues(owner, grant.repo, listOf(number)).singleOrNull() ?: return null
+        return ask(
+            grant, owner, ConfirmationKind.START_RUN, grant.repo,
+            ConfirmationTarget(
+                title = "Start a run of #$number: ${i.title.take(200)}",
+                details = outsideDetails(i), warnings = listOf(OUTSIDE_WARNING), link = "/p/${grant.repo}",
+                issueNumbers = listOf(number), contentSha = contentSha(listOf(i)),
+            ),
+        )
+    }
+
+    /**
+     * `factory_assign_issues` when outsiders' issues go into a release that builds them without another start by a person
+     * (every status but planning). Null when the tool may assign them itself.
+     */
+    suspend fun requestAssign(grant: McpGrant, owner: UserRecord, release: ReleaseRecord, issues: List<Int>, pulls: List<Int>): String? {
+        if (release.status == ReleaseStatus.PLANNING) return null
+        val outside = outsideIssues(owner, grant.repo, issues).ifEmpty { return null }
+        return ask(
+            grant, owner, ConfirmationKind.ASSIGN_ISSUES, grant.repo,
+            ConfirmationTarget(
+                title = "Put ${(issues.map { "#$it" } + pulls.map { "PR #$it" }).joinToString(", ").take(200)} into release \"${release.name}\"",
+                details = outside.flatMap { outsideDetails(it) }, warnings = listOf(OUTSIDE_WARNING), link = "/p/${grant.repo}/releases/${release.id}",
+                releaseId = release.id.toString(), issueNumbers = issues, pullNumbers = pulls, contentSha = contentSha(outside),
+            ),
+        )
+    }
+
+    /** Those of [numbers] whose author is not part of the project; an issue that does not exist is left to the action itself. */
+    private suspend fun outsideIssues(owner: UserRecord, repo: String, numbers: List<Int>): List<GhIssue> =
+        factory.issues(owner, repo, numbers).filterNot { OutsideText.trusted(it.authorAssociation, it.user?.login, owner.githubLogin) }
+
+    private fun outsideDetails(i: GhIssue) = listOf(
+        ConfirmationDetailDto("Issue", "#${i.number} ${i.title}".take(400)),
+        ConfirmationDetailDto("Author", "@${i.user?.login ?: "unknown"} (${i.authorAssociation.ifEmpty { "unknown" }})"),
+        ConfirmationDetailDto("Text", i.body?.trim().orEmpty().ifEmpty { "(no description)" }, code = true),
+    )
+
+    private fun contentSha(issues: List<GhIssue>): String =
+        dk.egernet.factory.security.Tokens.sha256Hex(issues.sortedBy { it.number }.joinToString("\u0000") { "${it.number}\u0000${it.title}\u0000${it.body.orEmpty()}" })
+
+    /** 409 `issue_changed` unless the outsiders' issues still read as the person saw them. */
+    private suspend fun requireSameText(user: UserRecord, c: ConfirmationRecord) {
+        if (contentSha(outsideIssues(user, c.repo, c.target.issueNumbers.orEmpty())) != c.target.contentSha) {
+            throw conflict("The issue's text changed since this was asked for; nothing was done.", "issue_changed")
+        }
     }
 
     /** `factory_deploy_exec`: one command on one target. */
@@ -195,7 +251,7 @@ class Confirmations(
             val m = o.runTarget(UUID.fromString(t.runId!!)) ?: return "The run no longer waits for an approval."
             if (m.headSha != t.headSha || m.base != t.base) return "The run's pull request changed: it is now commit `${m.headSha.take(7)}` into `${m.base}`."
         }
-        if (t.releaseId != null && releases.approvalKey(UUID.fromString(t.releaseId)) != t.approvalKey) {
+        if (c.kind == ConfirmationKind.APPROVE_RELEASE && releases.approvalKey(UUID.fromString(t.releaseId!!)) != t.approvalKey) {
             return "The release no longer waits for an approval, or its commits or target changed."
         }
         return null
@@ -249,6 +305,17 @@ class Confirmations(
             }
             ConfirmationKind.APPROVE_RELEASE ->
                 ConfirmationStatus.DONE to FactoryService.approvedReply(releases.approve(user, UUID.fromString(t.releaseId!!), approvalKey = t.approvalKey))
+            ConfirmationKind.START_RUN -> {
+                requireSameText(user, c)
+                val r = factory.startRun(user, c.repo, t.issueNumbers!!.single(), c.sessionId)
+                ConfirmationStatus.DONE to "Started run ${r.id} for #${r.issueNumber} (${r.status})."
+            }
+            ConfirmationKind.ASSIGN_ISSUES -> {
+                requireSameText(user, c)
+                val release = releases.find(user, c.repo, t.releaseId!!)
+                ConfirmationStatus.DONE to
+                    FactoryService.assignReply(release.name, releases.assign(user, c.repo, t.issueNumbers.orEmpty(), release.id, t.pullNumbers.orEmpty()))
+            }
             ConfirmationKind.DEPLOY_EXEC, ConfirmationKind.DEPLOY_COPY -> {
                 val session = c.sessionId ?: throw conflict("The chat that asked for it is gone; nothing was done.", "deploy_target_changed")
                 val a = if (c.kind == ConfirmationKind.DEPLOY_EXEC) {
@@ -277,10 +344,12 @@ class Confirmations(
         val TTL: Duration = Duration.ofHours(1)
         const val MAX_PENDING = 20
         const val MAX_RESULT_CHARS = 200_000
+        private const val OUTSIDE_WARNING =
+            "Someone who is not a member of this project wrote this. Agents will read it and act on it; look for anything it should not ask for."
         /** Refusals that mean "not what was confirmed any more". */
         private val CHANGED = setOf(
             "approval_target_changed", "approval_target_unknown", "approval_target_unreviewed", "pull_request_wrong_base", "pull_request_merged",
-            "pull_request_closed", "release_head_changed", "release_target_changed", "release_not_ready", "deploy_target_changed",
+            "pull_request_closed", "release_head_changed", "release_target_changed", "release_not_ready", "deploy_target_changed", "issue_changed",
         )
     }
 }

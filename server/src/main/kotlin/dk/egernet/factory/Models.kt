@@ -258,6 +258,8 @@ data class IssueDto(
     val imageCount: Int = 0,
     /** Workspace projects: the members whose label the issue carries; empty otherwise. */
     val workspaceMembers: List<IssueMemberDto> = emptyList(),
+    /** Written by someone who is not a member of the project (docs/ARCHITECTURE.md §6 "Text from outsiders"). */
+    val outsideAuthor: Boolean = false,
 )
 
 @Serializable data class IssueReleaseDto(val id: String, val name: String)
@@ -1894,6 +1896,9 @@ object ConfirmationKind {
     const val APPROVE_RELEASE = "approve_release"
     const val DEPLOY_EXEC = "deploy_exec"
     const val DEPLOY_COPY = "deploy_copy"
+    /** Only for issues written by someone outside the project (docs/ARCHITECTURE.md §6 "Text from outsiders"). */
+    const val START_RUN = "start_run"
+    const val ASSIGN_ISSUES = "assign_issues"
 }
 
 object ConfirmationStatus {

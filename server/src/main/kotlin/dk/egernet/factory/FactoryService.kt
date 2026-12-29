@@ -13,6 +13,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhRepo
 import dk.egernet.factory.github.GitHubException
+import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.agent.REPO_NAME_RE
 import io.ktor.http.HttpStatusCode
 import dk.egernet.factory.pipeline.Orchestrator
@@ -83,13 +84,14 @@ class FactoryService(
     /** [workspace]: the project's workspace definition, for [IssueDto.workspaceMembers]. */
     fun issueDto(
         repo: String, i: GhIssue, withBody: Boolean, activeRunId: UUID?, release: IssueReleaseDto? = null,
-        workspace: WorkspaceState? = null,
+        workspace: WorkspaceState? = null, self: String? = null,
     ) = IssueDto(
         number = i.number, title = i.title, state = i.state, kind = issueKindFromLabels(i.labels.map { it.name }),
         labels = i.labels.map { LabelDto(it.name, it.color) }, author = i.user?.login ?: "", assignees = i.assignees.map { it.login },
         comments = i.comments, createdAt = i.createdAt, updatedAt = i.updatedAt, htmlUrl = i.htmlUrl,
         body = if (withBody) (i.body ?: "") else null, activeRunId = activeRunId?.toString(), release = release,
         workspaceMembers = workspace?.membersLabelled(i.labels.map { it.name }).orEmpty().map { IssueMemberDto(it.directory, it.repository) },
+        outsideAuthor = !OutsideText.trusted(i.authorAssociation, i.user?.login, self),
     )
 
     /** Whether [repo] is a workspace project for [user] (who can see it). */
@@ -361,7 +363,7 @@ class FactoryService(
         val counts = withContext(Dispatchers.IO) { images.countsByIssue(repo) }
         val ws = workspaceOf(user, repo)
         return gh { client.listIssues(org, repo, state) }.map {
-            issueDto(repo, it, false, active[it.number], planned[it.number], ws).copy(imageCount = counts[it.number] ?: 0)
+            issueDto(repo, it, false, active[it.number], planned[it.number], ws, user.githubLogin).copy(imageCount = counts[it.number] ?: 0)
         }
     }
 
@@ -371,10 +373,17 @@ class FactoryService(
         val i = gh { client.getIssue(org, repo, number) } ?: throw notFound("Issue #$number not found")
         val planned = withContext(Dispatchers.IO) { releases.releaseByIssue(repo) }
         val count = withContext(Dispatchers.IO) { images.countsByIssue(repo)[number] ?: 0 }
-        return issueDto(repo, i, true, runs.activeRunFor(repo, number), planned[number], workspaceOf(user, repo)).copy(imageCount = count)
+        return issueDto(repo, i, true, runs.activeRunFor(repo, number), planned[number], workspaceOf(user, repo), user.githubLogin).copy(imageCount = count)
     }
 
-    /** Issue with its comments, as plain text for agents. */
+    /** The issues [numbers] of [repo] that exist, as GitHub has them now. */
+    suspend fun issues(user: UserRecord, repo: String, numbers: List<Int>): List<dk.egernet.factory.github.GhIssue> {
+        withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
+        val client = access.requireClient(user)
+        return numbers.distinct().take(200).mapNotNull { n -> gh { client.getIssue(org, repo, n) } }
+    }
+
+    /** Issue with its comments, as plain text for agents; text by outsiders is marked, their comments left out ([OutsideText]). */
     suspend fun issueForAgent(user: UserRecord, repo: String, number: Int): String {
         withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
         val client = access.requireClient(user)
@@ -383,10 +392,12 @@ class FactoryService(
         return buildString {
             append("#${i.number} ${i.title} [${i.state}] kind=${issueKindFromLabels(i.labels.map { it.name })}\n")
             append("Labels: ${i.labels.joinToString(", ") { it.name }.ifEmpty { "-" }} · Author: @${i.user?.login} · ${i.htmlUrl}\n\n")
-            append(i.body?.trim().orEmpty().ifEmpty { "(no description)" })
-            if (comments.isNotEmpty()) {
+            append(OutsideText.issue(i, user.githubLogin))
+            val (shown, leftOut) = OutsideText.comments(comments, user.githubLogin)
+            if (leftOut > 0) append("\n\n").append(OutsideText.leftOut(leftOut).trim())
+            if (shown.isNotEmpty()) {
                 append("\n\n--- Comments ---\n")
-                comments.forEach { append("\n@${it.user?.login} (${it.createdAt}):\n${it.body?.trim()}\n") }
+                shown.forEach { append("\n@${it.user?.login} (${it.createdAt}):\n${it.body?.trim()}\n") }
             }
             runs.activeRunFor(repo, number)?.let { append("\n\nActive run: $it") }
         }
@@ -402,7 +413,7 @@ class FactoryService(
         withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
         val client = access.requireClient(user)
         val i = gh { client.createIssue(org, repo, title.trim(), body, labels) }
-        val dto = issueDto(repo, i, true, null, workspace = workspaceOf(user, repo))
+        val dto = issueDto(repo, i, true, null, workspace = workspaceOf(user, repo), self = user.githubLogin)
         // Fresh openIssues on the next project fetch, then announce it to everyone who can see the repo.
         access.forgetRepo(repo)
         bus.emitFeed(FeedItem.Issue(repo, dto.copy(body = null)))
