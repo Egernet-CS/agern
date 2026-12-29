@@ -1,5 +1,8 @@
 import type {
   AdminProjectFiles,
+  AuditEntry,
+  BlockedRepository,
+  WebSession,
   AgentMessage,
   AgentSession,
   Attachment,
@@ -64,7 +67,8 @@ export interface Api {
   health(): Promise<{ status: 'ok'; version: string; name: string }>;
   /** GitHub as Agern sees it (any logged-in user). `brief`: verdict and official status only (kinds [], rateLimits null). */
   githubStatus(opts?: { brief?: boolean }): Promise<GitHubStatus>;
-  providers(): Promise<{ providers: string[]; org: string; twoFactor: boolean }>;
+  /** `insecure`: why nobody can sign in over this connection (no HTTPS), else null. */
+  providers(): Promise<{ providers: string[]; org: string; twoFactor: boolean; insecure?: string | null }>;
   login(username: string, password: string): Promise<LoginStep>;
   totp(code: string): Promise<LoginStep>;
   totpEnroll(code: string): Promise<LoginStep>;
@@ -73,7 +77,7 @@ export interface Api {
   /** The caller's personal MCP tokens (not revoked), newest first. */
   mcpTokens(): Promise<McpToken[]>;
   /** 400 bad name or expiry, 404 project not visible, 409 `mcp_token_name_taken` / `too_many_mcp_tokens`. */
-  createMcpToken(body: { name: string; repo: string; expiresInDays: number | null }): Promise<CreatedMcpToken>;
+  createMcpToken(body: { name: string; repo: string; expiresInDays: number }): Promise<CreatedMcpToken>;
   /** Revokes one of the caller's tokens; answers the updated list. */
   revokeMcpToken(id: string): Promise<McpToken[]>;
   /** Admin: every user's personal MCP tokens. */
@@ -81,6 +85,22 @@ export interface Api {
   /** Admin: revokes any token; answers the updated full list. */
   adminRevokeMcpToken(id: string): Promise<McpToken[]>;
   logout(): Promise<void>;
+  /** Proves the second factor again; sensitive requests answer 403 `step_up_required` without a fresh one (see lib/stepUp.ts). */
+  stepUp(code: string): Promise<void>;
+  webSessions(): Promise<WebSession[]>;
+  endWebSession(id: string): Promise<void>;
+  /** Signs out everywhere, here too. */
+  endAllWebSessions(): Promise<void>;
+  /** A secret for a new authenticator app; the old one works until [confirmTwoFactor]. */
+  replaceTwoFactor(): Promise<{ secret: string; otpauthUri: string }>;
+  confirmTwoFactor(code: string): Promise<{ recoveryCodes: string[] }>;
+  /** Admin: closes an account (its sessions, agents and tokens end) or opens it again. */
+  setUserDisabled(id: string, disabled: boolean): Promise<User>;
+  /** Admin: 100 rows older than `before`, newest first. */
+  auditLog(q: { before?: number; user?: string; event?: string }): Promise<AuditEntry[]>;
+  blockedRepositories(): Promise<BlockedRepository[]>;
+  /** `same`: the repository was replaced on purpose and keeps everything; `different`: it starts empty. Answers what is left. */
+  decideRepository(name: string, githubId: number, decision: 'same' | 'different'): Promise<BlockedRepository[]>;
   me(): Promise<User>;
   putClaudeCredential(kind: CredentialKind, value: string): Promise<User>;
   deleteClaudeCredential(): Promise<User>;
@@ -452,13 +472,14 @@ export interface Api {
 }
 
 export class ApiError extends Error {
-  constructor(
-    public status: number,
-    public code: string,
-    message: string,
-    /** For `locked` (423) and `too_many_attempts` (429): when the lock ends, ISO timestamp. */
-    public lockedUntil: string | null = null,
-  ) {
+  status: number;
+  code: string;
+  /** For `locked` (423) and `too_many_attempts` (429): when the lock ends, ISO timestamp. */
+  lockedUntil: string | null;
+  constructor(status: number, code: string, message: string, lockedUntil: string | null = null) {
     super(message);
+    this.status = status;
+    this.code = code;
+    this.lockedUntil = lockedUntil;
   }
 }

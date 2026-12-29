@@ -146,6 +146,7 @@ export async function login(page: Page, user: string) {
     if ((await page.request.get(`${BASE()}/api/me`)).status() === 200) {
       await page.goto(`${BASE()}/`);
       await expect(page.locator('.topbar')).toBeVisible();
+      await keepFresh(page, user);
       return;
     }
     await page.context().clearCookies();
@@ -162,6 +163,18 @@ export async function login(page: Page, user: string) {
   }
   const cookies = await page.context().cookies();
   writeState({ cookies: { ...((readState().cookies as Record<string, Cookie[]>) ?? {}), [user]: cookies } });
+  provedNow(user);
+}
+
+const provedAt = () => (readState().provedAt as Record<string, number> | undefined) ?? {};
+const provedNow = (user: string) => writeState({ provedAt: { ...provedAt(), [user]: Date.now() } });
+
+/** Sensitive changes need a second factor from the last ten minutes: proves it again for a session from earlier specs. */
+async function keepFresh(page: Page, user: string) {
+  if (Date.now() - (provedAt()[user] ?? 0) < 5 * 60_000) return;
+  const r = await page.request.post(`${BASE()}/api/auth/step-up`, { headers: mutate, data: { code: await freshCode(user) } });
+  expect(r.status()).toBe(204);
+  provedNow(user);
 }
 
 type Cookie = Awaited<ReturnType<BrowserContext['cookies']>>[number];

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { api, isMock, isSessionActive } from './api';
 import { GitHubBanner } from './components/ui/GitHubBanner';
+import { StepUpDialog } from './components/ui/StepUpDialog';
 import { UsageIndicator } from './components/ui/UsageIndicator';
 import { Logo, Wordmark } from './components/ui/ui';
 import { useAsync } from './lib/async';
@@ -79,6 +80,7 @@ function Gate() {
   return (
     <FeedProvider enabled>
       <Outlet />
+      <StepUpDialog />
     </FeedProvider>
   );
 }

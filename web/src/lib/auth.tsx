@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { api, ApiError, type User } from '../api';
+import { onSignedOut } from './stepUp';
 
 type AuthState = {
   me: User | null;
@@ -31,6 +32,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  // The session ended elsewhere (signed out, expired, account closed): asked again, so one stray 401 signs nobody out.
+  useEffect(() => {
+    onSignedOut(() => void refresh());
+    return () => onSignedOut(null);
   }, [refresh]);
 
   const logout = useCallback(async () => {

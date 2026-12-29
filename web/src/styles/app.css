@@ -3173,6 +3173,17 @@ html.app-locked #root {
 .users-table .tag {
   margin-left: 8px;
 }
+.users-table td .btn + .btn {
+  margin-left: 8px;
+}
+.settings-card .row + .row,
+.settings-card .table-wrap + .row,
+.settings-card .req-actions + .table-wrap {
+  margin-top: 10px;
+}
+.web-sessions-table td {
+  white-space: nowrap;
+}
 
 /* ------------------------------------------------------------------ login */
 .login {

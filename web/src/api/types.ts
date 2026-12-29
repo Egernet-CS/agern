@@ -21,6 +21,45 @@ export type User = {
   /** The image provider id (from `ClientConfig.images.providers`) and model; null without a stored key. Never the key. */
   imageProvider: string | null;
   imageModel: string | null;
+  /** An admin closed the account. */
+  disabled: boolean;
+  /** The login provider says the account does not exist any more. */
+  missing: boolean;
+};
+
+/** One of the caller's web sessions (docs/ARCHITECTURE.md §4 "Sessions"). `userAgent` is what the browser said: plain text. */
+export type WebSession = {
+  id: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  remote: string | null;
+  userAgent: string | null;
+  current: boolean;
+};
+
+/** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"), newest first. `detail` and `username` are untrusted text. */
+export type AuditEntry = {
+  id: number;
+  at: string;
+  event: string;
+  username: string | null;
+  detail: string | null;
+  remote: string | null;
+  sessionId: string | null;
+};
+
+/**
+ * A name on GitHub that now belongs to another repository than the one Agern has data for (docs/ARCHITECTURE.md §4
+ * "Repository identity"). Nobody can use it before an admin decides.
+ */
+export type BlockedRepository = {
+  name: string;
+  /** null: Agern's data is from before it recorded ids, and older than the repository. */
+  knownId: number | null;
+  newId: number;
+  since: string;
+  data: { runs: number; releases: number; files: number; tokens: number; deployKey: boolean; deployApproval: boolean; settings: boolean };
 };
 
 /** Login is multi-step: password → (totp | enroll) → done. See §4 "Two-factor authentication". */
@@ -590,8 +629,7 @@ export type McpToken = {
   owner: Owner;
   createdAt: string;
   lastUsedAt: string | null;
-  /** null: never expires. */
-  expiresAt: string | null;
+  expiresAt: string;
   expired: boolean;
 };
 
