@@ -171,13 +171,9 @@ class WebSessionTest {
     private val clock = MutableClock(Instant.now())
     private val world = TestWorld(twoFactor = true, clock = clock)
     private val s = world.services
-    private var step = 0L
     @AfterTest fun tearDown() = world.close()
 
     private fun ApplicationTestBuilder.browser() = createClient { install(HttpCookies); install(WebSockets) }
-
-    /** The next code of [key] that was not used yet (the server takes one step before or after now). */
-    private fun code(key: ByteArray): String = Totp.at(key, Instant.now().epochSecond + 30 * step++.coerceAtMost(1))
 
     private suspend fun HttpClient.enrol(body: String = ALICE): Pair<ByteArray, List<String>> {
         val key = Base32.decode(send("/api/auth/login", body).obj()["secret"]!!.jsonPrimitive.content)
@@ -298,6 +294,8 @@ class WebSessionTest {
         val c = browser(); val (_, codes) = c.enrol()
         val statuses = (1..6).map { c.send("/api/auth/step-up", """{"code":"000000"}""").status.value }
         assertEquals(listOf(422, 422, 422, 422, 423, 423), statuses)
+        val until = Instant.parse(c.send("/api/auth/step-up", """{"code":"000000"}""").obj()["error"]!!.jsonObject["lockedUntil"]!!.jsonPrimitive.content)
+        assertTrue(until > Instant.now().plus(Duration.ofMinutes(14)), "for fifteen minutes")
         assertNull(s.users.byUsername("alice")!!.totpLockedUntil)
         browser().login(codes[0])
     }

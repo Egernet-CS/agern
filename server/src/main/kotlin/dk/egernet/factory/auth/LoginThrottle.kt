@@ -43,7 +43,9 @@ class LoginThrottle(
     data class Lock(val key: String, val until: Instant)
 
     /** Either a try that may go on, or the moment to come back ([refusedUntil]). */
-    inner class Attempt internal constructor(private val keys: List<Pair<String, Int>>, val refusedUntil: Instant?) : AutoCloseable {
+    inner class Attempt internal constructor(
+        private val keys: List<Pair<String, Int>>, private val lock: Duration, val refusedUntil: Instant?,
+    ) : AutoCloseable {
         private var open = refusedUntil == null
 
         /** The secret was wrong; returns the locks this caused. */
@@ -54,7 +56,7 @@ class LoginThrottle(
                 val c = counters.getOrPut(key) { Counter(now) }
                 c.failures++
                 if (c.failures < max) return@mapNotNull null
-                val d = firstLock.multipliedBy(1L shl c.locks.coerceAtMost(20)).coerceAtMost(maxLock)
+                val d = lock.multipliedBy(1L shl c.locks.coerceAtMost(20)).coerceAtMost(maxLock)
                 c.lockedUntil = now.plus(d)
                 c.locks++
                 c.failures = 0
@@ -94,10 +96,10 @@ class LoginThrottle(
         return begin(listOf("user:$user@$from" to userMaxFailures, "addr:$from" to addrMaxFailures, "user:$user" to accountMaxFailures))
     }
 
-    /** Starts checking a second factor for [bucket] (a known browser or a web session), or refuses it. */
-    fun beginSecondFactor(bucket: String): Attempt = begin(listOf("second:$bucket" to userMaxFailures))
+    /** Starts checking a second factor for [bucket] (a known browser or a web session), or refuses it; locks for [maxLock] at once. */
+    fun beginSecondFactor(bucket: String): Attempt = begin(listOf("second:$bucket" to userMaxFailures), maxLock)
 
-    private fun begin(keys: List<Pair<String, Int>>): Attempt = synchronized(counters) {
+    private fun begin(keys: List<Pair<String, Int>>, lock: Duration = firstLock): Attempt = synchronized(counters) {
         val now = clock()
         if (counters.size > 100_000) counters.keys.toList().forEach { fresh(it, now) }
         val until = keys.mapNotNull { (key, max) ->
@@ -106,7 +108,7 @@ class LoginThrottle(
             c.lockedUntil ?: now.plusSeconds(5).takeIf { c.failures + c.pending >= max }
         }.maxOrNull()
         if (until == null) for ((key, _) in keys) counters.getOrPut(key) { Counter(now) }.pending++
-        Attempt(keys, until)
+        Attempt(keys, lock, until)
     }
 
     /** Forgets stale failures; returns the counter only if it still matters. */

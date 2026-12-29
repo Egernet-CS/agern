@@ -111,7 +111,7 @@ class SecurityHeadersConfig { lateinit var config: Config }
 internal fun contentSecurityPolicy(cfg: Config): String {
     // Older browsers do not count WebSockets as 'self'.
     val sockets = cfg.publicOrigin.takeIf { it.isNotEmpty() }?.let { " " + it.replaceFirst("http", "ws") }.orEmpty()
-    return "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'$sockets; " +
+    return "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'$sockets; " +
         "manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 }
 
