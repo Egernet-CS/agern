@@ -59,7 +59,7 @@ agern logs -n 200
 agern logs -f
 \end{lstlisting}
     (\cmd{journalctl -u agern} shows the same.) Automatic upgrades log to
-    \cmd{journalctl -u agern-upgrade}, sandboxes to \cmd{journalctl -u agern-sandbox}.
+    \cmd{journalctl -u agern-upgrade}, agents and sandboxes to \cmd{journalctl -u agern-runner}.
   \item When anything is odd, ask the doctor first. It checks the configuration, the database login,
     Java, \texttt{claude}, \texttt{git} and \texttt{gh}, the headless browser, the data directory,
     the \texttt{agern} user's privileges, sandboxes and whether the server answers:
@@ -111,8 +111,8 @@ The messages below are exactly what Agern shows.
   $\rightarrow$ \ui{Claude} (section~\ref{sec:claude-credential}).\\
   \msg{You already have 8 agents running} & You reached \envvar{FACTORY_MAX_AGENTS_PER_USER}. &
   Close chats you no longer need, wait for runs to finish, or raise the limit.\\
-  The doctor says \msg{claude not found on \ldots} & Claude Code is not installed for the
-  \texttt{agern} user. & Run the command the doctor prints (section~\ref{sec:agent-tools}).\\
+  The doctor says \msg{there is no agent image, so no agent can start} & The image was not built yet, or
+  building it failed. & \cmd{sudo agern agent-image build} (section~\ref{sec:agent-tools}).\\
   The doctor warns \msg{FACTORY\_PUBLIC\_URL is http://localhost:8080 --- set the URL people
   type in their browser, or every browser request from the LAN is rejected} & The public URL was
   never set. & Set \envvar{FACTORY_PUBLIC_URL} (section~\ref{sec:minimal-config}).\\

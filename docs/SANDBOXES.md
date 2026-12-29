@@ -28,7 +28,7 @@ clean environment, without anyone installing that toolchain on the factory host:
 - rootless Podman: the containers belong to the factory's unprivileged service user, never to root, are
   never privileged, and Agern — not your file — decides mounts, network, capabilities and limits;
 - sidecars on a private network of the run, reachable by service name from that run only;
-- per-project cache volumes (Gradle, npm, pip …) that survive between runs.
+- cache volumes (Gradle, npm, pip …) that survive between the rounds of a run.
 
 By default (`build: sandbox`) the builder builds and runs every test in the sandbox. With `build: host`
 it builds, lints and runs plain tests on the factory host with the tools installed there, as without a
@@ -38,12 +38,12 @@ both modes.
 
 **It is not:**
 
-- **a security boundary against the agent.** The agent itself still runs on the host as the service
-  user, with its permissions bypassed; it can reach what that user can. Containing the agent is a later
-  release.
+- **what contains the agent.** The agent runs in a container of its own, without your toolchain and without
+  Podman, and reaches the sandbox only through Agern's tools
+  ([ARCHITECTURE.md §9 "Isolation"](ARCHITECTURE.md#9-deployment-and-release)).
 - **a place for credentials.** Nothing of the run owner's credentials is passed in: no GitHub token, no
   Claude credential, no git configuration. git does not work inside the sandbox (the worktree's `.git`
-  points outside the mount); the agent commits on the host. Builds that need a private package registry
+  points outside the mount); the agent commits in its own container. Builds that need a private package registry
   are not supported yet. Never put secrets in the file: it is in your repository and shown to everyone
   who can see the project.
 - **a network boundary.** Outbound network is Podman's default, so package registries work — and so
@@ -65,7 +65,7 @@ the run's owner — only the owner, and only by clicking **Run in sandbox** on t
 stored commands in a sandbox created for the check and removed afterwards, with the same isolation and limits as
 the builder's commands; nobody can send other command text. In a workspace project the commands run in the target
 member repository's root, not in the workspace root. Projects without an (approved, valid) file keep
-working exactly as before, on the host. No agent can enable, change or approve a sandbox: that stays an
+working without one, with the tools of the agent image only (Node, Python, git; no JDK or other toolchain). No agent can enable, change or approve a sandbox: that stays an
 admin's decision (next section).
 
 ## Approval
@@ -213,7 +213,7 @@ file:
 - **A browser.** To take screenshots inside the container the reviewers need a headless browser there:
   install one in `setup` into the image (e.g. Chromium from the distribution), or let a command download
   Playwright's browser into a `caches:` path such as `/home/<user>/.cache/ms-playwright`, so it is
-  downloaded once per project. Setup itself cannot fill a cache (see "Prepared images").
+  downloaded once per run. Setup itself cannot fill a cache (see "Prepared images").
 - **Output directory.** The only directory the container can write on the host is `/run/agern-review`
   (`.agern-run/review` in the agents' working directory, git-ignored); screenshots go to each UI
   reviewer's own subdirectory `/run/agern-review/<role>/` (`ux` or `ui-design`, created by the reviewer
@@ -432,7 +432,7 @@ What to know:
   files' bytes: replacing `vendor/sdk.zip` with a new version takes effect with the next run. The run
   page lists the files a run got, with their hashes, and marks one "changed since the previous run".
 
-Chats and agents that run on the host find the same files in `$AGERN_PROJECT_FILES` (a run's snapshot,
+Chats and agents find the same files in `$AGERN_PROJECT_FILES` (a run's snapshot,
 or for a chat the project's current files), also read-only by convention.
 
 ## Limits

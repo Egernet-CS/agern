@@ -170,35 +170,33 @@ password"; the reason is in the log (`journalctl -u agern | grep 'ldap:'`), e.g.
 so removing someone from the group takes effect at their next login (sessions last up to 14 days).
 `FACTORY_ADMINS` still decides who is an admin, and admins must be in the group too.
 
-## 5. Claude CLI and gh for the agern user
+## 5. The agent image
 
-Agents are `claude` processes; they use `git` (installed with the package) and `gh`. Install them
-where the service finds them. The service's `PATH` is
-`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/lib/agern/.local/bin`.
+Agents (`claude` and `codex` processes) do not run on the host but each in a container of its own, as the user
+`agern-runner`. The image they start from is built on this machine right after the installation, in the background; it
+downloads about 1 GB and takes some minutes. Until it is there no agent starts.
 
 ```sh
-# Claude Code, native installer, as the agern user (ends up in /var/lib/agern/.local/bin):
-sudo -u agern -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
-# (without sudo: sudo-less systems can use  runuser -u agern -- env HOME=/var/lib/agern bash -c '…')
-
-# GitHub CLI (Debian 12 ships an old 2.23; GitHub's apt repository has current versions:
-# https://github.com/cli/cli/blob/trunk/docs/install_linux.md)
-sudo apt install gh
-
-# A headless browser for the UX and UI design reviewers, who run the app under review and attach
-# screenshots of it to the run (recommended by the package, so usually installed already on Debian;
-# on Ubuntu it is only a launcher for the chromium snap: use Google Chrome's .deb or a project's Playwright):
-sudo apt install chromium fonts-noto-core
+journalctl -fu agern-agent-image       # follow the build
+sudo agern agent-image build           # build it by hand (also to get the distribution's security updates)
+sudo agern agent-image status
 ```
 
-Nobody logs in to `claude` or `gh` as the `agern` user: each person registers their own Claude
-credential and GitHub token in Agern's Settings, and agents run with the credentials of the
-person who started them. `sudo agern doctor` reports what is missing and how to install it.
+It holds Claude Code and Codex in fixed versions, `git`, `gh`, Node, Python, ripgrep and Chromium (for the
+reviewers' screenshots). Tools a project needs on top belong in its sandbox (section 13). What is installed on the
+host, including a `claude` in `/var/lib/agern/.local/bin` from an earlier version, is not used.
+
+Nobody logs in to `claude` or `gh` on the machine: each person registers their own Claude credential and GitHub token in
+Agern's Settings, and agents run with the credentials of the person who started them.
+
+The limits of an agent's container (4 GB memory, 2 CPUs, 1024 processes, 20 GB work tree) are in `/etc/agern/runner.env`;
+after a change `sudo systemctl restart agern-runner`, which stops running agents. A machine for four agents at a time
+needs about 16 GB of memory plus what its sandboxes use.
 
 ## 6. Start
 
 ```sh
-sudo agern doctor     # configuration, Java, PostgreSQL login, claude/git/gh, headless browser, privileges, …
+sudo agern doctor     # configuration, Java, PostgreSQL login, the runner and the agent image, privileges, …
 sudo agern start      # waits until /api/health answers
 agern status
 ```
@@ -357,11 +355,12 @@ and an empty database), then
 
 ```sh
 sudo apt remove agern    # stops and disables the service and timer; keeps config, data, user, database
-sudo apt purge agern     # also removes /etc/agern/agern.env, /var/cache/agern and the agern user/group
+sudo apt purge agern     # also removes /etc/agern, /var/cache/agern, /var/lib/agern-runner and both users
 ```
 
 Purge first saves a root-only copy of `agern.env` in `/var/backups/agern.env.purged-<time>`
-(the master key is needed to use the database again). It never deletes `/var/lib/agern` or the
+(the master key is needed to use the database again). `/var/lib/agern-runner` holds the work trees: commits agents had not pushed are gone
+after a purge. It never deletes `/var/lib/agern` or the
 database; it prints what it left behind:
 
 ```sh
@@ -374,23 +373,29 @@ sudo -u postgres dropdb factory && sudo -u postgres dropuser factory
 The overview (trust model, what is merged without a human, personal MCP tokens) is in
 [README.md, "Security: read this first"](../README.md#security-read-this-first); the GitHub token scopes
 and permissions each feature needs are in [GITHUB-TOKEN.md](GITHUB-TOKEN.md). This section
-covers the machine. Agents can read `/etc/agern/agern.env` and other users' workspaces, so the users
-of one instance must trust each other.
+covers the machine.
 
-Agents run as the unprivileged `agern` user with Claude Code's permission prompts bypassed: treat
-everything the `agern` user can do as something an agent can do. The design keeps root out of
-reach:
+Agents run with Claude Code's permission prompts bypassed: treat an agent as hostile. Two users keep it from the rest:
+
+- **`agern` runs the server** and holds the secrets: `/etc/agern/agern.env`, the database login, `/var/lib/agern`. It runs
+  no agent and has no Podman.
+- **`agern-runner` runs the containers** and owns work trees and images (`/var/lib/agern-runner`). It cannot read anything
+  of `agern`'s. The server asks it for named operations over `/run/agern-runner/runner.sock`, which only `agern` can open.
+- **An agent sees its container:** its own work tree, a home of its own, the tools of the agent image; no capabilities, a
+  read-only system, limits. It cannot open connections to this machine (an nftables rule the runner depends on), only to
+  Agern's tools through a socket that offers nothing else.
+- **What an agent still has:** its owner's GitHub token and Claude credential, the internet, and your **local network**.
+  Keep the machine in a network segment where that is acceptable (section 7).
+
+The design also keeps root out of reach of both users:
 
 - **No way up.** The `agern` user has no sudo rules and no login shell; the unit sets
   `NoNewPrivileges`, an empty capability bounding set and `RestrictSUIDSGID`, so setuid programs
   (`sudo`, `su`) cannot elevate from inside the service. `agern doctor` fails when `agern` is in
   `sudo`/`wheel`/`admin`/`root` and warns about root-equivalent groups (`docker`, `lxd`, `incus`,
-  `libvirt`, `disk`). Adding `agern` to `docker` gives every agent root on the host: use rootless
-  Docker or Podman for agents instead.
-- **Sandboxes add no privilege.** The optional sandbox unit (§13) runs rootless Podman as `agern`
-  without `NoNewPrivileges`, so that `newuidmap`/`newgidmap` can map the subordinate ids root gave
-  `agern` — ids that belong to no account. Its socket is `agern`'s alone. No rootful Podman, no
-  `docker` group, no privileged helper, no sudo rule.
+  `libvirt`, `disk`), and when `agern-runner` is in any group but its own.
+- **The runner's unit** has no `NoNewPrivileges`, so that `newuidmap`/`newgidmap` can map the subordinate ids root gave
+  `agern-runner` — ids that belong to no account. No rootful Podman, no `docker` group, no privileged helper, no sudo rule.
 - **Only root installs packages**, by hand or through the root-owned timer, and only the package of a
   release whose manifest is signed by a key in the root-owned `release-signers` file (section 14), or a
   file the administrator names with `--file … --allow-unsigned`. An agent can build a `.deb`, and even
@@ -402,16 +407,15 @@ reach:
   writable; downloads and state live in root-only `/var/cache/agern`; the maintainer scripts never
   follow paths inside `/var/lib/agern`.
 - **The idle signal is advisory.** `/api/internal/activity` only decides *when* the restart
-  happens. An agent that fakes it can at most get its own work interrupted; it cannot choose what
-  is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
+  happens; it never chooses what is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
   validated (strict version pattern, bounded message) and can at most pause or delay work on this
   host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
   `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs,
   at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted). That run takes no
   version, channel, URL, force or rollback from anywhere the `agern` user can write.
-- **What remains:** the `agern` user runs the server, so an agent can claim to be busy (delaying an
+- **What remains:** somebody who takes over the server's process can claim to be busy (delaying an
   upgrade until `AGERN_UPGRADE_MAX_WAIT_HOURS`, after which that version waits for you) or break the server
-  right after an upgrade (the previous healthy version is then reinstalled, once per version). It cannot
+  right after an upgrade (the previous healthy version is then reinstalled, once per version), but not
   choose what is installed. Watch `agern auto-upgrade status` and `journalctl -u agern-upgrade`.
 
 ## 12. Developing Agern with Agern
@@ -449,64 +453,27 @@ taking the machine down. How a project writes its `.agern/sandbox.yml` (platform
 readiness checks, a non-root user, caches, examples) is in [SANDBOXES.md](SANDBOXES.md); the server's
 side is in [ARCHITECTURE.md §5](ARCHITECTURE.md#sandboxes).
 
-**What they are not, in this release.** The agent itself still runs on the host as the `agern`
-user, with its permissions bypassed. It can reach everything that user can — including Podman and
-the other runs' worktrees. A sandbox is a toolchain, sidecar and resource boundary, **not** a
-security boundary against the agent; containing the agent is a later release. What does hold: the
-containers are rootless (they belong to `agern`, never to root), never privileged, and Agern — not
-the project — decides their mounts, network, capabilities and limits. See also
-[README.md, "Security: read this first"](../README.md#security-read-this-first).
-
-**How it runs.** Podman runs as the `agern` user in a unit of its own,
-`agern-sandbox.service`, started through `agern-sandbox.socket` (`/run/agern-podman/podman.sock`,
-which only `agern` can open). `agern.service` keeps its hardening (`NoNewPrivileges`, no
-capabilities): rootless Podman cannot start under it, so the server talks to the sandbox service
-over that socket instead. The sandbox unit gives Podman only what rootless containers need, and its
-cgroup is delegated to `agern` so per-container limits work. Images, containers and volumes are
-stored in `/var/lib/agern/containers`.
+**How they run.** The runner starts them like the agents (section 5), in containers of `agern-runner`. The agent itself
+is in another container and reaches its sandbox only through Agern's tools. Sandboxes are never privileged, and Agern — not
+the project — decides their mounts, network, capabilities and limits.
 
 ### Enabling
 
-Sandboxes are off after installing the package. Install rootless Podman (the package only
-*suggests* it), then enable:
+Everything they need is installed with the package. They are off until you enable them:
 
 ```sh
-sudo apt install podman uidmap netavark aardvark-dns crun slirp4netns
 sudo agern sandbox enable
 ```
 
-The same package names exist on Debian 13, Ubuntu 24.04 and Debian 12 (the last one is no longer tested, see the top of this guide):
+It runs a **self-test as the `agern` user through the runner**: pulls a small image (`docker.io/library/busybox`; set
+`AGERN_SANDBOX_TEST_IMAGE` in `agern.env` when that registry is not allowed or not reachable), starts a service and a sandbox
+on a private network exactly as the server does, checks that the service is reachable by name, that the limits are in the
+container's cgroup, that the work tree is shared, and that a process over the memory limit is killed — then removes
+everything again. Only if all of that passed it sets `FACTORY_SANDBOX=podman` in `/etc/agern/agern.env`, enables the daily
+clean-up timer and restarts Agern, if nobody's work is in progress; otherwise it tells you to `sudo agern restart` later.
 
-| | Podman | crun | netavark / aardvark-dns | rootless network |
-|---|---|---|---|---|
-| Debian 12 | 4.3.1 | 1.8.1 | 1.4.0 | `slirp4netns` 1.2.0 |
-| Ubuntu 24.04 | 4.9.3 | 1.14.1 | 1.4.0 | `slirp4netns` 1.2.1 |
-| Debian 13 | 5.4.2 | 1.21 | 1.14.0 | `slirp4netns` 1.2.1 (not Podman 5's default pasta, see below) |
-
-`agern sandbox enable` never installs packages itself: if one is missing it prints the exact
-`apt install` line and changes nothing. Then it
-
-1. gives the `agern` user a range of 65536 subordinate uids and gids (`usermod --add-subuids
-   --add-subgids`), choosing a block that overlaps no other user's range and no uid or gid the
-   system knows; an existing range is kept. If your directory (LDAP, SSSD) has uids ≥ 100000 that
-   `getent passwd` does not list, give `agern` a range yourself first (`usermod --add-subuids
-   FIRST-LAST --add-subgids FIRST-LAST agern`) — a range that maps onto real accounts would let
-   container files belong to them;
-2. enables `agern-sandbox.socket` and starts the service;
-3. runs a **self-test as the `agern` user through the socket**: pulls a small image
-   (`docker.io/library/busybox`; set `AGERN_SANDBOX_TEST_IMAGE` in `agern.env` when that registry is
-   not allowed or not reachable), starts a sidecar and a sandbox on a private network exactly as the
-   server does, checks that the sidecar is reachable by name, that the limits are in the container's
-   cgroup, that a file written in `/workspace` belongs to `agern`, and that a process allocating more
-   than the memory limit is killed — then removes everything again;
-4. only if all of that passed, sets `FACTORY_SANDBOX=podman`, `FACTORY_SANDBOX_PODMAN_URL` and
-   `FACTORY_SANDBOX_CGROUP_PARENT` in `/etc/agern/agern.env`, enables the daily clean-up timer and
-   restarts Agern — if nobody's work is in progress; otherwise it tells you to `sudo agern restart`
-   later.
-
-Running it again is harmless (it re-runs the self-test). `sudo agern sandbox selftest` runs only
-the self-test. Then approve a project's `.agern/sandbox.yml` in the web UI; runs of that project use
-its sandbox from then on.
+Running it again is harmless. `sudo agern sandbox selftest` runs only the self-test. Then approve a project's
+`.agern/sandbox.yml` in the web UI; runs of that project use its sandbox from then on.
 
 ### Limits and settings
 
@@ -529,7 +496,7 @@ it also tests on a platform. Sidecars do not take a slot of `FACTORY_SANDBOX_MAX
 the machine for about `(FACTORY_SANDBOX_MAX_CONCURRENT + concurrent runs × sidecars) ×
 FACTORY_SANDBOX_MAX_MEMORY` on top of the agents. The admin page shows, per run, its containers and
 the memory they may use together.
-To cap all sandboxes together, give their unit a limit, e.g. `sudo systemctl edit agern-sandbox`:
+To cap all agents and sandboxes together, give the runner a limit, e.g. `sudo systemctl edit agern-runner`:
 
 ```ini
 [Service]
@@ -537,60 +504,51 @@ MemoryMax=12G
 CPUQuota=400%
 ```
 
-Under memory pressure the kernel kills sandbox processes before the server and PostgreSQL, and the
+Under memory pressure the kernel kills agents and sandboxes before the server and PostgreSQL, and the
 server gets the CPU first.
 
 ### Disk use
 
-Images, per-project cache volumes (e.g. Gradle or npm caches) and prepared images (each project's
-sandbox image after its setup script ran, reused by later runs so setup does not run every time) live
-in `/var/lib/agern/containers`; plan several GB per project image, and about as much again per prepared
-image (one per project, platform and approved definition). The admin page lists the prepared images
-with their sizes. `agern sandbox status` shows the
-sandboxes that exist, the cache volumes and Podman's disk use; `agern doctor` warns below 10 GB free
-and fails below 2 GB.
+Everything is in `/var/lib/agern-runner`: work trees with their homes and caches (`works`), agent images (`images`, about
+2.5 GB each, two during and after an upgrade) and sandbox images (`storage`). Plan several GB per project image, and about
+as much again per prepared image (one per project, platform and approved definition). Podman keeps an image once more for
+each work tree that uses it at the time, in that work tree's ids, so four runs with a 2 GB image use about 8 GB while they
+run. Every run is a full copy of its repository, and starts with empty caches.
 
-`agern-sandbox-prune.timer` runs daily (as `agern`) and removes images no container uses that were
-*built* more than `AGERN_SANDBOX_PRUNE_HOURS` ago — Podman does not record when an image was last
-used, so an idle old base image is removed and simply pulled again on the next run — plus unused
-prepared images older than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (the shorter of the two ages wins)
-and unused volumes of that age that are not caches. Cache volumes are kept until you remove them:
+There is no hard quota: the runner measures every 15 seconds and stops the agent and sandbox of a work tree above its limit
+(`AGERN_RUNNER_WORK_MAX_MB`), and starts nothing with less than `AGERN_RUNNER_MIN_FREE_MB` free. A program that writes very
+fast can fill the disk in between, so give `/var/lib/agern-runner` a file system of its own if the server's disk must never
+fill.
+
+`agern-runner-prune.timer` runs daily and removes images no container uses that were *built* more than
+`AGERN_SANDBOX_PRUNE_HOURS` ago — Podman does not record when an image was last used, so an idle old base image is removed and
+simply pulled again on the next run — and unused prepared images older than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS`.
 
 ```sh
+sudo agern sandbox status             # containers, Podman's disk use, work trees
 sudo agern sandbox prune              # what the timer does
 sudo agern sandbox prune --prepared   # also every unused prepared image (setup runs again next time)
-sudo agern sandbox prune --caches     # also unused cache volumes and prepared images
-sudo agern sandbox prune --all        # every unused image and volume, regardless of age
+sudo agern sandbox prune --all        # every unused image, regardless of age
 ```
 
-### Troubleshooting
+### Troubleshooting agents and sandboxes
 
 ```sh
-sudo agern sandbox status
-sudo agern doctor                     # section "sandboxes"
+sudo agern doctor                     # section "agents and sandboxes"
 sudo agern sandbox selftest
-journalctl -u agern-sandbox -n 100
+journalctl -u agern-runner -n 100
 ```
 
-- *"packages … not installed"*: install exactly the packages named.
-- *The self-test cannot create a user namespace*: `sysctl user.max_user_namespaces` must be above 0
-  and, on Debian, `kernel.unprivileged_userns_clone` 1. On Ubuntu,
-  `kernel.apparmor_restrict_unprivileged_userns=1` (the default) needs the AppArmor profiles that come
-  with Ubuntu's Podman and crun packages.
-- *"limits not applied"* / doctor: *controllers not enabled*: the unit's cgroup is not delegated
-  (a local override removed `Delegate=yes`?) or the host boots with cgroups v1; sandboxes need
-  cgroups v2, the default on all supported releases.
-- *"setting up Pasta … Permission denied"*, or an `apparmor="DENIED"` line that `agern sandbox
-  selftest` or `agern doctor` shows: a distribution AppArmor profile refuses one of the sandbox
-  service's paths. Debian 13 confines pasta (Podman 5's default network helper) to `/run/user/<uid>`
-  and `/tmp`, and its profile has no `local/` include to extend it, so Agern's Podman configuration
-  uses slirp4netns instead (`default_rootless_network_cmd` in `/usr/share/agern/podman/containers.conf`).
-  If you see it, check that the package's copy of that file is unmodified (`dpkg --verify agern`) and
-  that `slirp4netns` is installed.
+- *"The runner … is not available"* in a chat or run: `systemctl status agern-runner.socket agern-runner`.
+- *"There is no agent image"*: section 5.
+- *A user namespace cannot be created*: `sysctl user.max_user_namespaces` must be above 0 and, on Debian,
+  `kernel.unprivileged_userns_clone` 1. On Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=1` (the default) needs the
+  AppArmor profiles that come with Ubuntu's Podman and crun packages.
+- *Limits*: they need cgroups v2, the default on all supported releases, and the unit's `Delegate=yes`.
+- *The firewall rule is missing*: `sudo systemctl restart agern-runner` sets it again. A firewall of yours that flushes the
+  whole ruleset (`flush ruleset` in `/etc/nftables.conf`) removes it; the runner then starts nothing.
 - *An image cannot be pulled*: the registry must be in `FACTORY_SANDBOX_REGISTRIES` and reachable
   from the machine; Docker Hub limits anonymous pulls per address.
-- *After changing the subordinate ids by hand*: `sudo systemctl restart agern-sandbox` (this stops
-  running sandboxes).
 
 ### Disabling
 
@@ -598,12 +556,22 @@ journalctl -u agern-sandbox -n 100
 sudo agern sandbox disable            # refuses while runs or agents are busy; --force overrides
 ```
 
-It sets `FACTORY_SANDBOX=off`, restarts Agern, removes all sandbox containers and networks, and
-stops and disables the sandbox units. Images, cache volumes and the subordinate ids are kept, so
-enabling again is quick. To free the space as well: `sudo rm -rf /var/lib/agern/containers`
-after disabling (the files belong to `agern`'s subordinate ids, so only root can delete them).
-`apt purge agern` removes that directory too (and says so), and deleting the `agern` user drops its
-subordinate ids.
+It sets `FACTORY_SANDBOX=off`, restarts Agern and removes all sandbox containers. The runner stays on, since agents need
+it. Images are kept; `sudo agern sandbox prune --all` frees them.
+
+### Upgrading from a version without the runner
+
+Earlier versions ran agents on the host as `agern`, with work trees in `/var/lib/agern/workspaces` and sandboxes' storage in
+`/var/lib/agern/containers`. **Finish or cancel all runs before the upgrade**: nothing is moved, and a run in progress cannot
+continue. The main checkouts are cloned again from GitHub. Commits in a chat's local branch that were never pushed exist
+only in the old directory. When you are sure you need nothing from there:
+
+```sh
+sudo rm -rf /var/lib/agern/workspaces /var/lib/agern/containers
+```
+
+Old agents could read this machine's secrets. If you do not trust everything they were given to read, change the
+credentials after the upgrade: the database password, users' GitHub tokens and Claude credentials.
 
 ### Testing a host
 
@@ -612,13 +580,11 @@ Debian 13 is verified before a release. On a **throwaway** VM — it installs pa
 end — from a checkout of the repository:
 
 ```sh
-sudo bash packaging/deb/sandbox-host-test.sh ./agern_<version>_all.deb --it .
+sudo bash packaging/deb/runner-host-test.sh ./agern_<version>_all.deb
 ```
 
-It prints `PASS`/`FAIL` per check: enabling and the self-test, `agern doctor`, the server (under its
-hardened unit) reaching the sandbox service, the Podman integration test run as `agern` inside
-`agern.service` (needs a JDK; one is installed if missing), an upgrade keeping sandboxes on,
-pruning, disabling and purging.
+It prints `PASS`/`FAIL` per check: the agent image, `agern doctor`, a hostile agent whose every attempt must fail, chats, a
+run and sandboxes with a fake CLI, automatic upgrades, an upgrade, pruning, disabling and purging.
 
 ## 14. Release signatures
 

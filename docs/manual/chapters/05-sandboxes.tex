@@ -13,10 +13,10 @@ PostgreSQL, cache directories and limits, and optionally further images to test 
 \term[platform]{platforms}. Once an admin has approved exactly that version of the file, each run
 of the project gets its own container. The builder edits the files on the server and runs builds
 and tests in the container, which sees the run's working copy at \file{/workspace} and nothing
-else from the server. The containers run in rootless Podman as the \texttt{agern} user.
+else from the server. The containers run in rootless Podman as the \texttt{agern-runner} user, like the agents.
 
-A sandbox is a toolchain and resource boundary, \emph{not} a security boundary: the agent itself
-still runs on the server as \texttt{agern} (chapter~\ref{ch:what}). No credentials are passed
+A sandbox is the project's toolchain, not what contains the agent: the agent runs in another container
+without your tools (section~\ref{sec:agent-tools}). No credentials are passed
 into the container, and its network is not restricted: it can reach the internet and the server's
 LAN. Never put secrets into the file; everybody who can see the project can read it. See also
 \securitydoc{the README's section ``Security: read this first''}.
@@ -24,17 +24,11 @@ LAN. Never put secrets into the file; everybody who can see the project can read
 \section{Turn sandboxes on (on the server)}\label{sec:sandbox-enable}
 
 \begin{enumerate}
-  \item Install rootless Podman and its helpers. The package only suggests them, and
-    \cmd{agern sandbox enable} never installs packages itself:
-\begin{lstlisting}
-sudo apt install podman uidmap netavark aardvark-dns crun slirp4netns
-\end{lstlisting}
   \item Turn sandboxes on:
 \begin{lstlisting}
 sudo agern sandbox enable
 \end{lstlisting}
-    It gives the \texttt{agern} user a range of subordinate user and group ids, starts the sandbox
-    service, and runs a self-test exactly as the server will use Podman (it pulls the small image
+    It runs a self-test exactly as the server will use the containers (it pulls the small image
     \texttt{docker.io/library/busybox}, checks networking, limits and file ownership). Only when
     everything passes does it set \texttt{FACTORY\_SANDBOX=podman} in \file{/etc/agern/agern.env}
     and restart Agern, and only if nobody's work is in progress; otherwise it tells you to run

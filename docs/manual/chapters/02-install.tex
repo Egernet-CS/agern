@@ -137,27 +137,23 @@ sudo usermod -aG shadow agern
     If you have a directory, use LDAP instead and skip this step (section~\ref{sec:users}).
 \end{enumerate}
 
-\section{Install the agents' tools}\label{sec:agent-tools}
+\section{Wait for the agent image}\label{sec:agent-tools}
 
-Agents are \texttt{claude} processes that use \texttt{git} (already installed) and the GitHub CLI
-\texttt{gh}. The UX and UI design reviewers also use a headless browser to take screenshots.
+Each agent runs in a container of its own, as the user \texttt{agern-runner}, who cannot read the server's files. The image
+with the agents' tools (Claude Code, \texttt{git}, \texttt{gh}, a headless browser) is built on this machine in the
+background after the installation. It downloads about 1~GB. Follow it with
 
-\begin{enumerate}
-  \item Install Claude Code for the \texttt{agern} user. It lands in
-    \file{/var/lib/agern/.local/bin}, which is on the service's \texttt{PATH}:
 \begin{lstlisting}
-sudo -u agern -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+journalctl -fu agern-agent-image
 \end{lstlisting}
-  \item Install the GitHub CLI and a browser with fonts:
-\begin{lstlisting}
-sudo apt install gh
-sudo apt install chromium fonts-noto-core
-\end{lstlisting}
-    On Ubuntu, \texttt{chromium} is only a launcher for the Chromium snap; \cmd{agern doctor}
-    tells you whether that works and suggests Google Chrome's package otherwise.
-\end{enumerate}
 
-Nobody signs in to \texttt{claude} or \texttt{gh} as the \texttt{agern} user. Each person's own
+If it failed, for example because the network was not ready, build it by hand:
+
+\begin{lstlisting}
+sudo agern agent-image build
+\end{lstlisting}
+
+Nobody signs in to \texttt{claude} or \texttt{gh} on the machine. Each person's own
 credentials are handed to the agents they start (chapter~\ref{ch:accounts}).
 
 \section{Check and start Agern}\label{sec:start}
@@ -169,8 +165,8 @@ sudo agern doctor
 \end{lstlisting}
     Each line starts with \texttt{ok}, \texttt{warn} or \texttt{FAIL}. A \texttt{FAIL} line says
     what is wrong and how to fix it, for example
-    \msg{FACTORY\_GITHUB\_ORG is not set} or a missing \texttt{claude} with the command that
-    installs it. The last line sums up, for example \texttt{no problems (2 warning(s))}. Fix every
+    \msg{FACTORY\_GITHUB\_ORG is not set} or a missing agent image with the command that
+    builds it. The last line sums up, for example \texttt{no problems (2 warning(s))}. Fix every
     \texttt{FAIL} and run the doctor again. Warnings are advice: \texttt{not running ('agern start')} is expected
     now.
   \item Start the service. The command waits until Agern answers:

@@ -136,29 +136,27 @@ network.
 - *Agents* act with their owner's GitHub token and Claude credential. They can do whatever that token
   allows, not only what Agern's pipeline does. Issue text, comments and repository content are input
   to agents, so anyone who can write them can influence an agent.
-- The limit: credentials are stored encrypted (AES-256-GCM under `FACTORY_MASTER_KEY`) and never
-  returned by the API. But all agents run as the same OS user as the server, so an agent can read
-  other users' workspaces and anything the service user can read, including Agern's configuration
-  (on `.deb` installs `/etc/agern/agern.env`). The separation between users is enforced by Agern's
-  server, not by the operating system.
+- Credentials are stored encrypted (AES-256-GCM under `FACTORY_MASTER_KEY`) and never returned by the API. An
+  agent gets its own owner's Claude credential and GitHub token, and nothing of other users or of the server.
 
 **What runs where.**
 
-- Agent processes (chat, spec-writer, builder, reviewers, approver) run on the host as the
-  unprivileged service user, with Claude Code's permission checks bypassed
-  (`--permission-mode bypassPermissions`).
+- Every agent process (chat, spec-writer, builder, reviewers, approver) runs in a rootless Podman container of
+  its own, as another OS user (`agern-runner`) than the server, with Claude Code's permission checks bypassed.
+  It sees its own work tree and an empty home, and reaches Agern only through its tools endpoint. Without the
+  container nothing starts. This needs the `.deb` package on Debian or Ubuntu
+  ([docs/ARCHITECTURE.md §9](docs/ARCHITECTURE.md#9-deployment-and-release), "Isolation").
 - The installer and package never run Agern as root and keep the program files read-only to the
   service user; the service user has no sudo and the systemd unit adds hardening
-  ([docs/INSTALL-LINUX.md §11](docs/INSTALL-LINUX.md#11-security-boundary)). That does not change the
-  point above. Never add the service user to `sudo` or `docker`.
+  ([docs/INSTALL-LINUX.md §11](docs/INSTALL-LINUX.md#11-security-boundary)). Never add the service users to
+  `sudo` or `docker`.
 - Sandboxes are optional and off by default. With them, the builder's builds and tests run in a
   per-run rootless Podman container ([docs/SANDBOXES.md](docs/SANDBOXES.md)). They isolate the
   project's toolchain and sidecar services from the host: only the run's worktree is mounted, no
   credentials are passed in, CPU and memory are limited, the definition must be approved by an admin,
   and the containers are never root or privileged.
-- Sandboxes do not isolate the agent itself, which still runs on the host and can reach Podman. The
-  network is not restricted: containers can reach the internet and the host's LAN. The spec-writer,
-  reviewers and approver always run on the host.
+- The network is not restricted: agents and sandboxes can reach the internet and the host's LAN, though not the
+  host itself.
 
 **GitHub token.** A classic token needs `repo`, plus `workflow` when runs change files under
 `.github/workflows/`, and `read:org` (recommended: the `gh` CLI that agents use expects it). A
@@ -234,6 +232,7 @@ export FACTORY_ALLOWED_ORIGINS=http://localhost:5173
 # No GitHub and no tokens spent: an in-memory GitHub org and a stand-in for the claude CLI
 export FACTORY_DEV_FAKE_GITHUB=true
 export FACTORY_CLAUDE_BIN=$PWD/server/src/test/resources/fake-claude
+export FACTORY_DEV_HOST_AGENTS=true                     # agents as child processes, with your rights: development only
 ./gradlew :server:run                                   # API on :8080
 
 cd web && npm ci && npm run dev                         # UI on http://localhost:5173
@@ -292,15 +291,13 @@ sudoedit /etc/agern/agern.env       # FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL, FA
 sudo agern doctor && sudo agern start
 ```
 
-**Other Linux distributions and macOS: the tarball installer** below. The host needs:
+**Other Linux distributions and macOS: the tarball installer** below. It installs the server only: agents run in
+containers that the Debian package sets up (another user, systemd units, a firewall rule), so on these systems
+**no agent starts**, and Agern says so. The host needs:
 
 - Java 17 or newer
 - PostgreSQL 16, installed natively
-- `claude`, `git` and `gh` on the service's `PATH` (agents are `claude` processes started by the
-  server; they use `git` and `gh`)
-- Recommended: a headless browser (`chromium`, `chromium-browser`, `google-chrome`) on that `PATH`, so the
-  UX and UI design reviewers can run the app under review and attach screenshots (`agern doctor` checks it)
-- Optional: the OpenAI `codex` CLI, for users who generate images with their ChatGPT login (`FACTORY_CODEX_BIN`)
+- `git` on the service's `PATH`
 - `curl`, `tar`, `openssl` and `ssh-keygen` (OpenSSH) for the installer
 
 **1. Database.** Create a role and a database (Flyway creates and migrates the schema on startup):
@@ -334,7 +331,7 @@ credential and 2FA secret is unreadable.
 **4. Check and start:**
 
 ```sh
-sudo agern doctor     # Java, PostgreSQL login, claude/git/gh, data directory, 2FA not disabled, …
+sudo agern doctor     # Java, PostgreSQL login, git, data directory, 2FA not disabled, …
 sudo agern start      # waits until /api/health answers
 ```
 

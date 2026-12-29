@@ -40,7 +40,7 @@ All persistent state lives in PostgreSQL, including the bytes of chat attachment
 reviewers attach to their stage (§6 "Screenshots") and of project icons (§8 "Project icons"). The only things on disk are git workspaces, the
 per-user Claude home directories, the agents' copies of chat attachments (a cache of the database,
 §5) and the bytes of project files (§5 "Project files"), all under `FACTORY_DATA_DIR` — plus, with sandboxes on, the
-service user's Podman storage (images, per-run containers, per-project cache volumes; §5 "Sandboxes"). Project files are
+runner's Podman storage (images, per-run containers, per-project cache volumes; §5 "Sandboxes"). Project files are
 the one exception to "the database is the state": their metadata is in PostgreSQL, their bytes only in
 `$FACTORY_DATA_DIR/project-files/<repo>/` (`blobs/<sha256>` one file per distinct content, `current/<name>` the live
 view, `runs/<runId>/<name>` a run's snapshot, `uploads/<id>.part` uploads in flight), so the two are backed up
@@ -93,9 +93,9 @@ together.
 | `FACTORY_PROJECT_FILES_MAX_PROJECT_MB` | `5120` | All files of one project together, open uploads included (1–1048576, at least the per-file limit) |
 | `FACTORY_PROJECT_FILES_MAX_TOTAL_MB` | `20480` | All projects' files on the server together, open uploads included (1–1048576, at least the per-project limit) |
 | `FACTORY_SANDBOX` | `off` | `off` or `podman`: per-run build/test sandboxes in rootless Podman (§5 "Sandboxes"). `off`: runs behave as before and the builder gets no sandbox tools; definitions can still be approved. `fake` (development and end-to-end tests only, accepted only with `FACTORY_DEV_FAKE_GITHUB`): an in-memory runtime that only pretends to run commands |
-| `FACTORY_SANDBOX_PODMAN` | `podman` | The podman binary |
+| `FACTORY_SANDBOX_PODMAN` | `podman` | The podman binary. This and the next two are for a development server with host agents; an installation's runner ignores them |
 | `FACTORY_SANDBOX_PODMAN_URL` | unset | When set, every call is `podman --url <url> …` (podman-remote against a `podman system service`, e.g. `unix:///run/…/podman.sock`) |
-| `FACTORY_SANDBOX_CGROUP_PARENT` | unset | When set, every container gets `--cgroup-parent <path>` (an absolute cgroup path, not a `.slice`). Needed by rootless Podman with the `cgroupfs` manager — the packaged `agern-sandbox.service` (§9) — which creates no cgroup, and so applies no limits, for a container without one; `agern sandbox enable` sets it to `<unit cgroup>/containers` |
+| `FACTORY_SANDBOX_CGROUP_PARENT` | unset | When set, every container gets `--cgroup-parent <path>` (an absolute cgroup path, not a `.slice`). Needed by rootless Podman with the `cgroupfs` manager, which creates no cgroup, and so applies no limits, for a container without one |
 | `FACTORY_SANDBOX_REGISTRIES` | `docker.io,ghcr.io,quay.io,mcr.microsoft.com` | Registries sandbox and service images may come from (comma list of hosts, `host:port` allowed); images must name one |
 | `FACTORY_SANDBOX_MAX_CPUS` | `2` | Upper limit, and default, of CPUs per container |
 | `FACTORY_SANDBOX_MAX_MEMORY` | `4g` | Upper limit, and default, of memory per container (`k`/`m`/`g`, binary; at least `64m`); swap is not added on top |
@@ -522,10 +522,11 @@ member whose fetch failed falls back to a detached worktree of its clone at `ori
   member repositories are separate git repositories in sub-directories. Issues live in the workspace repository." The
   task prompts of a workspace run carry the workspace block (§6 "Workspace runs").
 
-**Known limitation (v1).** All agents run under the server's OS user with permissions bypassed.
-The factory must run on a dedicated machine or VM. Per-user OS accounts or containers are the
-planned hardening and are why `AgentLauncher` is an interface. Sandboxes (below) do not change this:
-the agent process still runs on the host.
+**Where agents run.** Every agent process runs in a container of its own, at the runner (§9 "Isolation"). `AgentLauncher`
+is the interface: `RunnerLauncher` in every installation, `LocalProcessLauncher` for development behind
+`FACTORY_DEV_HOST_AGENTS`. Repository-provided Claude settings and hooks are not loaded (`--setting-sources user`, and the
+home is empty at the start of a conversation); since that also leaves out the repository's `CLAUDE.md`, the system prompt
+tells the agent to read it.
 
 ### Claude usage
 
@@ -564,22 +565,21 @@ instruction is dropped.
 A project can describe a container in which its builds and tests run: its own toolchain, sidecar
 services such as a database, resource limits and a clean environment, without an admin installing
 anything on the host, and test on more than one image (*platforms*). This is issue #25's "model (a)":
-**the agent process keeps running on the host as before** and gets MCP tools that run commands inside
+the agent process runs in a container of its own (§9 "Isolation") and gets MCP tools that run commands inside
 its run's sandbox. The spec-writer plans the sandbox's use (a *Verification* section in the spec), the
 builder runs commands in it, and the `ux` and `ui-design` reviewers get a separate, read-only *review
 sandbox* in which they start the app (below). Project authors: [SANDBOXES.md](SANDBOXES.md).
 
-**What a sandbox is not (yet).** It is *not* a security boundary against the agent. The agent runs
-with permissions bypassed as the same OS user that owns the rootless containers, so it can reach
-everything that user can (including `podman` itself, the other runs' worktrees and the data
-directory). Containing the agent itself — running `claude` inside the sandbox — is a later release.
-What the server does guarantee is that the *definition* cannot widen the container's boundary: the
-server alone chooses mounts, user mapping, capabilities and network (below), and a definition is
-only used after an admin approved its exact content.
+**What contains what.** The agent is contained by its own container, not by the sandbox: the sandbox is the project's
+toolchain. An agent reaches it only through the MCP tools; it has no Podman and no socket. The *definition* cannot widen
+the sandbox's boundary: the runner alone chooses mounts, user mapping, capabilities and network (below), and a definition
+is only used after an admin approved its exact content. Sandboxes keep the distribution's default seccomp profile and
+Podman's default capabilities, since setup scripts install packages; agents get neither.
 
 **Runtime.** Rootless Podman driven through its CLI (`FACTORY_SANDBOX=podman`), never rootful,
-never Docker. With `FACTORY_SANDBOX_PODMAN_URL` every call is `podman --url <url> …` so a packaged
-setup points the server at the `agern-sandbox` unit's `podman system service` socket (§9 "Sandboxes"). Every
+never Docker. In an installation the runner does it (`RunnerSandboxRuntime` sends names, `Runner` calls `PodmanRuntime`;
+§9 "Isolation"); only a development server with host agents calls Podman itself. The command lines below show what is
+run, with names where the runner fills in its own paths. Every
 sub-command and option below exists in Podman 4.3 (Debian 12), the oldest supported version. The runtime is an interface
 (`SandboxRuntime`); tests use an in-memory fake.
 
@@ -686,13 +686,13 @@ grant; tool arguments never choose it. A build-scoped call can only address the 
 review-scoped call only its review sandbox, and a plan-scoped `exec` or `wait` is refused. Command handles are looked
 up only in the sandbox of the token's scope and run, so a reviewer can never wait for (or reach) a builder's command,
 nor an agent another run's. This is what the tools guarantee: no reviewer *tool call* reaches the builder's
-read-write container. It is not a boundary against an agent process on the host (see above). A sandbox for the `code`
+read-write container. A sandbox for the `code`
 reviewer, the approver or follow-up reviews is possible later.
 
 **Lifecycle.** One sandbox per run, created lazily by the builder's first `factory_sandbox_exec` and
 shared by all builder rounds of the run. Creation, in order: a private network `agern-run-<runId>`; one
 container per service, `agern-run-<runId>-<service>`, with the service name as its network alias; one
-named volume per cache, `agern-cache-<repo>-<first 12 hex of SHA-256(path)>` (kept across runs, per
+named volume per cache, `agern-cache-<repo>-<first 12 hex of SHA-256(path)>` (at the runner: kept for one work tree, so a run starts with empty caches, §9 "Isolation"; otherwise kept across runs, per
 project); the sandbox container `agern-run-<runId>`; the services' readiness checks (below); with `user`,
 the account is prepared (below); then the `setup` script (`sh -lc`, as root, time limit as for commands) —
 unless the container starts from a *prepared image* (below), which skips setup, and right after a setup
@@ -1008,7 +1008,7 @@ service name only from that run's containers (and not published on the host). Ou
 Podman's default (needed for package registries); access to the host's LAN is not restricted in this
 step. Nothing of the owner's credentials is passed into a container — no GitHub token, no Claude
 credential, no git configuration — and git does not work inside the sandbox (the worktree's `.git` points
-outside the mount): agents commit on the host as before. Builds that need private package registries are
+outside the mount): agents commit in their own container. Builds that need private package registries are
 out of scope for this step.
 
 **Project files** (§5 "Project files"). Every command container of a run — the sandbox, each platform container and
@@ -1282,9 +1282,9 @@ update rounds, sync runs), the reviewers and the advisor's run context add one l
 files: read-only at `<dir>` (`/project-files` in the sandbox), also in `$AGERN_PROJECT_FILES`; never copy them into the
 repository: <name> (<size>, sha256 <first 12 hex>), …", at most 50 files named.
 
-**Read-only is advisory on the host.** Agents run as the server's OS user (§5 "Known limitation (v1)"), which owns the
-files; the 0444 and 0555 modes keep honest tools from writing, not an agent that wants to. Only the sandbox's read-only
-bind mount is enforced. The push guard (§6) is what keeps a project file out of GitHub.
+**Read-only.** At the runner the files are copies in a store of its own, mounted read-only into the containers of agents and
+sandboxes that may see them; a changed current view is brought up to date in place. On a development host the 0444 and
+0555 modes only keep honest tools from writing.
 
 **Clean-up.** Nothing deletes project files implicitly: not a deleted or renamed repository, not losing access to it.
 Managers delete single files; admins delete all files of a repository (`DELETE /api/admin/project-files/{repo}`, the
@@ -2998,7 +2998,7 @@ other roles do not get the tool.
   inside the container, read `.agern-run/review/<role>/<file>` on the host and attach it with
   `factory_attach_screenshot { path: ".agern-run/review/<role>/<file>" }` — the flow and checks below are unchanged — and
   need not stop the app: the sandbox is removed when the round ends. When it is busy or cannot be created they review
-  on the host as before.
+  without one.
 - **Per-reviewer directories:** the four reviewers run in parallel in the same working directory, and the tool reads
   the file at attach time, so two UI reviewers saving the same file name (`after.png`) could attach each other's image
   (#167). Each UI reviewer therefore has its own screenshot directory `.agern-run/screenshots/<role>/` (git-ignored
@@ -3006,8 +3006,8 @@ other roles do not get the tool.
   (`Screenshots.prepareDir`, through `SafeFiles`, so never through a symlink; touching only that role's directory; on
   failure it logs a warning and the stage runs anyway), plus its review sandbox output directory
   `.agern-run/review/<role>/`. The tool accepts files only from these two directories of the caller's own role (the
-  role comes from the grant's stage). This prevents accidents; it is no security boundary between reviewers, which run
-  as the same OS user.
+  role comes from the grant's stage). At the
+  runner each reviewer works in a copy of the run of its own, so another reviewer's directory does not exist for it.
 - **Preview recipe:** a project can describe how to start its UI for review in `.agern/preview.md` (free text:
   command, port, how to log in, useful pages). Agern's own is in the repository: the web frontend's mock mode
   (`cd web && npm ci && npm run dev:mock -- --host 127.0.0.1 --port <free port> --strictPort`) runs against simulated
@@ -5500,7 +5500,7 @@ repository. A generated repository's content arrives shortly after GitHub answer
 **Where it runs.** To begin with Agern runs on one machine on a local network, reached by browser
 at `FACTORY_PUBLIC_URL` (plain HTTP on the LAN is supported: the session cookie is marked `Secure`
 only when that URL is `https`). The server binds `FACTORY_HOST` (default `0.0.0.0`). Agents reach
-the MCP endpoint over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
+the MCP endpoint through a socket of its own ("Isolation" below); agents of a development host over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
 is one specific non-loopback address the server additionally listens on `127.0.0.1:<port>` (logged
 at startup) rather than refusing to start. WebSocket and mutating requests are
 rejected when their `Origin` does not match `FACTORY_PUBLIC_URL`.
@@ -5515,7 +5515,7 @@ on `/run/agern-runner/runner.sock`, created by `agern-runner.socket` as `agern:a
 (`SO_PEERCRED`). One connection carries one operation: a request frame, a reply frame, and for operations with streams,
 stdin/stdout/stderr/exit frames (`Protocol.kt`, version 1). Requests are strictly decoded (an unknown field is an error)
 and name things: a work tree (`<owner>/<repo>/main`, `…/runs/<uuid>`, `…/reviews/<uuid>`, `…/exports/<uuid>`,
-`scratch/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
+`~scratch/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
 builds every command line itself (`PodmanArgs.kt`). It never connects to the server. The protocol needs a byte stream and
 nothing else, so the runner can later live on another machine.
 
@@ -5550,118 +5550,64 @@ to start with it when it runs from an installed package.
 *Disk.* Rootless overlay storage has no quotas. The runner measures work trees while agents run and stops the container
 of one that exceeds its limit, and starts nothing when free space is low. That is a watchdog, not a hard limit.
 
-**Sandboxes.** Builds and tests can run in per-run rootless Podman containers (§5 "Sandboxes";
-`FACTORY_SANDBOX`, off by default). The containers belong to the service user; Agern and its
-PostgreSQL stay native. In this release a sandbox provides a toolchain, sidecars, limits and a clean
-environment — it is not a boundary between the agent and the host (see the security boundary below).
+*Firewall and seccomp.* Before each agent or sandbox the runner checks that the nftables rule is in place, by connecting to
+a port of its own, and refuses to start anything when that works. Agent and tool containers run with the distribution's
+seccomp profile minus everything that makes namespaces or mounts (`Seccomp.kt`): a nested user namespace would hand a
+process capabilities the container has dropped. Chromium's own sandbox needs those calls, so the image starts it without.
 
-*A second unit, not a weaker first one.* Rootless Podman sets up a container's user namespace with
-`newuidmap`/`newgidmap`, which get the right to map the user's subordinate ids from file capabilities;
-under `agern.service`'s `NoNewPrivileges` and empty `CapabilityBoundingSet` they cannot work. Instead of
-relaxing the unit every agent runs in, the package ships `agern-sandbox.socket` + `agern-sandbox.service`
-(disabled until `agern sandbox enable`): `podman system service --time=0`, socket-activated, `User=agern`,
-with only what rootless Podman needs — no `NoNewPrivileges`, systemd's default bounding set (no
-capability is *added*; the unit runs unprivileged), its own `RuntimeDirectory` (`/run/agern-sandbox` as
-`XDG_RUNTIME_DIR`, since the user has no login session and no lingering), root-owned Podman configuration
-(`CONTAINERS_CONF`, `CONTAINERS_STORAGE_CONF` in `/usr/share/agern/podman`: `cgroupfs` manager, `netavark`,
-`crun`, storage in `/var/lib/agern/containers`) and `Delegate=yes`. The unit hides `/run/systemd` (an
-empty tmpfs; the journal socket and systemd-resolved's directory, where `/etc/resolv.conf` points on
-Ubuntu, are bound back in): netavark starts a network's DNS server, aardvark-dns,
-through `systemd-run --user --scope` whenever `/run/systemd/system` exists, which fails without a user
-session bus — and then containers cannot reach each other by name. Hidden, netavark starts it directly as
-a child of the unit (found on the first real-Podman CI run; netavark 1.4 and 1.14 behave the same). Before Podman starts, the unit's one root step
-(`ExecStartPre=+`) creates an empty `/var/lib/cni`: Podman 4.3 (Debian 12) bind-mounts an empty directory over
-it in its rootless network namespace — or, when it is missing, over the nearest existing parent, `/var/lib`,
-which hides the network definitions under `/var/lib/agern/containers` so that every container on a network
-fails with "network not found" (found on a Debian 12 VM; harmless where the directory already exists).
-*Rootless networking: slirp4netns on every version.* Podman 5 (Debian 13) defaults to pasta for the rootless
-network namespace. Debian 13's AppArmor profile for pasta allows it to write only under `/run/user/<uid>` and
-`/tmp`, and has no `local/` include, so pasta cannot create its PID file in `/run/agern-sandbox` and every
-container on a run network fails ("setting up Pasta … Permission denied", audit `profile="pasta"
-operation="mknod"`). The options were: (a) move the runtime directory to `/run/user/<uid>` — but that directory
-belongs to logind, which mounts a fresh tmpfs over it when anybody opens a session as `agern` (`su -`, `runuser
--l`) and removes it when that session ends, under the running sandboxes; (b) extend the profile — impossible
-without editing a distribution file, since it has no `local/` include, and an edit would be overwritten by
-package upgrades; (c) use slirp4netns, whose AppArmor profile is `flags=(unconfined)` and which confines itself
-(Podman starts it with `--enable-sandbox --enable-seccomp`). (c) is chosen: one key in Agern's own
-`containers.conf` (`default_rootless_network_cmd = "slirp4netns"`), no host file outside the package changed,
-and the same helper on every supported release. Podman 4.3 does not know the key and ignores it (logged at debug
-level only) and 4.3 and 4.9 already default to slirp4netns, so Debian 12 and Ubuntu 24.04 behave exactly as
-before. The cost is throughput: slirp4netns is a user-space TCP/IP stack, slower than pasta, which matters only
-for large downloads during builds. `agern sandbox selftest` and `agern doctor` print the kernel's
-`apparmor="DENIED"` lines for the agern user's processes, so a profile that refuses a path again is named. The server keeps every restriction and
-reaches Podman as a podman-remote client: `FACTORY_SANDBOX_PODMAN_URL=unix:///run/agern-podman/podman.sock`,
-a socket `agern:agern 0600`, so no other user can drive it. `agern.service` is ordered after the socket.
+*Project files* reach the containers from a store at the runner: the server sends each file once, by its SHA-256, and names
+the set an agent or sandbox may see. *Caches* of a sandbox belong to one work tree. Shared between runs they would carry
+files from one run's agent into another's build.
 
-*Limits.* Without a systemd user session Podman uses the `cgroupfs` manager in the unit's delegated cgroup.
-`/usr/lib/agern/sandbox-service` (the unit's `ExecStart`) moves itself into the leaf `<unit cgroup>/service`
-and enables `cpu`, `memory`, `pids` (and `io`) for the children, then execs Podman; the server passes
-`--cgroup-parent <unit cgroup>/containers` (`FACTORY_SANDBOX_CGROUP_PARENT`), so each container gets its own
-cgroup with its limits. Without an explicit parent rootless `cgroupfs` creates no cgroup and crun silently
-drops the limits (crun 1.8 on Debian 12 always; newer crun falls back to a sibling of its own cgroup), which
-is why the option exists. All sandboxes live below the unit: stopping it stops them, `systemctl edit
-agern-sandbox` can cap them together (`MemoryMax=`, `CPUQuota=`), and `OOMScoreAdjust=500`, `CPUWeight=50`,
-`IOWeight=50` make the kernel sacrifice and throttle sandboxes before the server and PostgreSQL.
+*Git.* The server's git commands run where the repository is, with hooks and `fsmonitor` off. Before a push the remote's
+address is set again from what the server knows. The rest of the repository's configuration is still the agent's, and
+what git prints there is untrusted; a repository of the server's own is a later step, like removing the GitHub token from
+the agent's environment, filtering private networks and keeping the Claude credential out of the container.
 
-*Enabling* (`agern sandbox enable`, root): checks the packages (`podman` ≥ 4.3, `uidmap`, `netavark`,
-`aardvark-dns`, `crun`, `slirp4netns` — never installed by Agern;
-the missing ones are named in one `apt install` line and nothing is changed), cgroups v2 and systemd;
-gives `agern` a subordinate uid and gid range of 65536 with `usermod --add-subuids/--add-subgids` (the first
-`100000 + k·65536` block that overlaps no range in `/etc/subuid`/`/etc/subgid` and no uid/gid the name
-service lists; an existing range is kept); creates the storage directory *as `agern`* (root never writes
-inside the data directory); enables the socket; runs a self-test as `agern` through the socket (pull an
-image from an allowed registry, a private network with a sidecar reached by name, a sandbox with the
-server's options and a bind-mounted directory under the data directory, limits read back from the
-container's cgroup, a 200 MB allocation in a 64 MB container killed, all removed afterwards); only then
-writes `FACTORY_SANDBOX=podman`, `FACTORY_SANDBOX_PODMAN_URL` and `FACTORY_SANDBOX_CGROUP_PARENT` into
-`agern.env` (as data, like `setup-db`), enables `agern-sandbox-prune.timer` and restarts the server if it
-is idle (otherwise it says to restart later). A failed self-test leaves `agern.env` unchanged and the units
-off. `disable` (refuses while busy unless `--force`) writes `FACTORY_SANDBOX=off`, removes the two other
-keys, restarts the server, removes containers and networks labelled `agern.run` (and self-test leftovers),
-and stops and disables the units; images, cache volumes and the subordinate ids are kept. `status` shows
-the setting, units, versions, sandboxes, cache volumes and `podman system df`; a user who is neither root
-nor `agern` is told what cannot be read. `agern doctor` (sandboxes on) checks packages and version,
-subordinate ids, cgroups v2, the URL, socket enabled and listening, that `agern` gets an answer, the unit's
-cgroup owned by `agern` with `cpu memory pids` in `cgroup.subtree_control`, the cgroup parent, the prune
-timer, the storage directory (`agern`, `0700`) and free disk space (warn < 10 GB, fail < 2 GB); with
-sandboxes off it prints one line.
+*The unit* (`agern-runner.service`). Rootless Podman sets up user namespaces with `newuidmap`/`newgidmap`, which cannot
+work under `NoNewPrivileges` or an empty capability bounding set; the unit therefore has neither, adds no capability and
+runs unprivileged. `agern.service` has both, and more, since it starts nothing but git. Without a systemd user session
+Podman uses the `cgroupfs` manager: `runner-start` moves the runner into the leaf `<unit>/service`, enables `cpu`,
+`memory` and `pids` for the children, and every container is created below `<unit>/containers`; without an explicit
+parent rootless `cgroupfs` silently drops the limits. Stopping the unit stops every container. The unit hides
+`/run/systemd` (netavark would start aardvark-dns through a user session that does not exist) and creates an empty
+`/var/lib/cni` (Podman 4.3 would otherwise hide `/var/lib` in its network namespace). `containers.conf` chooses slirp4netns
+on every version: Debian 13's AppArmor profile confines Podman 5's default, pasta, to directories the runner does not
+use. `OOMScoreAdjust` and the weights make the kernel sacrifice agents and sandboxes before the server and PostgreSQL.
 
-*Disk.* `agern-sandbox-prune.timer` (daily, as `agern`, not root) runs `agern sandbox prune`: images no
-container uses whose build time is older than `AGERN_SANDBOX_PRUNE_HOURS` (default 168; Podman records no
-"last used", so an old base image is removed once idle and pulled again on the next run), dangling images,
-unused volumes of that age that are not per-project caches (label `agern.cache`), and self-test leftovers.
-Prepared images (label `agern.prepared`, §5 "Prepared images") no container uses are removed once they were created more
-than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` × 24 hours ago (`image prune --all --filter label=agern.prepared --filter
-until=<h>h`, no negated filters, which Podman 4.3 may lack); the general age rule applies to them as to every image,
-so the shorter of the two ages wins. `prune --prepared` removes every unused prepared image; `--caches` and `--all`
-include it, since a setup script may have filled a cache that is then gone. `agern sandbox status` counts them in
-`podman system df`; the admin page lists them with their sizes. Cache volumes are removed only by `prune --caches`/`--all`. Containers are removed with `--volumes`, so an
-image's anonymous volumes (e.g. PostgreSQL's data) go with the run.
+*Subordinate ids.* `runner-setup` (postinst) gives `agern-runner` 67108864 ids: 1024 slots of 65536, the first free block
+from 2000000000 on that overlaps no range in `/etc/subuid`/`/etc/subgid` and no uid or gid the name service lists.
 
-*Packaging.* The Podman stack is in `Suggests:` (`podman (>= 4.3), uidmap, netavark, aardvark-dns, crun,
-slirp4netns`), not `Recommends:`, so an install without sandboxes gets no container runtime.
-Versions checked with `apt-cache` in the distribution images: Debian 12 Podman 4.3.1 (crun 1.8.1, netavark/
-aardvark-dns 1.4.0, slirp4netns 1.2.0), Ubuntu 24.04 Podman 4.9.3 (crun 1.14.1, netavark 1.4.0), Debian 13
-Podman 5.4.2 (crun 1.21, netavark 1.14.0, slirp4netns 1.2.1). An upgrade only reloads systemd: it never disables
-sandboxes, never restarts the sandbox service (that would stop the sandboxes of runs in progress) and never
-touches `/etc/subuid`; `postinst` re-enables the socket and timer when `agern.env` has
-`FACTORY_SANDBOX=podman` (e.g. after `remove` and reinstall). `prerm remove` stops and disables the sandbox
-units; `postrm purge` says so and removes `/var/lib/agern/containers` (`rm -rf --one-file-system`, which
-never follows a symlink; the files belong to subordinate ids only root can delete), and `userdel` drops the
-subordinate ranges.
+*The agent image* (`packaging/agent-image/Containerfile`): Debian by digest; Node, `git`, `gh`, Python, ripgrep and
+Chromium from the distribution, Claude Code and Codex in fixed versions. `agern agent-image build` builds it as
+`agern-runner` and unpacks it into a directory that all agent containers share read-only (`--rootfs`), which avoids a copy
+per id range. The package builds it after an installation or an upgrade with another Containerfile
+(`agern-agent-image.service`); running agents keep the old one. Projects do not extend this image: what a project needs for
+its builds is in its sandbox (§5 "Sandboxes"), where an admin approves it and which the runner starts, so nothing a project
+controls runs with the server's rights.
 
-*Verified* by `packaging/deb/sandbox-host-test.sh`, which CI runs on a GitHub-hosted Ubuntu 24.04 VM (job
-`sandbox`): enable and self-test, doctor, the server under the hardened unit removing a leftover sandbox
-through the socket, the `PodmanIntegrationTest` (real rootless Podman: sidecar DNS, bind mount ownership,
-host paths invisible, not privileged, cache reuse, exec, timeout and restart, memory limit enforced, labels,
-removal, and a command that runs for `AGERN_PODMAN_IT_LONG_SECONDS`, default 300 s, returning its output and exit code) run as `agern` *inside* `agern.service`, upgrade, prune, disable and purge. Debian 12 and 13 run the
-same script on a VM by hand. In CI the in-service Gradle runs `--offline`, from a Gradle home seeded from the
-runner's cached one, so a Maven Central outage or rate limit cannot fail the job.
+**Sandboxes.** Builds and tests can run in per-run containers (§5 "Sandboxes"; `FACTORY_SANDBOX`, off by default), started by
+the same runner. A sandbox shares the id range of the work tree it mounts, and nothing else of the agent.
+`agern sandbox enable` runs a self-test through the runner's socket as `agern` (pull, private network with a service reached
+by name, limits read back from the cgroup, the shared work tree, a process over the memory limit killed) and only then sets
+`FACTORY_SANDBOX=podman`, enables `agern-runner-prune.timer` and restarts the server if it is idle. `disable` refuses while
+busy unless `--force`, removes sandbox containers and leaves the runner on. The timer runs `agern sandbox prune`: images no
+container uses that were built more than `AGERN_SANDBOX_PRUNE_HOURS` (default 168) ago, and prepared images (§5) older than
+`FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS`; `--prepared` and `--all` remove those regardless of age.
+
+*Upgrade from a version without the runner.* `postinst` creates the user, removes the sandbox units and takes the
+subordinate ids of `agern` away. Work trees are not moved: `agern`'s old `workspaces` and `containers` directories are left
+where they are, unused, for the administrator to delete.
+
+*Verified* by `packaging/deb/runner-host-test.sh`, which CI runs on a GitHub-hosted Ubuntu 24.04 VM (job `sandbox`) and which
+is run by hand on Debian VMs. It includes `isolation-test.sh` (a hostile program in place of `claude`, whose every attempt
+must fail in the container and succeed outside) and `isolation-e2e.sh` (chat, a run with a fix round, reviewers and
+sandboxes with the fake CLI). `isolation-git.sh` runs the server's git code against a real remote on a second machine.
 
 **CI.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`: the frontend
 (typecheck, lint, build), the server (`./gradlew build`, embedded PostgreSQL), the web end-to-end suite,
 shellcheck of the packaging scripts, the migration check (§6 "Database migrations"), the Debian package
-and its smoke tests, and the sandbox host test (above). The end-to-end job (`Web (e2e)`) runs the
+and its smoke tests, and the runner host test (above). The end-to-end job (`Web (e2e)`) runs the
 Playwright suite in `web/e2e` exactly as locally: `web/e2e/server.mjs` builds the server and the frontend
 and starts Agern in fake mode (fake GitHub, Claude CLI and sandboxes) with a fresh database in a
 `postgres:16` service container, reached through `E2E_PG_CONTAINER_CMD` (a `psql` prefix on the runner)
@@ -5848,7 +5794,7 @@ state and the rules; one lock serialises the events and the decisions that depen
 - *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
   timer) starts `agern-upgrade.service` within seconds. The file is only a signal: root never opens it, so its contents, or a symbolic link in its place, change nothing. With
   another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
-  The `agern` user (every agent) can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
+  The `agern` user can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
   `TriggerLimitBurst=3` (systemd 250+; the server asks once per pause). Past the limit systemd puts the path unit
   into `failed` (result `trigger-limit-hit`) and it stops watching; every `agern auto-upgrade run` (the timer's
   too) starts it again (`reset-failed` + `start`), so it is off for at most one timer interval. The service's own
@@ -5880,8 +5826,9 @@ state and the rules; one lock serialises the events and the decisions that depen
 - Two releases building at the same time each see the other's run, so neither pauses; the upgrade then waits for an
   idle moment as before.
 
-**Security boundary.** Agents run as `agern` with permissions bypassed, so the `agern` user is
-treated as hostile towards root: it has no sudo rules (the package adds none; `agern doctor`
+**Security boundary.** Agents run with permissions bypassed in containers of `agern-runner` ("Isolation" above), which can
+read neither the server's secrets nor each other's files. Behind that, the `agern` user is
+treated as hostile towards root as well: it has no sudo rules (the package adds none; `agern doctor`
 fails on `sudo`/`wheel`/`admin` membership and warns about root-equivalent groups such as
 `docker`); the service cannot gain privileges (above); only root installs packages, and only the
 package of a release signed with a trusted key, or a file the admin passes with `--allow-unsigned` — an agent can build a
@@ -5893,25 +5840,19 @@ in root-only `/var/cache/agern`, and root never runs a program found via the age
 (`agern doctor` only looks those up). The signature is made offline, so a compromised GitHub
 release, repository token or CI run cannot get anything installed by itself; the activity answer is advisory (it decides when, never what).
 The upgrade protocol keeps it that way: `/api/internal/upgrade` is host-local and unauthenticated like the activity
-endpoint, so agents on the host can call it, and everything it carries is advisory and validated (a strict version
+endpoint, so other programs on the host can call it (agents cannot), and everything it carries is advisory and validated (a strict version
 pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A faked event can delay or pause work on
 this host, never choose what is installed: root still installs only a checksum-verified release package of the
 configured channel, and the JSON the service sends is built only from checked values. Root never reads the trigger
 file or anything else the server writes; `agern-upgrade.path` lets the `agern` user cause an extra run of the same
 check the timer runs, and nothing else, at most 3 times in 10 minutes (beyond that the path unit stops until the next
 timer run re-arms it; the timer keeps working).
-Sandboxes do not move this boundary: their containers are rootless and owned by `agern`, never
-privileged and never given more than Podman's default rootless capabilities, so they grant nothing
-the `agern` user does not already have — and, since agents run on the host as that user, they also
-take nothing away from it (containing the agent is a later step). The one thing the sandbox unit
-adds is that a process running as `agern` there may use `newuidmap`/`newgidmap` on the range root
-assigned to `agern`: ids that belong to no account (the allocation checks), so mapping them gives
-access to nothing but the containers' own files. An agent can reach the socket and the Podman API
-(it is the same user), and could run its own rootless containers — exactly what `agern` could do
-with `podman` installed and no sandbox unit; no rootful Podman, no `docker` group, no privileged
-helper and no sudo rule exist. Root never runs anything the agent can write on this path: the
-units, `sandbox-service` and the Podman configuration are root-owned package files, `agern sandbox`
-talks to Podman as `agern` (`runuser`), and `agern.env` is parsed as data.
+`agern-runner` may use `newuidmap`/`newgidmap` on the range root assigned to it: ids that belong to no account (the
+allocation checks). No rootful Podman, no `docker` group, no privileged helper and no sudo rule exist. Root never runs
+anything an agent, or either user, can write: units, `runner-*` and the Podman configuration are root-owned package files,
+`agern sandbox` and `agern agent-image` talk to Podman as `agern-runner`, and `agern.env` is parsed as data. A process that
+escapes its container is `agern-runner`'s subordinate id, or at worst that user: it could then read all work trees and the
+credentials of running agents, but not the server's database, master key or configuration.
 
 ## 10. Frontend
 
