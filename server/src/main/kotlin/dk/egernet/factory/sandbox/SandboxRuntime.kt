@@ -33,6 +33,8 @@ data class ContainerSpec(
      * exists only locally). No other value: never `always`.
      */
     val pull: String = PULL_MISSING,
+    /** The runner's `--uidmap`/`--gidmap` options (instead of [keepIdUid]); see [dk.egernet.factory.runner.PodmanArgs]. */
+    val idMapArgs: List<String> = emptyList(),
 ) {
     init {
         require(pull == PULL_MISSING || pull == PULL_NEVER) { "pull must be '$PULL_MISSING' or '$PULL_NEVER'" }
