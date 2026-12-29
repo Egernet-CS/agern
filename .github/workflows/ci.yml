@@ -197,6 +197,11 @@ jobs:
       # The manual's TeX image script against a fake docker (no Docker, no network).
       - name: TeX image script (tests)
         run: scripts/manual-tex-image-test.sh
+      # Signing, 'agern upgrade', automatic upgrades, rollback and install.sh with throwaway keys, against
+      # fake apt, dpkg and systemd (no root, no network).
+      - name: Signed releases (tests)
+        timeout-minutes: 10
+        run: scripts/signed-release-test.sh
 
   migrations:
     name: Database migrations (versions)
@@ -444,7 +449,8 @@ jobs:
         run: scripts/manual-tex-image.sh --push
 
   publish-main:
-    name: Publish the rolling main pre-release
+    name: Publish the rolling main pre-release (unsigned, for testing)
+    # Never installed by 'agern upgrade' or automatic upgrades: those take signed releases only.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [web, e2e, server, packaging, migrations, deb, deb-smoke, sandbox, manual]
     runs-on: ubuntu-latest
@@ -482,11 +488,11 @@ jobs:
           (cd dist && sha256sum "$deb" > SHA256SUMS)
           git tag -f main-latest "$GITHUB_SHA"
           git push -f origin refs/tags/main-latest
-          notes="Rolling build of main (${GITHUB_SHA}), version ${VERSION}. Replaced on every push to main; for 'agern upgrade --channel main' and 'agern auto-upgrade on --channel main'. Not a release."
+          notes="Rolling build of main (${GITHUB_SHA}), version ${VERSION}. UNSIGNED, for testing only: replaced on every push to main, reviewed and signed by nobody, never installed by 'agern upgrade' or automatic upgrades. Not a release."
           if gh release view main-latest >/dev/null 2>&1; then
-            gh release edit main-latest --prerelease --latest=false --title "Agern main (rolling)" --notes "$notes"
+            gh release edit main-latest --prerelease --latest=false --title "Agern main (rolling, UNSIGNED test build)" --notes "$notes"
           else
-            gh release create main-latest --verify-tag --prerelease --latest=false --title "Agern main (rolling)" --notes "$notes"
+            gh release create main-latest --verify-tag --prerelease --latest=false --title "Agern main (rolling, UNSIGNED test build)" --notes "$notes"
           fi
           # New package first, then the checksums that point at it, then drop the old packages.
           gh release upload main-latest "dist/$deb" --clobber
@@ -494,7 +500,7 @@ jobs:
           gh release view main-latest --json assets --jq '.assets[].name' |
             { grep -E '^agern_.*_all\.deb$' || true; } | { grep -vxF "$deb" || true; } |
             while read -r old; do gh release delete-asset main-latest "$old" --yes; done
-          # The manual (not in SHA256SUMS: 'agern upgrade' and install.sh parse that file), then drop older ones.
+          # The manual (not in SHA256SUMS: older versions of 'agern upgrade' parse that file), then drop older ones.
           gh release upload main-latest "manual/$pdf" --clobber
           gh release view main-latest --json assets --jq '.assets[].name' |
             { grep -E '^agern-manual-.*\.pdf$' || true; } | { grep -vxF "$pdf" || true; } |

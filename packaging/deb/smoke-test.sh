@@ -6,10 +6,12 @@
 #       /src/build/release/agern_<version>_all.deb [--server]
 #
 # Checks: apt resolves the dependencies; files, permissions and the 'agern' user; 'agern version'
-# and 'agern doctor'; the configuration survives upgrades; 'agern upgrade --file', upgrades from
-# a release directory (stable and main channel, checksum verification, refusal on mismatch);
-# 'agern rollback'; dpkg ordering of main builds; remove and purge. Higher versions are made by
-# repacking the given package with another version number.
+# and 'agern doctor'; the configuration survives upgrades; unsigned packages and releases are refused;
+# 'agern upgrade --file --allow-unsigned', upgrades from a release directory signed with a throwaway
+# key (refusal on a changed package); 'agern rollback'; dpkg ordering of main builds; remove and
+# purge. Higher versions are made by repacking the given package with another version number and the
+# throwaway key as its trusted release key. The many ways a release can be wrong are in
+# scripts/signed-release-test.sh; this is the real dpkg and apt.
 #
 # Sandboxes: only what the package scripts do without systemd and Podman — files, 'agern sandbox
 # enable' without Podman (exact install hint, nothing changed), the subordinate id allocation
@@ -76,6 +78,7 @@ repack() { # repack SEMVER OUT — the package under test with another version n
     dpkg-deb -R "$WORK/a.deb" "$d"
     sed -i "s/^Version: .*/Version: $(semver_to_deb "$v")/" "$d/DEBIAN/control"
     printf '%s\n' "$v" >"$d/usr/share/agern/VERSION"
+    printf 'agern-release namespaces="agern-release-manifest" %s\n' "$(cat "$WORK/key.pub")" >"$d/usr/share/agern/release-signers"
     if [ -f "$d/DEBIAN/md5sums" ]; then
         (cd "$d" && find usr -type f | LC_ALL=C sort | xargs md5sum) >"$d/DEBIAN/md5sums"
     fi
@@ -83,15 +86,19 @@ repack() { # repack SEMVER OUT — the package under test with another version n
     rm -rf "$d"
 }
 
-# A release directory with GitHub's layout, served over file://.
+# A release directory with GitHub's layout, served over file://, signed with the throwaway key (made
+# below, once ssh-keygen is installed as a dependency of the package).
 REL="$WORK/releases"
 publish() { # publish DIR SEMVER [corrupt]
     local dir="$REL/$1" v=$2 f="agern_$2_all.deb"
     rm -rf "$dir"
     mkdir -p "$dir"
     repack "$v" "$dir/$f"
-    (cd "$dir" && sha256sum "$f" >SHA256SUMS)
-    if [ "${3:-}" = corrupt ]; then printf '%064d  %s\n' 0 "$f" >"$dir/SHA256SUMS"; fi
+    printf 'format=1\nproduct=agern\nversion=%s\nchannel=stable\n%s\ncommit=%040d\nfile=%s %s %s\n' "$v" "$BUILD_LINE" 0 \
+        "$(sha256sum "$dir/$f" | cut -d' ' -f1)" "$(stat -c %s "$dir/$f")" "$f" >"$dir/MANIFEST"
+    ssh-keygen -q -Y sign -f "$WORK/key" -n agern-release-manifest "$dir/MANIFEST" 2>/dev/null
+    # Same size, other contents: apt must never see it.
+    if [ "${3:-}" = corrupt ]; then printf 'X' | dd of="$dir/$f" bs=1 seek=1000 conv=notrunc 2>/dev/null; fi
 }
 export AGERN_RELEASE_BASE_URL="file://$REL"
 
@@ -136,11 +143,16 @@ check "java is installed" command -v java
 java -version 2>&1 | head -n 1
 check "git is installed" command -v git
 check "curl is installed" command -v curl
+check "ssh-keygen is installed" command -v ssh-keygen
+ssh-keygen -q -t ed25519 -N '' -C smoke-test -f "$WORK/key"
+BUILD_LINE=$(grep '^date=' /usr/share/agern/BUILD)
 check "postgresql (Recommends) is installed" dpkg-query -W postgresql
 
 section "files, permissions, user"
 eq "/usr/bin/agern" "root:root 755" "$(stat_of /usr/bin/agern)"
 eq "/usr/share/agern/agern.jar" "root:root 644" "$(stat_of /usr/share/agern/agern.jar)"
+eq "/usr/share/agern/release-signers" "root:root 644" "$(stat_of /usr/share/agern/release-signers)"
+eq "/usr/share/agern" "root:root 755" "$(stat_of /usr/share/agern)"
 check "agern.service at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern.service
 check "agern-upgrade.timer at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.timer
 check "agern-upgrade.path at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.path
@@ -271,91 +283,95 @@ printf '%s' "$doc" | grep -q 'ok    FACTORY_SANDBOX_PODMAN_URL=unix:///run/agern
 printf '%s' "$doc" | grep -q 'FAIL  systemd is not running: the sandbox service cannot run here' && pass "doctor: no systemd for the sandbox service" || fail "doctor: sandbox without systemd"
 printf '%s' "$doc" | grep -Eq '(ok|warn|FAIL) .*(GB|MB) free for images and caches' && pass "doctor: free disk space" || fail "doctor: free disk space"
 
-section "configuration survives an upgrade (agern upgrade --file)"
+section "configuration survives an upgrade (agern upgrade --file --allow-unsigned)"
 sed -i 's/^FACTORY_GITHUB_ORG=$/FACTORY_GITHUB_ORG=smoke-test-org/' /etc/agern/agern.env
 printf '# local edit by the smoke test\n' >>/etc/agern/agern.env
 SUM_BEFORE=$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)
-B_SEMVER=${A_SEMVER%%[-+]*}
-B_SEMVER="${B_SEMVER%.*}.$((${B_SEMVER##*.} + 1))"
+bump() { local v=${1%%[-+]*}; printf '%s.%s\n' "${v%.*}" "$((${v##*.} + 1))"; }
+none_kept() { test ! -e "/var/cache/agern/$1.deb"; }
+kept_ver() { dpkg-deb -f "/var/cache/agern/$1.deb" Version 2>/dev/null || echo none; }
+# Only a version that answers /api/health is kept for a rollback. The server runs further down (--server);
+# here a small responder answers with the installed version.
+cat >"$WORK/health.pl" <<'EOF'
+use IO::Socket::INET;
+my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 8080, Listen => 5, ReuseAddr => 1) or die;
+while (my $c = $s->accept) {
+    while (my $l = <$c>) { last if $l =~ /^\r?$/ }
+    open my $f, '<', '/usr/share/agern/VERSION'; my $v = <$f> // ''; close $f; chomp $v;
+    my $b = "{\"status\":\"ok\",\"version\":\"$v\"}";
+    print $c "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: " . length($b) . "\r\n\r\n$b"; close $c;
+}
+EOF
+perl "$WORK/health.pl" &
+HEALTH_PID=$!
+sleep 1
+B_SEMVER=$(bump "$A_SEMVER")
 repack "$B_SEMVER" "$WORK/b.deb"
-# Installed with apt, so there is no cached copy of the installed version, and its release is not
-# downloadable (as for a main build in CI): the upgrade rebuilds a copy from the installed files.
+refused() { # refused "description" "message" command... — fails with the message, and the package stays as it is
+    local d=$1 m=$2 before rc=0
+    shift 2
+    before=$(dpkg-query -W -f='${Version}' agern)
+    "$@" >"$WORK/refused.log" 2>&1 </dev/null || rc=$?
+    if [ "$rc" != 0 ] && grep -q -e "$m" "$WORK/refused.log" && [ "$(dpkg-query -W -f='${Version}' agern)" = "$before" ]; then pass "$d"
+    else fail "$d (exit $rc)"; cat "$WORK/refused.log"; fi
+}
 check "installed files match the package (dpkg --verify)" test -z "$(dpkg --verify agern 2>&1 | grep -v -E '^missing +/usr/share/doc/')"
-if agern upgrade --file "$WORK/b.deb" >"$WORK/up1.log" 2>&1; then pass "agern upgrade --file b.deb"; else fail "agern upgrade --file b.deb"; cat "$WORK/up1.log"; fi
-grep -q 'rebuilt from the installed files' "$WORK/up1.log" && pass "a copy of the installed version was rebuilt for rollback" || { fail "rebuilt copy"; cat "$WORK/up1.log"; }
+publish latest/download "$B_SEMVER"
+refused "a release signed by an unknown key is refused" "no trusted release key\|not signed by a trusted release key" agern upgrade
+refused "the timer's run refuses it too" "no trusted release key\|not signed by a trusted release key" agern auto-upgrade run
+refused "a package without a signature is refused" "has no signature" agern upgrade --file "$WORK/b.deb"
+if agern upgrade --file "$WORK/b.deb" --allow-unsigned >"$WORK/up1.log" 2>&1; then pass "agern upgrade --file b.deb --allow-unsigned"; else fail "agern upgrade --file b.deb --allow-unsigned"; cat "$WORK/up1.log"; fi
+grep -q 'INSTALLING AN UNSIGNED PACKAGE' "$WORK/up1.log" && pass "with a loud warning" || { fail "unsigned warning"; cat "$WORK/up1.log"; }
 eq "now $B_SEMVER" "$(semver_to_deb "$B_SEMVER")" "$(dpkg-query -W -f='${Version}' agern)"
 eq "env file unchanged" "$SUM_BEFORE" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
 eq "env file permissions kept" "root:agern 640" "$(stat_of /etc/agern/agern.env)"
-eq "previous.deb is $A_DEB" "$A_DEB" "$(dpkg-deb -f /var/cache/agern/previous.deb Version 2>/dev/null || echo none)"
-eq "current.deb is the new version" "$(semver_to_deb "$B_SEMVER")" "$(dpkg-deb -f /var/cache/agern/current.deb Version 2>/dev/null || echo none)"
-out=$(agern upgrade --file "$WORK/b.deb" 2>&1) && printf '%s' "$out" | grep -q 'already installed' && pass "same version again: nothing to do" || fail "same version again"
-set +e
-agern upgrade --file "$WORK/a.deb" >"$WORK/down.log" 2>&1
-rc=$?
-set -e
-[ "$rc" != 0 ] && grep -q 'older than the installed' "$WORK/down.log" && pass "downgrade without --force refused" || fail "downgrade without --force refused"
-check "a file that is not an agern package is refused" bash -c '! agern upgrade --file /usr/share/agern/VERSION'
+check "no unsigned package is kept" none_kept current
+out=$(agern upgrade --file "$WORK/b.deb" --allow-unsigned 2>&1) && printf '%s' "$out" | grep -q 'already installed' && pass "same version again: nothing to do" || fail "same version again"
+refused "downgrade without --force refused" 'older than the installed' agern upgrade --file "$WORK/a.deb" --allow-unsigned
+refused "a file that is not an agern package is refused" 'is not an Agern package' agern upgrade --file /usr/share/agern/VERSION --allow-unsigned
+refused "rollback without a kept package says how to go back" 'nothing to roll back to.*--version X.Y.Z --force' agern rollback
+
+section "upgrade from a signed release"
+C_SEMVER=$(bump "$B_SEMVER")
+publish latest/download "$C_SEMVER" corrupt
+refused "a changed package is refused" 'does not match the signed manifest' agern upgrade
+publish latest/download "$C_SEMVER"
+rm "$REL/latest/download/MANIFEST.sig"
+refused "a release without a signature is refused" 'download failed' agern upgrade
+refused "the main channel is refused" 'not signed and are for testing only' agern upgrade --channel main
+publish latest/download "$C_SEMVER"
+if agern upgrade >"$WORK/up2.log" 2>&1; then pass "agern upgrade"; else fail "agern upgrade"; cat "$WORK/up2.log"; fi
+eq "now $C_SEMVER" "$(semver_to_deb "$C_SEMVER")" "$(dpkg-query -W -f='${Version}' agern)"
+eq "current.deb is $C_SEMVER" "$C_SEMVER" "$(kept_ver current)"
+out=$(agern upgrade 2>&1) && printf '%s' "$out" | grep -q 'already installed' && pass "again: already installed" || fail "again: already installed"
 
 section "rollback"
-if agern rollback >"$WORK/rb.log" 2>&1; then pass "agern rollback"; else fail "agern rollback"; cat "$WORK/rb.log"; fi
-eq "rolled back to $A_DEB" "$A_DEB" "$(dpkg-query -W -f='${Version}' agern)"
-eq "previous.deb is now $B_SEMVER" "$(semver_to_deb "$B_SEMVER")" "$(dpkg-deb -f /var/cache/agern/previous.deb Version 2>/dev/null || echo none)"
-eq "env file unchanged after rollback" "$SUM_BEFORE" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
-check "the rebuilt package reinstalled the original files (dpkg --verify)" test -z "$(dpkg --verify agern 2>&1 | grep -v -E '^missing +/usr/share/doc/')"
-eq "VERSION after rollback" "$A_SEMVER" "$(cat /usr/share/agern/VERSION)"
-check "agern works after rollback" agern version
-agern version
-
-section "upgrade from a release (stable channel, checksum)"
-C_SEMVER="${B_SEMVER%.*}.$((${B_SEMVER##*.} + 1))"
-publish latest/download "$C_SEMVER" corrupt
-set +e
-agern upgrade >"$WORK/bad.log" 2>&1
-rc=$?
-set -e
-[ "$rc" != 0 ] && grep -q 'checksum mismatch' "$WORK/bad.log" && pass "checksum mismatch refused" || { fail "checksum mismatch refused"; cat "$WORK/bad.log"; }
-eq "nothing changed after the mismatch" "$A_DEB" "$(dpkg-query -W -f='${Version}' agern)"
-publish latest/download "$C_SEMVER"
-if agern upgrade >"$WORK/up2.log" 2>&1; then pass "agern upgrade (stable)"; else fail "agern upgrade (stable)"; cat "$WORK/up2.log"; fi
-eq "now $C_SEMVER" "$(semver_to_deb "$C_SEMVER")" "$(dpkg-query -W -f='${Version}' agern)"
-out=$(agern upgrade 2>&1) && printf '%s' "$out" | grep -q 'already installed' && pass "stable again: already installed" || fail "stable again"
-
-section "main channel (and keeping a copy by downloading the installed release again)"
-NEXT=${C_SEMVER%.*}.$((${C_SEMVER##*.} + 1))
-M1="$NEXT-main.20261119101500.g1a2b3c4"
-publish download/main-latest "$M1"
-rm -f /var/cache/agern/current.deb
+D_SEMVER=$(bump "$C_SEMVER")
+publish latest/download "$D_SEMVER"
 publish "download/v$C_SEMVER" "$C_SEMVER"
-if agern upgrade --channel main >"$WORK/up3.log" 2>&1; then pass "agern upgrade --channel main"; else fail "agern upgrade --channel main"; cat "$WORK/up3.log"; fi
+rm -f /var/cache/agern/current.deb*
+if agern upgrade >"$WORK/up3.log" 2>&1; then pass "agern upgrade to $D_SEMVER"; else fail "agern upgrade to $D_SEMVER"; cat "$WORK/up3.log"; fi
 grep -q 'downloaded and verified' "$WORK/up3.log" && pass "the installed release was downloaded again for rollback" || { fail "download copy"; cat "$WORK/up3.log"; }
-eq "previous.deb is $C_SEMVER" "$(semver_to_deb "$C_SEMVER")" "$(dpkg-deb -f /var/cache/agern/previous.deb Version 2>/dev/null || echo none)"
-eq "now the main build" "$(semver_to_deb "$M1")" "$(dpkg-query -W -f='${Version}' agern)"
-eq "VERSION file" "$M1" "$(cat /usr/share/agern/VERSION)"
-set +e
-out=$(agern upgrade 2>&1)
-rc=$?
-set -e
-[ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'older than the installed' && pass "stable $C_SEMVER is older than the main build: refused" || fail "stable older than main refused ($out)"
-# No copy can be kept: not cached, not downloadable (main-latest moved on) and an installed file
-# was changed. The upgrade says so, and rollback refuses with a way out.
-rm -f /var/cache/agern/current.deb
-rm -rf "$REL/download/main-latest"
-echo '# changed' >>/usr/share/agern/env.example
-publish latest/download "$NEXT"
-if agern upgrade >"$WORK/up4.log" 2>&1; then pass "release $NEXT replaces the main build"; else fail "release replaces main build"; cat "$WORK/up4.log"; fi
-grep -q 'differ from the package' "$WORK/up4.log" && pass "changed installed files are not packed up" || fail "changed files detected"
-grep -q "no copy of the installed version $M1 could be kept" "$WORK/up4.log" && pass "upgrade says no rollback copy could be kept" || { fail "no-copy warning"; cat "$WORK/up4.log"; }
-check "no previous.deb" test ! -e /var/cache/agern/previous.deb
-set +e
-agern rollback >"$WORK/rb2.log" 2>&1
-rc=$?
-set -e
-[ "$rc" != 0 ] && grep -q 'nothing to roll back to.*--version X.Y.Z --force' "$WORK/rb2.log" && pass "rollback fails with a helpful message" || { fail "rollback without a copy"; cat "$WORK/rb2.log"; }
-check "the upgrade replaced the changed file (dpkg --verify)" test -z "$(dpkg --verify agern 2>&1 | grep -v -E '^missing +/usr/share/doc/')"
-eq "now $NEXT" "$NEXT" "$(dpkg-query -W -f='${Version}' agern)"
+eq "previous.deb is $C_SEMVER" "$C_SEMVER" "$(kept_ver previous)"
+cp /var/cache/agern/previous.deb "$WORK/previous.deb"
+printf 'X' | dd of=/var/cache/agern/previous.deb bs=1 seek=1000 conv=notrunc 2>/dev/null
+refused "a changed kept package is refused" 'does not match the signed manifest' agern rollback
+cp "$WORK/previous.deb" /var/cache/agern/previous.deb
+if agern rollback >"$WORK/rb.log" 2>&1; then pass "agern rollback"; else fail "agern rollback"; cat "$WORK/rb.log"; fi
+eq "rolled back to $C_SEMVER" "$C_SEMVER" "$(dpkg-query -W -f='${Version}' agern)"
+eq "env file unchanged after rollback" "$SUM_BEFORE" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
+check "the package reinstalled its files (dpkg --verify)" test -z "$(dpkg --verify agern 2>&1 | grep -v -E '^missing +/usr/share/doc/')"
+eq "VERSION after rollback" "$C_SEMVER" "$(cat /usr/share/agern/VERSION)"
+agern version || fail "agern works after rollback"
+out=$(agern auto-upgrade run 2>&1) || true
+printf '%s' "$out" | grep -q 'was rolled back earlier' && pass "the timer does not bring $D_SEMVER back" || fail "auto-upgrade after rollback ($out)"
+eq "still $C_SEMVER" "$C_SEMVER" "$(dpkg-query -W -f='${Version}' agern)"
+if agern upgrade >"$WORK/up4.log" 2>&1; then pass "agern upgrade by hand installs $D_SEMVER again"; else fail "upgrade after rollback"; cat "$WORK/up4.log"; fi
 eq "env file unchanged after all upgrades" "$SUM_BEFORE" "$(sha256sum /etc/agern/agern.env | cut -d' ' -f1)"
 eq "master key unchanged" "$KEY_BEFORE" "$(grep '^FACTORY_MASTER_KEY=' /etc/agern/agern.env)"
-LAST=$NEXT
+LAST=$D_SEMVER
+kill "$HEALTH_PID" 2>/dev/null || true
+wait "$HEALTH_PID" 2>/dev/null || true
 
 section "sandboxes: settings kept by the upgrades, then 'agern sandbox disable'"
 check "FACTORY_SANDBOX=podman kept" grep -qx 'FACTORY_SANDBOX=podman' /etc/agern/agern.env

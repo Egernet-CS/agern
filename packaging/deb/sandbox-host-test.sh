@@ -274,12 +274,16 @@ fi
 
 section "automatic upgrades: agern-upgrade.path, started by the agern user, rate limited"
 # The runs started here must not replace the package under test: agern-upgrade.service gets a local
-# release directory (runtime drop-in) whose SHA256SUMS lists the installed version, so every run finds
-# nothing newer. It stays in place until the purge (the later upgrade is newer than what it lists).
+# release directory (runtime drop-in) with an old release, signed with a throwaway key that this test
+# trusts on this machine, so every run finds nothing newer. It stays in place until the purge.
 INST_SEMVER=$(cat /usr/share/agern/VERSION)
 REL="$WORK/releases"
 mkdir -p "$REL/latest/download"
-printf '%s  agern_%s_all.deb\n' "$(sha256sum "$WORK/a.deb" | cut -d' ' -f1)" "$INST_SEMVER" >"$REL/latest/download/SHA256SUMS"
+ssh-keygen -q -t ed25519 -N '' -C host-test -f "$WORK/key"
+printf 'agern-release namespaces="agern-release-manifest" %s\n' "$(cat "$WORK/key.pub")" >"$WORK/release-signers"
+install -m 0644 -o root -g root "$WORK/release-signers" /usr/share/agern/release-signers
+printf 'format=1\nproduct=agern\nversion=0.0.1\nchannel=stable\ndate=2020-01-01T00:00:00Z\ncommit=%040d\nfile=%064d 1 agern_0.0.1_all.deb\n' 0 0 >"$REL/latest/download/MANIFEST"
+ssh-keygen -q -Y sign -f "$WORK/key" -n agern-release-manifest "$REL/latest/download/MANIFEST"
 mkdir -p /run/systemd/system/agern-upgrade.service.d
 printf '[Service]\nEnvironment=AGERN_RELEASE_BASE_URL=file://%s\n' "$REL" >/run/systemd/system/agern-upgrade.service.d/zz-host-test.conf
 systemctl daemon-reload
@@ -373,6 +377,7 @@ rm -rf "$WORK/repack"
 dpkg-deb -R "$WORK/a.deb" "$WORK/repack"
 sed -i "s/^Version: .*/Version: $B_SEMVER/" "$WORK/repack/DEBIAN/control"
 printf '%s\n' "$B_SEMVER" >"$WORK/repack/usr/share/agern/VERSION"
+cp "$WORK/release-signers" "$WORK/repack/usr/share/agern/release-signers"
 command -v python3 >/dev/null 2>&1 || apt-get install -y -q python3 >/dev/null
 python3 -I - "$WORK/repack/usr/share/agern/agern.jar" "$B_SEMVER" <<'PY'
 import sys, zipfile, shutil
@@ -389,7 +394,7 @@ PY
 dpkg-deb --build --root-owner-group -Zxz "$WORK/repack" "$WORK/b.deb" >/dev/null
 SRV_PID=$(systemctl show -p MainPID --value agern.service)
 T0=$(date +%s)
-if agern upgrade --file "$WORK/b.deb" >"$WORK/upgrade.log" 2>&1; then pass "agern upgrade --file (to $B_SEMVER)"; else fail "agern upgrade"; fi
+if agern upgrade --file "$WORK/b.deb" --allow-unsigned >"$WORK/upgrade.log" 2>&1; then pass "agern upgrade --file --allow-unsigned (to $B_SEMVER)"; else fail "agern upgrade"; fi
 grep -v -E '^\(Reading database|^$' "$WORK/upgrade.log" || true
 eq "now $B_SEMVER" "$B_SEMVER" "$(dpkg-query -W -f='${Version}' agern)"
 echo "--- agern.service around the upgrade:"
