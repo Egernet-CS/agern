@@ -71,6 +71,7 @@ class DeployManager(
     private val chatDir: (UserRecord, String) -> Path,
     /** The admins, who can approve definitions and manage keys (shown to everyone on the status). */
     private val approvers: () -> List<OwnerDto> = { emptyList() },
+    private val trees: dk.egernet.factory.git.WorkTrees = dk.egernet.factory.git.HostWorkTrees(cfg.agentPath),
 ) {
     private val log = LoggerFactory.getLogger(DeployManager::class.java)
     private val dc get() = cfg.deploy
@@ -346,7 +347,7 @@ class DeployManager(
         local as LocalFile
         val op = withContext(Dispatchers.IO) { prepare(owner, repo, name) }
         if (op !is Op) return SandboxAnswer(true, op as String)
-        val upload = DeployUpload(local.real.fileName.toString(), local.size, local.mode) { Files.newInputStream(local.real, LinkOption.NOFOLLOW_LINKS) }
+        val upload = DeployUpload(local.real.fileName.toString(), local.size, local.mode) { trees.open(local.real) }
         return run(owner, repo, sessionId, op, "copy", "copy ${local.display} → $dest", { put("path", local.display); put("dest", dest) }) { t ->
             val started = System.nanoTime()
             val bytes = t.copy(DeployEndpoint(op.target), op.identity, upload, dest, dc.execTimeoutMs)
@@ -371,28 +372,26 @@ class DeployManager(
     private fun localFile(owner: UserRecord, repo: String, given: String): Any {
         if (given.isBlank()) return "path is required"
         val outside = "path must be a file inside your working directory"
-        val root = runCatching { chatDir(owner, repo).toRealPath() }.getOrElse { return "Your working directory does not exist yet" }
+        val root = if (trees.isolated) chatDir(owner, repo).also { if (!trees.isDirectory(it)) return "Your working directory does not exist yet" }
+        else runCatching { chatDir(owner, repo).toRealPath() }.getOrElse { return "Your working directory does not exist yet" }
         val candidate = try {
             Paths.get(given).let { if (it.isAbsolute) it else root.resolve(it) }
         } catch (e: InvalidPathException) {
             return outside
         }
-        val real = try {
-            candidate.toRealPath()
-        } catch (e: NoSuchFileException) {
-            return "No such file: ${given.take(200)}"
-        } catch (e: Exception) {
+        val file = try {
+            trees.resolve(root, candidate) ?: return "No such file: ${given.take(200)}"
+        } catch (e: dk.egernet.factory.git.OutsideTreeException) {
             return outside
         }
-        if (!real.startsWith(root)) return outside
-        if (Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) return "${given.take(200)} is a directory; pack it into an archive first (e.g. tar czf app.tar.gz dir/) and copy that"
-        if (!Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) return outside
+        val real = file.real
+        if (file.isDirectory) return "${given.take(200)} is a directory; pack it into an archive first (e.g. tar czf app.tar.gz dir/) and copy that"
+        if (!file.isFile) return outside
         val name = real.fileName.toString()
         if (name.any { it.isISOControl() }) return "The file's name contains control characters; rename it first"
-        val size = Files.size(real)
+        val size = file.size
         if (size > dc.maxCopyBytes) return "The file is larger than ${Attachments.humanSize(dc.maxCopyBytes)} (FACTORY_DEPLOY_MAX_COPY_MB)"
-        val mode = runCatching { Files.getPosixFilePermissions(real, LinkOption.NOFOLLOW_LINKS) }.getOrNull()?.let(::modeOf) ?: 0b110_100_100
-        return LocalFile(real, root.relativize(real).toString(), size, mode)
+        return LocalFile(real, root.relativize(real).toString(), size, file.mode)
     }
 
     private class Outcome(val answer: SandboxAnswer, val ok: Boolean, val text: String, val logOutcome: String, val payload: JsonObject)

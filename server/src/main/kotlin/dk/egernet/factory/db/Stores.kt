@@ -284,6 +284,10 @@ class SessionStore(private val db: Db) {
 
     fun clearClaudeSessionId(id: UUID) =
         db.update("UPDATE agent_sessions SET claude_session_id = NULL, updated_at = now() WHERE id = ?", id)
+    /** The session that started the Claude conversation [claudeSessionId] as a [kind]; null when there is none. */
+    fun firstOfConversation(claudeSessionId: String, kind: String): UUID? =
+        db.query("SELECT id FROM agent_sessions WHERE claude_session_id = ? AND kind = ? ORDER BY created_at LIMIT 1", claudeSessionId, kind) { it.getObject("id", UUID::class.java) }.firstOrNull()
+
 
     fun setUsage(id: UUID, cost: Double?, turns: Int?) =
         db.update("UPDATE agent_sessions SET cost_usd = ?, num_turns = ?, updated_at = now() WHERE id = ?", cost, turns, id)

@@ -338,7 +338,7 @@ class ImageService(
         val worktree = run?.let { workspaces.runDir(owner.username, it.repo, it.id) }
         if (worktree != null) {
             try {
-                withContext(Dispatchers.IO) { runImagesDir(worktree) }
+                withContext(Dispatchers.IO) { if (!workspaces.trees.isolated) runImagesDir(worktree) }
             } catch (e: UnsafeDirectoryException) {
                 throw toolError(UNSAFE_RUN_DIR_TOOL)
             }
@@ -490,6 +490,16 @@ class ImageService(
 
     // ------------------------------------------------------------ files for the agents
 
+    /** Set when agents run at the runner: the copies chats read are there. */
+    var runnerFiles: dk.egernet.factory.runner.RunnerFiles? = null
+
+    private fun writeRunImage(worktree: Path, name: String, bytes: ByteArray) {
+        val trees = workspaces.trees
+        if (!trees.isolated) return SafeFiles.write(runImagesDir(worktree).resolve(name), bytes)
+        trees.write(worktree.resolve(RUN_DIR).resolve(".gitignore"), "*\n".toByteArray())
+        trees.write(worktree.resolve(RUN_DIR).resolve("images").resolve(name), bytes)
+    }
+
     fun chatDir(sessionId: UUID): Path = cfg.dataDir.resolve("generated-images").resolve(sessionId.toString())
 
     private fun fileName(m: ImageMeta) = "${m.id.toString().take(8)}-${slug(m.purpose)}.${Screenshots.extension(m.mediaType)}"
@@ -497,8 +507,10 @@ class ImageService(
     /** Writes the agent's copy and returns the tool's `path`: relative to the worktree in a run, absolute in a chat. Blocking. */
     private fun writeFile(m: ImageMeta, bytes: ByteArray, worktree: Path?): String {
         return if (worktree != null) {
-            SafeFiles.write(runImagesDir(worktree).resolve(fileName(m)), bytes)
+            writeRunImage(worktree, fileName(m), bytes)
             "$RUN_DIR/images/${fileName(m)}"
+        } else if (runnerFiles != null) {
+            runnerFiles!!.drop("images", m.sessionId, fileName(m), bytes).toString()
         } else {
             val parent = cfg.dataDir.resolve("generated-images")
             Files.createDirectories(parent)
@@ -594,8 +606,8 @@ class ImageService(
         val claimed = store.claimForRun(run.repo, run.issueNumber, run.id)
         if (claimed.isEmpty()) return emptyList()
         // The selection is claimed already; a failed run unlocks it again.
-        val dir = try {
-            runImagesDir(worktree)
+        try {
+            if (!workspaces.trees.isolated) runImagesDir(worktree)
         } catch (e: UnsafeDirectoryException) {
             throw IllegalStateException(UNSAFE_RUN_DIR_RUN)
         }
@@ -603,7 +615,7 @@ class ImageService(
             val bytes = store.data(m.id) ?: return@mapIndexedNotNull null
             val name = "prepared-%02d-%s.%s".format(i + 1, slug(m.name ?: m.purpose), Screenshots.extension(m.mediaType))
             try {
-                SafeFiles.write(dir.resolve(name), bytes)
+                writeRunImage(worktree, name, bytes)
             } catch (e: UnsafeDirectoryException) {
                 throw IllegalStateException(UNSAFE_RUN_DIR_RUN)
             }
@@ -615,6 +627,6 @@ class ImageService(
     fun removeSession(sessionId: UUID) {
         newTurn(sessionId)
         store.deleteUnselectedOfSession(sessionId)
-        runCatching { SafeFiles.deleteTree(chatDir(sessionId)) }
+        runCatching { runnerFiles?.removeDrops("images", sessionId) ?: SafeFiles.deleteTree(chatDir(sessionId)) }
     }
 }

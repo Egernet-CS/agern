@@ -1369,6 +1369,8 @@ val REVIEWER_ROLES = listOf("security", "ux", "ui-design", "code")
 val SCREENSHOT_ROLES = setOf("ux", "ui-design")
 /** Pipeline roles whose running agent accepts messages from the run's owner (docs/ARCHITECTURE.md §6 "Messages"). */
 val STEERABLE_ROLES = setOf("spec-writer", "builder")
+/** Roles that judge a run and change nothing in it: each works in a copy of its own (docs/ARCHITECTURE.md §9 "Isolation"). */
+val REVIEW_ROLES = setOf("code", "security", "ux", "ui-design", "approver")
 /** The session kind of the agent a run's owner talks to while the run needs a human (not a pipeline role). */
 const val ADVISOR_KIND = "advisor"
 /** Interactive session kinds: kept alive between turns, resumed with `--resume`, stopped by the idle reaper. */

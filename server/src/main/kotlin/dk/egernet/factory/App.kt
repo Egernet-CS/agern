@@ -58,11 +58,13 @@ class Services(
     val github: GitHub,
     val git: GitOps,
     val launcher: AgentLauncher,
+    /** Set when agents run at the runner; null: on this host (development and tests). */
+    val runner: dk.egernet.factory.runner.RunnerClient? = null,
     val auth: AuthService = AuthService.fromConfig(cfg),
     val loginThrottle: dk.egernet.factory.auth.LoginThrottle = dk.egernet.factory.auth.LoginThrottle(),
     /** The container runtime for sandboxes; null (sandboxes off) unless FACTORY_SANDBOX names one. */
     val sandboxRuntime: SandboxRuntime? = when (cfg.sandbox.mode) {
-        "podman" -> PodmanRuntime(cfg.sandbox)
+        "podman" -> runner?.let { dk.egernet.factory.runner.RunnerSandboxRuntime(it, dk.egernet.factory.runner.RunnerFiles(it, cfg.dataDir)) } ?: PodmanRuntime(cfg.sandbox)
         "fake" -> dk.egernet.factory.sandbox.DevFakeSandboxRuntime()
         else -> null
     },
@@ -130,8 +132,20 @@ class Services(
     val bus = EventBus()
     val mcpRegistry = McpRegistry()
     val prompts = Prompts(cfg.githubOrg)
-    val workspaces = Workspaces(cfg, git, github)
-    val attachments = dk.egernet.factory.agent.Attachments(cfg, dk.egernet.factory.db.AttachmentStore(db))
+    private val runnerFiles = runner?.let { dk.egernet.factory.runner.RunnerFiles(it, cfg.dataDir) }?.also { f ->
+        fun later(what: String, block: () -> Unit) {
+            scope.launch(Dispatchers.IO) {
+                runCatching(block).onFailure { LoggerFactory.getLogger(Services::class.java).warn("{} at the runner failed: {}", what, it.message) }
+            }
+        }
+        projectFiles.onCurrent = { repo -> later("Updating the project files of $repo") { f.publish(projectFiles.root.resolve(repo).resolve("current")) } }
+        projectFiles.onSnapshotRemoved = { repo, id -> later("Removing project files of run $id") { f.removeSet(repo, id.toString()) } }
+    }
+    val trees: dk.egernet.factory.git.WorkTrees = runner?.let { dk.egernet.factory.runner.RunnerWorkTrees(it) } ?: dk.egernet.factory.git.HostWorkTrees(cfg.agentPath)
+    val workspaces = Workspaces(cfg, git, github, trees).also { w ->
+        runner?.let { r -> w.removeHome = { work, home -> r.call(dk.egernet.factory.runner.HomeRemove(dk.egernet.factory.runner.WorkPaths.work(work), home.toString())) } }
+    }
+    val attachments = dk.egernet.factory.agent.Attachments(cfg, dk.egernet.factory.db.AttachmentStore(db)).also { it.runnerFiles = runnerFiles }
     val preferences = dk.egernet.factory.db.PreferenceStore(db, settings)
     val usage = dk.egernet.factory.db.ClaudeUsageStore(db, clock)
     /** Time and cost of runs and releases (docs/ARCHITECTURE.md §6 "Time and cost"). */
@@ -158,12 +172,14 @@ class Services(
             { repo -> fake.fileOf(repo, dk.egernet.factory.sandbox.SANDBOX_FILE) }
         },
         projectFileNames = { repo -> projectFiles.files(repo).map { it.name.lowercase() }.toSet() },
+        trees = trees,
     )
     val deploys = dk.egernet.factory.deploy.DeployManager(
         cfg, deployTransport, dk.egernet.factory.db.DeployKeyStore(db), dk.egernet.factory.db.DeployApprovalStore(db), access, box, scope,
         publishSystem = { sessionId, payload -> agents.publish(sessionId, "system", payload) },
         chatDir = { owner, repo -> workspaces.mainDir(owner.username, repo) },
         approvers = { adminApprovers() },
+        trees = trees,
     )
     val sandboxVms = dk.egernet.factory.sandboxvm.SandboxVmManager(
         cfg, sandboxVmTransport, dk.egernet.factory.db.DeployKeyStore(db), box, dk.egernet.factory.db.SandboxVmApprovalStore(db),
@@ -186,13 +202,14 @@ class Services(
         imageProviders ?: (
             listOf(
                 dk.egernet.factory.images.OpenAiImageProvider(), dk.egernet.factory.images.GeminiImageProvider(),
-                dk.egernet.factory.images.CodexImageProvider(cfg.codexBin, cfg.agentPath, cfg.dataDir.resolve("codex")),
+                dk.egernet.factory.images.CodexImageProvider(cfg.codexBin, cfg.agentPath, cfg.dataDir.resolve("codex"),
+                    host = runner?.let { r -> { dk.egernet.factory.runner.RunnerCodexCall(r) } }),
             ) + if (cfg.fakeGithub) listOf(dk.egernet.factory.images.DevFakeImageProvider()) else emptyList()
             ),
         dk.egernet.factory.db.ImageStore(db), users, sessions, runs, access, box, workspaces,
         publishEvent = { sessionId, type, payload -> agents.publish(sessionId, type, payload) },
         clock = clock,
-    )
+    ).also { it.runnerFiles = runnerFiles }
     /** Codex device logins; null when the catalogue has no Codex provider (the login routes then answer 409). */
     val codexLogins: dk.egernet.factory.images.CodexLogins? =
         (images.provider("codex") as? dk.egernet.factory.images.CodexImageProvider)?.let {
@@ -348,8 +365,17 @@ class Services(
             } else {
                 HttpGitHub(cfg.githubApiUrl, gitHost.trimEnd('/'), health)
             }
-            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health)
-            return Services(cfg, db, github, git, LocalProcessLauncher(cfg.claudeBin, cfg.agentPath), githubHealth = health)
+            if (cfg.devHostAgents) {
+                LoggerFactory.getLogger("dk.egernet.factory").warn("!!!!!!!! FACTORY_DEV_HOST_AGENTS: agents run on this host with the server's rights. Development only. !!!!!!!!")
+                val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health)
+                return Services(cfg, db, github, git, LocalProcessLauncher(cfg.claudeBin, cfg.agentPath), githubHealth = health)
+            }
+            // No fallback: without the runner nothing an agent could touch is started or opened.
+            val runner = dk.egernet.factory.runner.RunnerClient(dk.egernet.factory.runner.UnixRunnerTransport(cfg.runnerSocket))
+            runner.problem()?.let { LoggerFactory.getLogger("dk.egernet.factory").error("Agents cannot start: {}", it) }
+            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health, trees = dk.egernet.factory.runner.RunnerWorkTrees(runner), org = cfg.githubOrg)
+            val launcher = dk.egernet.factory.runner.RunnerLauncher(runner, dk.egernet.factory.runner.RunnerFiles(runner, cfg.dataDir))
+            return Services(cfg, db, github, git, launcher, runner, githubHealth = health)
         }
     }
 }

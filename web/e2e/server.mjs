@@ -89,6 +89,8 @@ export async function startServer({ log = false } = {}) {
     FACTORY_ADMINS: 'alice',
     FACTORY_2FA: 'required',
     FACTORY_DEV_FAKE_GITHUB: 'true',
+    // The fake CLIs run as child processes of the server (docs/ARCHITECTURE.md §9 "Isolation"): development only.
+    FACTORY_DEV_HOST_AGENTS: 'true',
     FACTORY_CLAUDE_BIN: join(repo, 'server', 'src', 'test', 'resources', 'fake-claude'),
     // The fake Codex CLI: device login with the code FAKE-12345 (docs/ARCHITECTURE.md §4 "Codex login").
     FACTORY_CODEX_BIN: join(repo, 'server', 'src', 'test', 'resources', 'fake-codex'),

@@ -22,8 +22,8 @@ import kotlin.io.path.isRegularFile
  * in `users.image_key_enc` and connected through [CodexLogins], never through the API-key form.
  *
  * Security: the login is the one secret that exists in plaintext on disk, only while its `codex` process runs, in a
- * fresh `0700` directory under [baseDir] that is deleted afterwards. Codex runs as the server's OS user, like every
- * agent (the documented v1 limitation). Its environment is built from scratch — no Claude, GitHub or factory variable —
+ * fresh `0700` directory under [baseDir] that is deleted afterwards. With [host] both the login and the CLI are in a
+ * container of the call's own (docs/ARCHITECTURE.md §9 "Isolation"). Its environment is built from scratch — no Claude, GitHub or factory variable —
  * and the prompt reaches it on stdin only, never on the command line.
  */
 class CodexImageProvider(
@@ -33,6 +33,8 @@ class CodexImageProvider(
     private val timeout: Duration = Duration.ofSeconds(600),
     /** Tests only: extra environment variables for the CLI (e.g. the fake's modes). */
     private val extraEnv: Map<String, String> = emptyMap(),
+    /** Where the CLI runs: a container per call at the runner; null: this host (development and tests). */
+    private val host: (() -> CodexCall)? = null,
 ) : ImageProvider {
     private val log = LoggerFactory.getLogger(CodexImageProvider::class.java)
 
@@ -86,23 +88,26 @@ class CodexImageProvider(
     // ------------------------------------------------------------ processes (shared with CodexLogins)
 
     /** A per-call directory `baseDir/<uuid>/` with `home/` (HOME and CODEX_HOME) and `work/`, all `0700`. */
-    inner class CallDir : AutoCloseable {
+    inner class CallDir : CodexCall {
         val root: Path = run {
             Files.createDirectories(baseDir)
             Files.createDirectory(baseDir.resolve(UUID.randomUUID().toString()), DIR_MODE)
         }
         val home: Path = Files.createDirectory(root.resolve("home"), DIR_MODE)
         val work: Path = Files.createDirectory(root.resolve("work"), DIR_MODE)
+        override val workPath get() = work.toString()
+        override fun start(args: List<String>): Process = processBuilder(this, args).start()
+        override fun files(): List<ByteArray> = collect(this)
         val authFile: Path get() = home.resolve("auth.json")
 
-        fun writeAuth(secret: String) {
+        override fun writeAuth(secret: String) {
             Files.deleteIfExists(authFile)
             Files.createFile(authFile, FILE_MODE)
             Files.writeString(authFile, secret)
         }
 
         /** The current `auth.json` if it is a regular file (not a symlink) holding a usable login. */
-        fun readAuth(): String? {
+        override fun readAuth(): String? {
             if (!Files.isRegularFile(authFile, LinkOption.NOFOLLOW_LINKS)) return null
             if (Files.size(authFile) > MAX_AUTH_BYTES) return null
             val text = runCatching { Files.readString(authFile) }.getOrNull() ?: return null
@@ -113,6 +118,9 @@ class CodexImageProvider(
             runCatching { SafeFiles.deleteTree(root) }
         }
     }
+
+    /** The files of one call of the CLI, in a container or on this host. */
+    fun newCall(): CodexCall = host?.invoke() ?: CallDir()
 
     /** The binary, a bare name resolved on the agent PATH (the child's PATH, not the server's). */
     private fun binary(): String {
@@ -184,12 +192,12 @@ class CodexImageProvider(
     }
 
     private fun probe(): String? {
-        val dir = try { CallDir() } catch (e: Exception) { return UNAVAILABLE }
+        val dir = try { newCall() } catch (e: Exception) { return UNAVAILABLE }
         dir.use {
             return try {
-                val p = processBuilder(dir, listOf("--version")).start()
+                val p = dir.start(listOf("--version"))
                 val out = OutputTail(p)
-                if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                if (!p.waitFor(30, TimeUnit.SECONDS)) {
                     p.destroyForcibly(); UNAVAILABLE
                 } else {
                     out.thread.join(1000)
@@ -213,7 +221,7 @@ class CodexImageProvider(
     override fun generate(key: String, model: String, request: ImageRequest, renew: (String) -> Unit): List<ByteArray> {
         if (!usableAuth(key)) throw ImageProviderException(ImageProviderException.INVALID_CREDENTIAL)
         val dir = try {
-            CallDir()
+            newCall()
         } catch (e: Exception) {
             throw ImageProviderException(ImageProviderException.UNAVAILABLE)
         }
@@ -223,13 +231,12 @@ class CodexImageProvider(
             var timedOut = false
             try {
                 val proc = try {
-                    processBuilder(
-                        dir,
+                    dir.start(
                         listOf(
                             "exec", "--skip-git-repo-check", "--ignore-user-config", "--json", "--color", "never", "-s", "read-only",
-                            "-C", dir.work.toString(), "-c", "cli_auth_credentials_store=\"file\"", "-",
+                            "-C", dir.workPath, "-c", "cli_auth_credentials_store=\"file\"", "-",
                         ),
-                    ).start()
+                    )
                 } catch (e: Exception) {
                     throw ImageProviderException(ImageProviderException.UNAVAILABLE)
                 }
@@ -255,7 +262,7 @@ class CodexImageProvider(
                 dir.readAuth()?.let { if (it != key) renew(it) }
             }
             if (timedOut) throw ImageProviderException(ImageProviderException.TIMEOUT, timeout.seconds.toString())
-            val images = collect(dir, request.count)
+            val images = dir.files().filter { it.size <= ImageService.MAX_IMAGE_BYTES && Sniff.mediaType(it) in ImageService.STORED_TYPES }.take(request.count)
             if (images.isEmpty()) {
                 val kind = failureKind(output)
                 log.info("Codex produced no image ({})", kind)
@@ -266,7 +273,7 @@ class CodexImageProvider(
     }
 
     /** Regular files (no symlinks) under `home/generated_images/` and `work/` that are PNG, JPEG or WebP, oldest first. */
-    private fun collect(dir: CallDir, count: Int): List<ByteArray> {
+    private fun collect(dir: CallDir): List<ByteArray> {
         val found = mutableListOf<Pair<Long, Path>>()
         for (root in listOf(dir.home.resolve("generated_images"), dir.work)) {
             if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) continue
@@ -285,8 +292,17 @@ class CodexImageProvider(
             .mapNotNull { (_, f) ->
                 runCatching { Files.newInputStream(f, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(ImageService.MAX_IMAGE_BYTES.toInt() + 1) } }.getOrNull()
             }
-            .filter { it.size <= ImageService.MAX_IMAGE_BYTES && Sniff.mediaType(it) in ImageService.STORED_TYPES }
-            .take(count)
             .toList()
     }
+}
+
+/** One call of the Codex CLI: its login, its process and what it left behind. [close] removes everything. */
+interface CodexCall : AutoCloseable {
+    /** The working directory as the CLI sees it. */
+    val workPath: String
+    fun writeAuth(secret: String)
+    fun readAuth(): String?
+    fun start(args: List<String>): Process
+    /** The files the CLI created, oldest first. */
+    fun files(): List<ByteArray>
 }

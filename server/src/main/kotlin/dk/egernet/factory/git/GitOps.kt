@@ -347,6 +347,8 @@ interface GitOps {
      */
     fun newBlobs(worktree: Path, baseRef: String, home: Path): List<NewBlob> = emptyList()
 
+    /** A fresh repository at [copy] with [worktree]'s committed state, for a reviewer (only with isolated work trees). */
+    fun reviewCopy(id: AgentIdentity, worktree: Path, copy: Path, home: Path): Unit = throw GitException("Not supported")
     /** The git object id [file] would have as a blob in [worktree]'s repository (its object format), without writing it. */
     fun blobId(worktree: Path, file: Path, home: Path): String = throw GitException("Not supported")
 }
@@ -387,6 +389,10 @@ class CliGitOps(
     private val gitHost: String,
     private val localOnly: Boolean = false,
     private val health: dk.egernet.factory.github.GitHubHealth? = null,
+    /** Where the repositories are: on this host, or at the runner. Nothing here opens a work tree in another way. */
+    private val trees: WorkTrees = HostWorkTrees(path),
+    /** The GitHub organisation, to know a repository's address by its name. */
+    private val org: String? = null,
 ) : GitOps {
     private val log = LoggerFactory.getLogger(CliGitOps::class.java)
 
@@ -451,50 +457,102 @@ class CliGitOps(
         cwd: Path?, home: Path, id: AgentIdentity?, vararg args: String, timeoutSec: Long = 600, token: String? = null,
         env: Map<String, String> = emptyMap(), recorded: Boolean = true,
     ): Pair<Int, String> {
-        val pb = ProcessBuilder(listOf("git") + args).redirectErrorStream(true)
-        if (cwd != null) pb.directory(cwd.toFile())
-        pb.environment().clear()
-        pb.environment()["PATH"] = path
-        pb.environment()["HOME"] = home.toString()
-        pb.environment()["LANG"] = "en_US.UTF-8"
-        pb.environment()["GIT_TERMINAL_PROMPT"] = "0"
-        if (id != null) pb.environment().putAll(AgentCommand.gitEnvironment(id, gitHost))
+        val e = gitEnv(home, id, token) + env
+        val (code, out) = trees.git(cwd, args.toList(), e, timeoutSec = timeoutSec)
+        if (recorded) record(args, code, out)
+        if (code == null) throw GitException("git ${args.firstOrNull()} timed out" + dk.egernet.factory.github.GitHubFailure.GIT_HINT)
+        return code to out
+    }
+
+    private fun gitEnv(home: Path, id: AgentIdentity?, token: String?): Map<String, String> {
+        val e = linkedMapOf("HOME" to home.toString(), "LANG" to "en_US.UTF-8", "GIT_TERMINAL_PROMPT" to "0")
+        if (id != null) e += AgentCommand.gitEnvironment(id, gitHost)
         else {
-            pb.environment()["GIT_AUTHOR_NAME"] = "Agern"; pb.environment()["GIT_COMMITTER_NAME"] = "Agern"
-            pb.environment()["GIT_AUTHOR_EMAIL"] = "agern@agern.local"; pb.environment()["GIT_COMMITTER_EMAIL"] = "agern@agern.local"
-            pb.environment().putAll(AgentCommand.gitAuthEnvironment(token, gitHost))
+            e["GIT_AUTHOR_NAME"] = "Agern"; e["GIT_COMMITTER_NAME"] = "Agern"
+            e["GIT_AUTHOR_EMAIL"] = "agern@agern.local"; e["GIT_COMMITTER_EMAIL"] = "agern@agern.local"
+            e += AgentCommand.gitAuthEnvironment(token, gitHost)
         }
-        pb.environment().putAll(env)
-        Files.createDirectories(home)
-        val p = pb.start()
-        val out = p.inputStream.bufferedReader().readText()
-        if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            if (recorded) record(args, null, out)
-            throw GitException("git ${args.firstOrNull()} timed out" + dk.egernet.factory.github.GitHubFailure.GIT_HINT)
+        return e
+    }
+
+    /** The URL each clone was made from, as the server knows it: a clone's own config is the agent's to change. */
+    private val origins = java.util.concurrent.ConcurrentHashMap<Path, String>()
+
+    /**
+     * Adds the checkout [worktree] of [mainDir]'s repository at [start], on [branch] (detached when null): a linked
+     * worktree on this host, a repository of its own at the runner (docs/ARCHITECTURE.md §9 "Isolation").
+     */
+    private fun addTree(id: AgentIdentity, mainDir: Path, worktree: Path, branch: String?, start: String, home: Path) {
+        if (!trees.isolated) {
+            Files.createDirectories(worktree.parent)
+            val how = if (branch == null) listOf("--detach") else listOf("-B", branch)
+            git(mainDir, home, id, "worktree", "add", *how.toTypedArray(), worktree.toString(), start)
+            return
         }
-        if (recorded) record(args, p.exitValue(), out)
-        return p.exitValue() to out
+        val sha = git(mainDir, home, null, "rev-parse", "--verify", "$start^{commit}", timeoutSec = 60).trim()
+        if (!SHA_RE.matches(sha)) throw GitException("git rev-parse $start: unexpected output")
+        // HEAD of a review is on no branch: a ref makes the commit part of the copy.
+        git(mainDir, home, null, "update-ref", "refs/heads/agern-start", sha, timeoutSec = 60)
+        trees.transfer(mainDir, worktree)
+        if (!localOnly) origins[worktree] = originOf(mainDir, home)
+        git(mainDir, home, null, "update-ref", "-d", "refs/heads/agern-start", timeoutSec = 60)
+        if (!localOnly) git(worktree, home, null, "remote", "add", "origin", originOf(mainDir, home), timeoutSec = 60)
+        val how = if (branch == null) listOf("--detach") else listOf("-B", branch)
+        git(worktree, home, null, "checkout", "-q", "-f", *how.toTypedArray(), sha, "--")
+        git(worktree, home, null, "branch", "-q", "-D", "agern-start", timeoutSec = 60)
+    }
+
+    private fun originOf(dir: Path, home: Path): String = origins.getOrPut(dir) {
+        // Not cloned since the server started. The path names the repository, except for a workspace's member in a run:
+        // for that one the config is asked, and believed only within the organisation.
+        val at = dk.egernet.factory.runner.WorkPaths.split(dir).let { (work, rest) -> work.split('/')[1].takeIf { rest.isEmpty() } }
+        val own = gitHost.trimEnd('/') + "/" + (org?.let { "$it/" } ?: "")
+        if (at != null && org != null) return@getOrPut "$own$at.git"
+        val url = git(dir, home, null, "remote", "get-url", "origin", timeoutSec = 60).trim()
+        if (!url.startsWith(own) || ".." in url) throw GitException("The clone's origin is not on GitHub any more")
+        url
+    }
+
+    /** A fresh repository at [copy] with the committed state of [worktree], checked out as it is there. */
+    override fun reviewCopy(id: AgentIdentity, worktree: Path, copy: Path, home: Path) {
+        val head = head(worktree, home)
+        if (!SHA_RE.matches(head)) throw GitException("git rev-parse HEAD: unexpected output")
+        val branch = gitStatus(worktree, home, null, "symbolic-ref", "--quiet", "--short", "HEAD", timeoutSec = 60).let { (c, o) -> o.trim().takeIf { c == 0 && it.isNotEmpty() && !it.startsWith("-") } }
+        trees.transfer(worktree, copy)
+        if (!localOnly) git(copy, home, null, "remote", "add", "origin", originOf(worktree, home), timeoutSec = 60)
+        val how = if (branch == null) listOf("--detach") else listOf("-B", branch)
+        git(copy, home, null, "checkout", "-q", "-f", *how.toTypedArray(), head, "--")
+        updateSubmodules(id, copy, home)?.let { log.warn("Submodules of the review copy could not be fetched: {}", it.take(300)) }
     }
 
     override fun ensureClone(id: AgentIdentity, cloneUrl: String, dir: Path, home: Path, branch: String?) {
-        if (Files.exists(dir.resolve(".git"))) {
+        origins[dir] = cloneUrl
+        if (trees.exists(dir.resolve(".git"))) {
+            // The agent can change its clone's config; the server's own fetches and pushes go where it says.
+            if (trees.isolated && !localOnly) gitStatus(dir, home, null, "config", "--replace-all", "remote.origin.url", cloneUrl, timeoutSec = 60)
             if (!localOnly) runCatching { git(dir, home, id, "fetch", "--prune", "origin") }
                 .onFailure { log.warn("git fetch failed in {}: {}", dir, it.message) }
             return
         }
         require(branch == null || (branch.isNotBlank() && !branch.startsWith("-"))) { "Invalid branch name" }
-        Files.createDirectories(dir.parent)
+        if (!trees.isolated) Files.createDirectories(dir.parent)
         if (localOnly) {
-            Files.createDirectories(dir)
+            trees.mkdirs(dir)
             git(dir, home, id, "init", "-q", "-b", branch ?: "main")
-            Files.writeString(dir.resolve("README.md"), "# ${dir.parent.fileName}\n\nLocal fake repository (FACTORY_DEV_FAKE_GITHUB).\n")
+            trees.write(dir.resolve("README.md"), "# ${dir.parent.fileName}\n\nLocal fake repository (FACTORY_DEV_FAKE_GITHUB).\n".toByteArray())
             git(dir, home, id, "add", "README.md")
             git(dir, home, id, "commit", "-q", "-m", "Initial commit")
         } else {
             val args = listOf("clone", "-q") + (if (branch != null) listOf("--branch", branch) else emptyList()) +
-                listOf("--", cloneUrl, dir.fileName.toString())
-            git(dir.parent, home, id, *args.toTypedArray())
+                listOf("--", cloneUrl, if (trees.isolated) "." else dir.fileName.toString())
+            // At the runner the tree is a container's mount: it exists before the clone fills it.
+            if (trees.isolated) trees.mkdirs(dir)
+            try {
+                git(if (trees.isolated) dir else dir.parent, home, id, *args.toTypedArray())
+            } catch (e: GitException) {
+                if (trees.isolated) trees.list(dir).forEach { trees.delete(dir.resolve(it)) }
+                throw e
+            }
             updateSubmodules(id, dir, home)?.let { log.warn("Submodules of {} could not be fetched: {}", dir, it) }
         }
     }
@@ -509,14 +567,13 @@ class CliGitOps(
             git(mainDir, home, id, "fetch", "origin", "+refs/heads/$baseBranch:refs/remotes/origin/$baseBranch")
         }
         val base = baseRef(baseBranch)
-        Files.createDirectories(worktree.parent)
-        git(mainDir, home, id, "worktree", "add", "--detach", worktree.toString(), base)
+        addTree(id, mainDir, worktree, null, base, home)
         return base
     }
 
     override fun updateSubmodules(id: AgentIdentity?, dir: Path, home: Path, only: List<String>, skip: List<String>): String? {
         // Fake GitHub: local repositories have no remotes to fetch submodules from.
-        if (localOnly || !Files.isRegularFile(dir.resolve(".gitmodules"))) return null
+        if (localOnly || !trees.isRegularFile(dir.resolve(".gitmodules"))) return null
         return try {
             require((only + skip).none { it.isBlank() || it.startsWith("-") || it.startsWith(":") }) { "Invalid submodule path" }
             // A skipped submodule is turned off for this command only (`submodule.<name>.update=none`).
@@ -557,8 +614,7 @@ class CliGitOps(
         }
         val start = if (startFrom == null) base else branchRef(id, mainDir, startFrom, home)
             ?: throw GitException("Branch $startFrom was found neither locally nor on the remote")
-        Files.createDirectories(worktree.parent)
-        git(mainDir, home, id, "worktree", "add", "-B", branch, worktree.toString(), start)
+        addTree(id, mainDir, worktree, branch, start, home)
         return base
     }
 
@@ -590,8 +646,7 @@ class CliGitOps(
             }
             start = headSha
         }
-        Files.createDirectories(worktree.parent)
-        git(mainDir, home, id, "worktree", "add", "-B", branch, worktree.toString(), start)
+        addTree(id, mainDir, worktree, branch, start, home)
         return base
     }
 
@@ -629,7 +684,7 @@ class CliGitOps(
     }
 
     override fun branchCommits(id: AgentIdentity?, mainDir: Path, branch: String, baseBranch: String, home: Path): Int? = try {
-        if (!Files.exists(mainDir.resolve(".git")) || baseBranch.startsWith("-")) null
+        if (!trees.exists(mainDir.resolve(".git")) || baseBranch.startsWith("-")) null
         else branchRef(id, mainDir, branch, home)?.let { ref ->
             val base = if (localOnly) "refs/heads/$baseBranch" else "refs/remotes/origin/$baseBranch"
             val (code, out) = gitStatus(mainDir, home, null, "rev-list", "--count", ref, "--not", base, timeoutSec = 60)
@@ -647,7 +702,8 @@ class CliGitOps(
 
     override fun archiveHead(worktree: Path, sha: String, file: Path, home: Path) {
         require(SHA_RE.matches(sha)) { "Invalid commit id" }
-        git(worktree, home, null, "archive", "--format=tar.gz", "-o", file.toAbsolutePath().toString(), sha, timeoutSec = 600)
+        val (code, err) = trees.gitToFile(worktree, listOf("archive", "--format=tar.gz", sha), gitEnv(home, null, null), file, 600)
+        if (code != 0) throw GitException("git archive failed: ${err.takeLast(1000).trim()}")
     }
 
     override fun resolveCommit(dir: Path, ref: String, home: Path): String {
@@ -667,6 +723,14 @@ class CliGitOps(
             dir, home, null, "--no-replace-objects", "rev-parse", "--verify", "--quiet", "$commit^{commit}", timeoutSec = 60, env = noReplace,
         )
         if (code != 0 || out.trim() != commit) throw GitException("$commit is not a commit of the repository")
+        if (trees.isolated) {
+            try {
+                trees.export(dir, commit, dest)
+            } catch (e: RuntimeException) {
+                throw GitException("git archive failed: ${e.message}")
+            }
+            return commit
+        }
         Files.createDirectories(dest)
         val tar = Files.createTempFile(dest.toAbsolutePath().parent, "export-", ".tar")
         try {
@@ -728,6 +792,12 @@ class CliGitOps(
      * fast-forward. A refusal is a [PushRejectedException], any other failure a [GitException].
      */
     private fun pushFastForwardOnly(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
+        if (trees.isolated) {
+            // The agent can change the repository's config: say again where the push goes. The rest of that config still
+            // applies; only a repository of the server's own ends that (docs/ARCHITECTURE.md §9 "Isolation").
+            val url = originOf(worktree, home)
+            for (key in listOf("url", "pushurl")) git(worktree, home, null, "config", "--replace-all", "remote.origin.$key", url, timeoutSec = 60)
+        }
         val args = arrayOf("push", "origin", "HEAD:refs/heads/$branch")
         val (code, out) = gitStatus(worktree, home, id, *args)
         if (code == 0) return
@@ -789,7 +859,9 @@ class CliGitOps(
     }
 
     override fun listWorktrees(mainDir: Path, home: Path): List<WorktreeInfo> {
-        if (!Files.exists(mainDir.resolve(".git"))) return emptyList()
+        // At the runner a run has a repository of its own.
+        if (trees.isolated) return emptyList()
+        if (!trees.exists(mainDir.resolve(".git"))) return emptyList()
         git(mainDir, home, null, "worktree", "prune")
         val out = git(mainDir, home, null, "worktree", "list", "--porcelain")
         return out.split(Regex("\n\\s*\n")).mapNotNull { block ->
@@ -801,14 +873,14 @@ class CliGitOps(
     }
 
     override fun fetchBranch(id: AgentIdentity?, mainDir: Path, branch: String, home: Path) {
-        if (localOnly || branch.isBlank() || branch.startsWith("-") || !Files.exists(mainDir.resolve(".git"))) return
+        if (localOnly || branch.isBlank() || branch.startsWith("-") || !trees.exists(mainDir.resolve(".git"))) return
         runCatching { git(mainDir, home, id, "fetch", "--no-tags", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch", timeoutSec = 60) }
             .onFailure { log.warn("git fetch of {} failed in {}: {}", branch, mainDir, it.message) }
     }
 
     override fun forgetBranch(mainDir: Path, branch: String, home: Path) {
         try {
-            if (!Files.exists(mainDir.resolve(".git")) || branch.startsWith("-")) return
+            if (!trees.exists(mainDir.resolve(".git")) || branch.startsWith("-")) return
             runCatching { git(mainDir, home, null, "update-ref", "-d", "refs/remotes/origin/$branch") }
             if (gitStatus(mainDir, home, null, "rev-parse", "--verify", "--quiet", "refs/heads/$branch").first != 0) return
             if (listWorktrees(mainDir, home).any { it.branch == branch }) {
@@ -835,7 +907,7 @@ class CliGitOps(
      * the clone at [mainDir]; null when there is no clone or a branch is missing.
      */
     private fun fetchPair(mainDir: Path, baseBranch: String, headBranch: String, home: Path, githubToken: String?): Pair<String, String>? {
-        if (!Files.exists(mainDir.resolve(".git"))) return null
+        if (!trees.exists(mainDir.resolve(".git"))) return null
         require(!baseBranch.startsWith("-") && !headBranch.startsWith("-")) { "Invalid branch name" }
         val (base, head) = if (localOnly) {
             "refs/heads/$baseBranch" to "refs/heads/$headBranch"
@@ -968,8 +1040,8 @@ class CliGitOps(
     override fun remoteHasCommit(url: String, sha: String, home: Path, githubToken: String?): Boolean {
         if (!SHA_RE.matches(sha)) throw GitException("Invalid commit id")
         if (url.isBlank() || url.startsWith("-")) throw GitException("Invalid submodule URL")
-        Files.createDirectories(home)
-        val tmp = Files.createTempDirectory(home, "agern-submodule-check-")
+        val tmp = if (trees.isolated) dk.egernet.factory.runner.WorkPaths.ROOT.resolve(dk.egernet.factory.runner.WorkPaths.SCRATCH).resolve(java.util.UUID.randomUUID().toString()).also { trees.mkdirs(it) }
+        else { Files.createDirectories(home); Files.createTempDirectory(home, "agern-submodule-check-") }
         try {
             git(tmp, home, null, "init", "-q", "--bare", timeoutSec = 60)
             git(tmp, home, null, "remote", "add", "origin", url, timeoutSec = 60)
@@ -986,12 +1058,12 @@ class CliGitOps(
             if (MISSING_COMMIT_RE.containsMatchIn(out)) return false
             throw GitException("git fetch failed: ${out.takeLast(500).trim()}")
         } finally {
-            tmp.toFile().deleteRecursively()
+            trees.delete(tmp)
         }
     }
 
     override fun unpushedSubmodules(dir: Path, home: Path): List<UnpushedSubmodule> = try {
-        if (localOnly || !Files.isRegularFile(dir.resolve(".gitmodules"))) emptyList()
+        if (localOnly || !trees.isRegularFile(dir.resolve(".gitmodules"))) emptyList()
         else git(dir, home, null, "submodule", "status", "--recursive", timeoutSec = 120).lines().mapNotNull { line ->
             // "<flag><sha> <path>[ (<describe>)]"; flag `-`: not initialised.
             if (line.length < 2 || line[0] == '-') return@mapNotNull null
@@ -1010,7 +1082,8 @@ class CliGitOps(
 
     override fun bundleSubmodule(dir: Path, sub: String, file: Path, home: Path) {
         Files.createDirectories(file.parent)
-        git(dir.resolve(sub), home, null, "bundle", "create", "-q", file.toString(), "HEAD", "--branches", "--not", "--remotes", timeoutSec = 300)
+        val (code, err) = trees.gitToFile(dir.resolve(sub), listOf("bundle", "create", "-q", "-", "HEAD", "--branches", "--not", "--remotes"), gitEnv(home, null, null), file, 300)
+        if (code != 0) { Files.deleteIfExists(file); throw GitException("git bundle failed: ${err.takeLast(1000).trim()}") }
     }
 
     override fun mergeBase(id: AgentIdentity, worktree: Path, baseBranch: String, home: Path): BaseMerge {
@@ -1089,6 +1162,13 @@ class CliGitOps(
     }
 
     override fun blobId(worktree: Path, file: Path, home: Path): String {
+        if (trees.isolated) {
+            // [file] is the server's own (a project file), so the server hashes it: git's id of a blob.
+            val md = java.security.MessageDigest.getInstance("SHA-1")
+            md.update("blob ${Files.size(file)}\u0000".toByteArray())
+            java.security.DigestInputStream(Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS), md).use { it.transferTo(java.io.OutputStream.nullOutputStream()) }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
         val out = git(worktree, home, null, "hash-object", "--no-filters", "--", file.toAbsolutePath().toString(), timeoutSec = 600).trim()
         require(SHA_RE.matches(out)) { "Unexpected output of git hash-object" }
         return out
@@ -1096,23 +1176,9 @@ class CliGitOps(
 
     /** Runs a local git command with [input] on its standard input (written while the output is read); throws on failure. */
     private fun gitWithInput(cwd: Path, home: Path, input: String, vararg args: String, timeoutSec: Long = 600): String {
-        val pb = ProcessBuilder(listOf("git") + args).redirectErrorStream(true).directory(cwd.toFile())
-        pb.environment().clear()
-        pb.environment()["PATH"] = path
-        pb.environment()["HOME"] = home.toString()
-        pb.environment()["LANG"] = "en_US.UTF-8"
-        pb.environment()["GIT_TERMINAL_PROMPT"] = "0"
-        val p = pb.start()
-        val writer = Thread {
-            runCatching { p.outputStream.bufferedWriter().use { it.write(input) } }
-        }.apply { isDaemon = true; start() }
-        val out = p.inputStream.bufferedReader().readText()
-        if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            throw GitException("git ${args.firstOrNull()} timed out")
-        }
-        writer.join(5000)
-        if (p.exitValue() != 0) throw GitException("git ${args.take(2).joinToString(" ")} failed: ${out.takeLast(1000).trim()}")
+        val (code, out) = trees.git(cwd, args.toList(), mapOf("HOME" to home.toString(), "LANG" to "en_US.UTF-8", "GIT_TERMINAL_PROMPT" to "0"), input, timeoutSec)
+        if (code == null) throw GitException("git ${args.firstOrNull()} timed out")
+        if (code != 0) throw GitException("git ${args.take(2).joinToString(" ")} failed: ${out.takeLast(1000).trim()}")
         return out
     }
 
@@ -1123,9 +1189,9 @@ class CliGitOps(
     }
 
     override fun landSquash(mainDir: Path, target: String, branch: String, title: String, home: Path): Boolean {
-        if (!localOnly) return false
+        if (!localOnly || trees.isolated) return false
         require(target.isNotBlank() && !target.startsWith("-") && branch.isNotBlank() && !branch.startsWith("-")) { "Invalid branch name" }
-        if (!Files.exists(mainDir.resolve(".git"))) return false
+        if (!trees.exists(mainDir.resolve(".git"))) return false
         val targetRef = "refs/heads/$target"
         fun sha(ref: String) = gitStatus(mainDir, home, null, "rev-parse", "--verify", "--quiet", "$ref^{commit}", timeoutSec = 60)
             .let { (code, out) -> if (code == 0) out.trim() else null }
@@ -1172,7 +1238,7 @@ class CliGitOps(
     ): CheckoutState? {
         require(defaultBranch.isNotBlank() && !defaultBranch.startsWith("-")) { "Invalid branch name" }
         require(switchFrom == null || (switchFrom.isNotBlank() && !switchFrom.startsWith("-"))) { "Invalid branch name" }
-        if (!Files.exists(mainDir.resolve(".git"))) return null
+        if (!trees.exists(mainDir.resolve(".git"))) return null
         var branch = gitStatus(mainDir, home, null, "symbolic-ref", "--quiet", "--short", "HEAD", timeoutSec = 60)
             .let { (code, out) -> if (code == 0) out.trim().takeIf { it.isNotEmpty() } else null }
         var head = git(mainDir, home, null, "rev-parse", "HEAD", timeoutSec = 60).trim()
@@ -1279,6 +1345,7 @@ class CliGitOps(
     }
 
     override fun removeWorktree(mainDir: Path, worktree: Path, home: Path, keepUnpushed: Boolean) {
+        if (trees.isolated) return removeTree(mainDir, worktree, home, keepUnpushed)
         try {
             // Match by the path from the `runs` segment on (`runs/<runId>`, or `runs/<runId>/<member directory>` in a
             // workspace member's clone): git may report the path with symlinks resolved.
@@ -1290,8 +1357,8 @@ class CliGitOps(
                     .onFailure { log.warn("Could not remove worktree {}: {}", worktree, it.message) }
             }
             // A directory git does not know (any more), or could not remove, goes too.
-            if (Files.exists(worktree)) worktree.toFile().deleteRecursively()
-            if (Files.exists(mainDir.resolve(".git"))) runCatching { git(mainDir, home, null, "worktree", "prune") }
+            trees.delete(worktree)
+            if (trees.exists(mainDir.resolve(".git"))) runCatching { git(mainDir, home, null, "worktree", "prune") }
             val branch = entry?.branch ?: return
             if (keepUnpushed) {
                 val unique = runCatching {
@@ -1307,6 +1374,29 @@ class CliGitOps(
                 .onFailure { log.warn("Could not delete local branch {}: {}", branch, it.message) }
         } catch (e: Exception) {
             log.warn("Cleaning up worktree {} failed: {}", worktree, e.message)
+        }
+    }
+
+    /**
+     * [removeWorktree] at the runner. Commits that are on no remote branch go back to the owner's clone as the same local
+     * branch first; if that fails the tree stays, so nothing is lost.
+     */
+    private fun removeTree(mainDir: Path, worktree: Path, home: Path, keepUnpushed: Boolean) {
+        try {
+            if (!trees.exists(worktree)) return
+            val branch = if (!trees.exists(worktree.resolve(".git"))) null
+            else gitStatus(worktree, home, null, "symbolic-ref", "--quiet", "--short", "HEAD", timeoutSec = 60).let { (c, o) -> o.trim().takeIf { c == 0 && it.isNotEmpty() } }
+            if (keepUnpushed && branch != null) {
+                val base = if (localOnly) listOf("--exclude=$branch", "--branches") else listOf("--remotes")
+                val (code, out) = gitStatus(worktree, home, null, "rev-list", "--count", "HEAD", "--not", *base.toTypedArray(), timeoutSec = 120)
+                if (code != 0 || out.trim() != "0") {
+                    log.info("Keeping local branch {}: it has commits found on no other branch", branch)
+                    trees.transfer(worktree, mainDir, branch)
+                }
+            }
+            trees.delete(worktree)
+        } catch (e: Exception) {
+            log.warn("Cleaning up work tree {} failed: {}", worktree, e.message)
         }
     }
 }

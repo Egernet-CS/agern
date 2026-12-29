@@ -5,6 +5,8 @@ import dk.egernet.factory.AppJson
 import dk.egernet.factory.git.CheckoutState
 import dk.egernet.factory.git.GitException
 import dk.egernet.factory.git.GitOps
+import dk.egernet.factory.git.HostWorkTrees
+import dk.egernet.factory.git.WorkTrees
 import dk.egernet.factory.github.GitHub
 import dk.egernet.factory.workspace.WorkspaceDefinitions
 import kotlinx.serialization.Serializable
@@ -66,7 +68,11 @@ data class ClonedMember(val directory: String, val repository: String, val submo
  * `main/<member directory>` (member clones), `members.json` and `runs/<runId>/<member directory>` (member worktrees);
  * docs/ARCHITECTURE.md §5 "Workspace projects".
  */
-class Workspaces(private val cfg: Config, val git: GitOps, private val github: GitHub) {
+class Workspaces(
+    private val cfg: Config, val git: GitOps, private val github: GitHub,
+    /** The only way to what is below [root]: agents write there. */
+    val trees: WorkTrees = HostWorkTrees(cfg.agentPath),
+) {
     private val log = LoggerFactory.getLogger(Workspaces::class.java)
     private val locks = ConcurrentHashMap<String, Any>()
     /** When each clone (`<user>/<repo>`) was last fetched by [ensureMain] or [syncMain], in epoch milliseconds. */
@@ -75,13 +81,22 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
     /** [syncMain] fetches only when the clone was not fetched within this interval (tests set 0). */
     @Volatile var mainFetchMinIntervalMs = 30_000L
 
+    /** `workspaces/` in the data directory, or, at the runner, where containers see the trees ([dk.egernet.factory.runner.WorkPaths]). */
+    val root: Path = if (trees.isolated) dk.egernet.factory.runner.WorkPaths.ROOT else cfg.dataDir.resolve("workspaces")
+
+    /** The tree of review session [sessionId] (isolated work trees only). */
+    fun reviewDir(username: String, repo: String, sessionId: UUID): Path = repoDir(username, repo).resolve("reviews").resolve(sessionId.toString())
+
     fun home(username: String): Path = cfg.dataDir.resolve("homes").resolve(requireSafeSegment(username, "username"))
     fun repoDir(username: String, repo: String): Path =
+        root.resolve(requireSafeSegment(username, "username")).resolve(requireSafeSegment(repo, "repository"))
+    /** The server's own records of a clone: always in its data directory. */
+    private fun recordsDir(username: String, repo: String): Path =
         cfg.dataDir.resolve("workspaces").resolve(requireSafeSegment(username, "username")).resolve(requireSafeSegment(repo, "repository"))
     fun mainDir(username: String, repo: String): Path = repoDir(username, repo).resolve("main")
     fun runDir(username: String, repo: String, runId: UUID): Path = repoDir(username, repo).resolve("runs").resolve(runId.toString())
     /** Where unpushed submodule commits of run [runId] are saved when its checkout is removed ([removeRunCheckout]). */
-    fun bundleDir(username: String, repo: String, runId: UUID): Path = repoDir(username, repo).resolve("bundles").resolve(runId.toString())
+    fun bundleDir(username: String, repo: String, runId: UUID): Path = recordsDir(username, repo).resolve("bundles").resolve(runId.toString())
 
     /**
      * The owner's clone used by chat (and as the base of run worktrees). A fresh clone is checked out on [branch] (the
@@ -136,13 +151,14 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
     private fun noSymlinks(base: Path, target: Path): Boolean {
         var p: Path? = target
         while (p != null && p != base && p.startsWith(base)) {
-            if (Files.isSymbolicLink(p)) return false
+            // Anything that is there and is no directory blocks the way, a link too; the target itself may be a file.
+            if (trees.isolated) { if (trees.stat(p)?.let { !it.isDirectory && !it.isFile } == true) return false } else if (Files.isSymbolicLink(p)) return false
             p = p.parent
         }
         return true
     }
 
-    private fun membersFile(username: String, repo: String): Path = repoDir(username, repo).resolve("members.json")
+    private fun membersFile(username: String, repo: String): Path = recordsDir(username, repo).resolve("members.json")
     private val membersSer = ListSerializer(ClonedMember.serializer())
 
     /** The member directories Agern has cloned for [username]'s workspace [repo], re-validated (invalid entries are dropped). */
@@ -176,21 +192,19 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
     fun clonesOnDisk(username: String, repo: String): List<String> = withRepoLock(username, repo) {
         val main = mainDir(username, repo)
         clonedMembers(username, repo)
-            .filter { m -> runCatching { memberPath(main, m.directory) }.getOrNull()?.let { Files.exists(it, java.nio.file.LinkOption.NOFOLLOW_LINKS) } == true }
+            .filter { m -> runCatching { memberPath(main, m.directory) }.getOrNull()?.let { trees.exists(it) } == true }
             .map { it.repository }.distinct()
     }
 
     /** Adds `/<directory>/` to the workspace clone's `info/exclude` (once), so git never reports a member as a local change. */
     private fun exclude(main: Path, directory: String) {
         val gitDir = main.resolve(".git")
-        if (!Files.isDirectory(gitDir)) return
+        if (!trees.isDirectory(gitDir)) return
         val f = gitDir.resolve("info").resolve("exclude")
-        Files.createDirectories(f.parent)
         val line = "/$directory/"
-        val existing = if (Files.exists(f)) Files.readAllLines(f) else emptyList()
-        if (line in existing.map { it.trim() }) return
-        val text = (if (existing.isEmpty() || Files.readString(f).endsWith("\n")) "" else "\n") + line + "\n"
-        Files.writeString(f, text, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+        val old = if (trees.isRegularFile(f)) String(trees.read(f, 1L shl 20)) else ""
+        if (line in old.lines().map { it.trim() }) return
+        trees.append(f, (if (old.isEmpty() || old.endsWith("\n")) "" else "\n") + line + "\n")
     }
 
     /**
@@ -199,15 +213,15 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
      */
     private fun memberClone(username: String, repo: String, m: MemberCheckout): Path? {
         val dir = memberPath(mainDir(username, repo), m.directory)
-        return dir.takeIf { clonedMembers(username, repo).any { c -> c.sameAs(m) } && Files.isDirectory(it) }
+        return dir.takeIf { clonedMembers(username, repo).any { c -> c.sameAs(m) } && trees.isDirectory(it) }
     }
 
     /** Whether [dir] is the top of a git checkout: a `.git` directory (a clone) or file (a submodule or worktree). */
-    private fun isCheckout(dir: Path): Boolean = Files.exists(dir.resolve(".git"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    private fun isCheckout(dir: Path): Boolean = trees.exists(dir.resolve(".git"))
 
     /** An empty directory, as git leaves a submodule that is not checked out. */
     private fun isEmptyDir(dir: Path): Boolean =
-        Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.list(dir).use { !it.findAny().isPresent }
+        trees.isDirectory(dir) && trees.list(dir).isEmpty()
 
     /**
      * Makes the submodule checkout at `main/<directory>` member [m]'s clone: initialised with
@@ -215,18 +229,17 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
      * submodules, a local repository stands in for it). Returns why it cannot be used, or null. Under the clone's lock.
      */
     private fun ensureSubmoduleClone(id: AgentIdentity, repo: String, main: Path, dir: Path, m: MemberCheckout): String? {
-        val nofollow = java.nio.file.LinkOption.NOFOLLOW_LINKS
-        if (Files.exists(dir, nofollow) && !Files.isDirectory(dir, nofollow)) {
+        if (trees.exists(dir) && !trees.isDirectory(dir)) {
             return "the directory is occupied: it is not a submodule checkout of ${m.repository}"
         }
         if (!isCheckout(dir) && memberClone(id.username, repo, m) == null) {
             val err = git.updateSubmodules(id, main, home(id.username), only = listOf(m.directory))
             if (!isCheckout(dir)) {
                 // Fake GitHub: the workspace clone is a local repository without submodules; a local one stands in.
-                if (!github.isFake || Files.isRegularFile(main.resolve(".gitmodules"))) {
+                if (!github.isFake || trees.isRegularFile(main.resolve(".gitmodules"))) {
                     return "the submodule could not be fetched" + (err?.let { ": ${it.trim().takeLast(300)}" } ?: "")
                 }
-                if (Files.exists(dir, nofollow) && !isEmptyDir(dir)) return "the directory is occupied: it is not a submodule checkout of ${m.repository}"
+                if (trees.exists(dir) && !isEmptyDir(dir)) return "the directory is occupied: it is not a submodule checkout of ${m.repository}"
                 try {
                     git.ensureClone(id, github.cloneUrl(cfg.githubOrg, m.repository), dir, home(id.username), m.baseBranch)
                 } catch (e: Exception) {
@@ -264,7 +277,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
                         exclude(main, m.directory)
                         ok += m
                     }
-                    Files.exists(dir) ->
+                    trees.exists(dir) ->
                         left += LeftOut(m.directory, m.repository, "the directory is occupied: it exists in the workspace and is not Agern's clone of ${m.repository}")
                     else -> try {
                         exclude(main, m.directory)
@@ -276,7 +289,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
                     } catch (e: Exception) {
                         log.warn("Cloning member {} ({}) of {} failed: {}", m.directory, m.repository, repo, e.message)
                         // Nothing half-cloned stays behind as "Agern's clone" (the directory did not exist before).
-                        if (noSymlinks(main, dir)) dir.toFile().deleteRecursively()
+                        if (noSymlinks(main, dir)) trees.delete(dir)
                         forgetMember(id.username, repo, ClonedMember(m.directory, m.repository))
                         left += LeftOut(m.directory, m.repository, "it could not be cloned: ${e.message?.take(300)}")
                     }
@@ -326,7 +339,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
         val tClone = memberClone(id.username, repo, target)
             ?: throw GitException("Member `${target.directory}` (${target.repository}) is not checked out in the workspace")
         val tWt = memberPath(root, target.directory)
-        if (!noSymlinks(root, tWt) || (Files.exists(tWt, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !(target.submodule && isEmptyDir(tWt)))) {
+        if (!noSymlinks(root, tWt) || (trees.exists(tWt) && !(target.submodule && isEmptyDir(tWt)))) {
             throw GitException("The directory `${target.directory}` is occupied in the workspace repository")
         }
         val baseRef = git.createWorktree(id, tClone, tWt, branch, target.baseBranch, home, startFrom)
@@ -342,7 +355,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
                     continue
                 }
                 val clone = memberClone(id.username, repo, o) ?: throw GitException("it is not checked out in the workspace")
-                if (!noSymlinks(root, wt) || (Files.exists(wt, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !(o.submodule && isEmptyDir(wt)))) {
+                if (!noSymlinks(root, wt) || (trees.exists(wt) && !(o.submodule && isEmptyDir(wt)))) {
                     throw GitException("the directory is occupied in the workspace repository")
                 }
                 git.addDetachedWorktree(id, clone, wt, o.baseBranch, home)
@@ -372,7 +385,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
         val bundles = mutableListOf<SubmoduleBundle>()
         for (m in clonedMembers(username, repo)) {
             val clone = runCatching { memberPath(main, m.directory) }.getOrNull() ?: continue
-            if (!Files.isDirectory(clone)) continue
+            if (!trees.isDirectory(clone)) continue
             val wt = memberPath(root, m.directory)
             // A symbolic link of the workspace repository at a member path was never a worktree of ours: never follow it
             // (removing the root worktree removes the link itself).
@@ -391,7 +404,7 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
 
     /** [GitOps.bundleSubmodule] of each of [checkout]'s [GitOps.unpushedSubmodules] into [out]; paths get [prefix]. Never throws. */
     private fun bundleUnpushed(checkout: Path, prefix: String, out: Path, home: Path): List<SubmoduleBundle> {
-        if (!Files.isDirectory(checkout)) return emptyList()
+        if (!trees.isDirectory(checkout)) return emptyList()
         return git.unpushedSubmodules(checkout, home).mapNotNull { s ->
             val path = prefix + s.path
             val file = out.resolve(path.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".bundle")
@@ -407,10 +420,35 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
      */
     private fun isSubmoduleCheckout(wt: Path): Boolean {
         val f = wt.resolve(".git")
-        if (!Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
-        val gitdir = runCatching { Files.readString(f).trim() }.getOrNull()?.removePrefix("gitdir:")?.trim() ?: return false
+        if (!trees.isRegularFile(f)) return false
+        val gitdir = runCatching { String(trees.read(f, 8192)).trim() }.getOrNull()?.removePrefix("gitdir:")?.trim() ?: return false
         return Path.of(gitdir).parent?.fileName?.toString() != "worktrees"
     }
+
+    /**
+     * Fills [reviewDir] of [sessionId] with the committed state of the run checkout [runRoot] (with the members of a
+     * workspace run) and gives [role] its empty screenshot directory. Blocking.
+     */
+    fun prepareReview(id: AgentIdentity, repo: String, runRoot: Path, sessionId: UUID, role: String) {
+        val copy = reviewDir(id.username, repo, sessionId)
+        withRepoLock(id.username, repo) {
+            git.reviewCopy(id, runRoot, copy, home(id.username))
+            for (m in clonedMembers(id.username, repo)) {
+                val wt = memberPath(runRoot, m.directory)
+                if (!noSymlinks(runRoot, wt) || !isCheckout(wt) || (m.submodule && isSubmoduleCheckout(wt))) continue
+                val to = memberPath(copy, m.directory)
+                if (!noSymlinks(copy, to)) continue
+                trees.delete(to)
+                git.reviewCopy(id, wt, to, home(id.username))
+            }
+        }
+        trees.write(copy.resolve(".agern-run").resolve(".gitignore"), "*\n".toByteArray())
+        trees.mkdirs(copy.resolve(Screenshots.hostDir(role)))
+    }
+
+    /** Set by the server when the runner keeps the agents' homes; removes the home of a closed chat. */
+    var removeHome: ((work: Path, home: UUID) -> Unit)? = null
+    fun forgetHome(username: String, repo: String, sessionId: UUID) { removeHome?.invoke(mainDir(username, repo), sessionId) }
 
     fun <T> withRepoLock(username: String, repo: String, block: () -> T): T =
         synchronized(locks.computeIfAbsent("$username/$repo") { Any() }) { block() }
@@ -428,12 +466,13 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
             .mapNotNull { wt -> runIdOf(wt.path)?.let { it to wt } } +
             // Worktrees of runs registered in member clones (`runs/<runId>/<member directory>`).
             clonedMembers(username, repo).flatMap { m ->
-                val clone = runCatching { memberPath(main, m.directory) }.getOrNull()?.takeIf { Files.isDirectory(it) } ?: return@flatMap emptyList()
+                val clone = runCatching { memberPath(main, m.directory) }.getOrNull()?.takeIf { trees.isDirectory(it) } ?: return@flatMap emptyList()
                 runCatching { git.listWorktrees(clone, home) }.getOrDefault(emptyList())
                     .mapNotNull { wt -> runIdIn(wt.path)?.let { it to wt } }
             }
         val onDisk = runCatching {
-            Files.list(repoDir(username, repo).resolve("runs")).use { s -> s.toList().mapNotNull { p -> runIdOf(p) } }
+            val runs = repoDir(username, repo).resolve("runs")
+            trees.list(runs).mapNotNull { runIdOf(runs.resolve(it)) }
         }.getOrDefault(emptyList())
         for (id in (registered.map { it.first } + onDisk).distinct()) {
             if (live(id)) continue
@@ -455,15 +494,18 @@ class Workspaces(private val cfg: Config, val git: GitOps, private val github: G
 
     /** [reapRunWorktrees] for every user's clone of every repository on disk (at server start). */
     fun reapAllRunWorktrees(live: (UUID) -> Boolean): List<UUID> {
-        val root = cfg.dataDir.resolve("workspaces")
-        if (!Files.isDirectory(root)) return emptyList()
         val removed = mutableListOf<UUID>()
-        for (userDir in Files.list(root).use { it.toList() }) {
-            val user = userDir.fileName.toString()
-            if (!Files.isDirectory(userDir) || runCatching { requireSafeSegment(user, "username") }.isFailure) continue
-            for (repoDir in Files.list(userDir).use { it.toList() }) {
-                val repo = repoDir.fileName.toString()
-                if (!Files.isDirectory(repoDir) || runCatching { requireSafeSegment(repo, "repository") }.isFailure) continue
+        for (user in trees.list(root)) {
+            if (user == dk.egernet.factory.runner.WorkPaths.SCRATCH && trees.isolated) { trees.list(root.resolve(user)).forEach { runCatching { trees.delete(root.resolve(user).resolve(it)) } }; continue }
+            val userDir = root.resolve(user)
+            if (!trees.isolated && !trees.isDirectory(userDir) || runCatching { requireSafeSegment(user, "username") }.isFailure) continue
+            for (repo in trees.list(userDir)) {
+                if (!trees.isolated && !trees.isDirectory(userDir.resolve(repo)) || runCatching { requireSafeSegment(repo, "repository") }.isFailure) continue
+                // Trees of one session or one image build: no agent survives a restart, so none is in use.
+                if (trees.isolated) for (kind in listOf("reviews", "exports")) {
+                    val d = userDir.resolve(repo).resolve(kind)
+                    trees.list(d).forEach { runCatching { trees.delete(d.resolve(it)) } }
+                }
                 removed += reapRunWorktrees(user, repo, live)
             }
         }

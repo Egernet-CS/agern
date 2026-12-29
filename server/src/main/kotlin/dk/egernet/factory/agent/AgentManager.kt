@@ -5,6 +5,7 @@ import dk.egernet.factory.AgentMessageDto
 import dk.egernet.factory.ADVISOR_KIND
 import dk.egernet.factory.AttachmentDto
 import dk.egernet.factory.INTERACTIVE_KINDS
+import dk.egernet.factory.REVIEW_ROLES
 import dk.egernet.factory.STEERABLE_ROLES
 import kotlinx.serialization.builtins.ListSerializer
 import dk.egernet.factory.Config
@@ -1037,6 +1038,7 @@ class AgentManager(
         }
         withContext(Dispatchers.IO) {
             attachments.removeSession(s.id)
+            runCatching { workspaces.forgetHome(s.ownerUsername, s.repo, s.id) }.onFailure { log.warn("Removing the home of chat {} failed: {}", s.id, it.message) }
             onChatClosed?.let { hook -> runCatching { hook(s.id) }.onFailure { log.warn("Removing the images of chat {} failed: {}", s.id, it.message) } }
         }
         checkoutPublished.remove(s.id)
@@ -1077,6 +1079,7 @@ class AgentManager(
         slot.acquire()
         var token: String? = null
         var l: Live? = null
+        var review: Path? = null
         try {
             val cred = access.claudeCredential(req.owner)
                 ?: return finishStage(s, null, "Run owner has no Claude credential", credentialRejected = true)
@@ -1086,6 +1089,11 @@ class AgentManager(
             token = mcp.issue(McpGrant(s.id, req.owner.id, req.repo, req.runId, tools, sandboxScope = req.sandboxScope))
             val identity = AgentIdentity(req.owner.username, req.owner.displayName, req.owner.githubLogin, access.githubToken(req.owner), cred)
             val steerable = req.role in STEERABLE_ROLES
+            // A reviewer works in a copy of its own: nothing the builder left outside its commits can reach it.
+            if (workspaces.trees.isolated && req.role in REVIEW_ROLES) {
+                review = workspaces.reviewDir(req.owner.username, req.repo, s.id)
+                withContext(Dispatchers.IO) { workspaces.prepareReview(identity, req.repo, req.workDir, s.id, req.role) }
+            }
             val spec = LaunchSpec(
                 sessionId = s.id, kind = req.role, model = req.model, workDir = req.workDir, home = workspaces.home(req.owner.username),
                 identity = identity, interactive = false, steerable = steerable, resumeClaudeSessionId = req.resumeClaudeSessionId,
@@ -1093,6 +1101,7 @@ class AgentManager(
                 disallowedTools = req.disallowedTools, mcpConfigJson = mcpConfig(token),
                 mcpToolTimeoutMs = cfg.mcpToolTimeoutMs,
                 extraEnv = req.projectFilesDir?.let { mapOf(dk.egernet.factory.files.ProjectFiles.ENV to it.toString()) }.orEmpty(),
+                homeSession = req.resumeClaudeSessionId?.let { sessions.firstOfConversation(it, req.role) }, tree = review,
             )
             for ((level, text) in req.notes) systemEvent(s.id, level, text)
             publish(s.id, "user", buildJsonObject { put("text", req.prompt); put("username", req.owner.username) })
@@ -1167,6 +1176,7 @@ class AgentManager(
             if (live.remove(s.id) != null) runCatching { publishFeed(s.id) }
             token?.let { mcp.revoke(it) }
             slot.release()
+            review?.let { d -> scope.launch(Dispatchers.IO) { runCatching { workspaces.trees.delete(d) }.onFailure { log.warn("Removing the review copy of {} failed: {}", s.id, it.message) } } }
         }
     }
 

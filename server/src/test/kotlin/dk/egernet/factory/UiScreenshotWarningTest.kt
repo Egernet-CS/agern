@@ -261,53 +261,11 @@ class UiScreenshotWarningTest {
         assertEquals(listOf(0), runToEnd(w4).warnings.map { it.round })
     }
 
-    // ---------------------------------------------------------------- agern doctor
-
-    /** Runs `packaging/agern doctor` (tarball layout under a temporary prefix) with [agentPath] as the agents' PATH. */
-    private fun doctor(agentPath: Path): String {
-        val script = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
-            .map { it.resolve("packaging/agern") }.first { Files.isRegularFile(it) }
-        val prefix = Files.createTempDirectory("agern-doctor")
-        val env = prefix.resolve("agern.env")
-        Files.writeString(env, "FACTORY_AGENT_PATH=$agentPath\nFACTORY_DB_URL=jdbc:postgresql://127.0.0.1:1/none\n")
-        env.toFile().setReadable(false, false); env.toFile().setReadable(true, true); env.toFile().setWritable(false, false); env.toFile().setWritable(true, true)
-        // No service manager and no pid file: the doctor never contacts a running server.
-        Files.writeString(prefix.resolve("agern.conf"),
-            "AGERN_ENV_FILE=$env\nAGERN_DATA_DIR=${prefix.resolve("data")}\nAGERN_LOG_DIR=${prefix.resolve("log")}\nAGERN_SERVICE=none\n")
-        val pb = ProcessBuilder("bash", script.toString(), "doctor").redirectErrorStream(true)
-        pb.environment().apply { clear(); put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"); put("AGERN_PREFIX", prefix.toString()); put("HOME", prefix.toString()) }
-        val p = pb.start()
-        val out = p.inputStream.bufferedReader().readText()
-        assertTrue(p.waitFor(60, TimeUnit.SECONDS), out)
-        return out
-    }
-
-    private fun executable(dir: Path, name: String) = dir.resolve(name).also {
-        Files.writeString(it, "#!/bin/sh\nexit 0\n"); it.toFile().setExecutable(true)
-    }
-
     @Test
-    fun `agern doctor warns when the agents have no headless browser or only the snap launcher, and names the one they have`() {
-        val none = Files.createTempDirectory("agern-path-none")
-        executable(none, "git")
-        val out = doctor(none)
-        assertTrue(out.contains("headless browser"), out)
-        assertTrue(out.contains("on $none — UI reviewers cannot take screenshots"), "looked on the agents' PATH only: $out")
-        assertTrue(Regex("""warn {2}no headless browser \(chromium, chromium-browser, google-chrome, google-chrome-stable\) on \S+ — UI reviewers """ +
-            """cannot take screenshots; install one: apt install chromium fonts-noto-core""").containsMatchIn(out), out)
-
-        val some = Files.createTempDirectory("agern-path-some")
-        val browser = executable(some, "chromium-browser")
-        val out2 = doctor(some)
-        assertTrue(out2.contains("ok    headless browser for the UI reviewers: $browser"), out2)
-        assertFalse(out2.contains("no headless browser"), out2)
-
-        // Ubuntu's chromium-browser deb is only a launcher for the snap: flagged, not ok.
-        val snap = Files.createTempDirectory("agern-path-snap")
-        val launcher = snap.resolve("chromium-browser")
-        Files.writeString(launcher, "#!/bin/sh\nexec /snap/bin/chromium \"\$@\"\n"); launcher.toFile().setExecutable(true)
-        val out3 = doctor(snap)
-        assertTrue(out3.contains("warn  $launcher is Ubuntu's launcher for the chromium snap"), out3)
-        assertFalse(out3.contains("ok    headless browser"), out3)
+    fun `the agent image has the reviewers' browser and the agent CLIs in fixed versions`() {
+        val file = Files.readString(Path.of("..", "packaging", "agent-image", "Containerfile"))
+        assertTrue(Regex("""(?m)^FROM \S+@sha256:[0-9a-f]{64}$""").containsMatchIn(file), file)
+        assertTrue(Regex("""\bchromium\b""").containsMatchIn(file), file)
+        for (cli in listOf("CLAUDE_CODE", "CODEX")) assertTrue(Regex("""(?m)^ARG ${cli}_VERSION=\d+\.\d+\.\d+$""").containsMatchIn(file), cli)
     }
 }

@@ -1115,7 +1115,7 @@ class Orchestrator(
                 throw conflict("The changes from the conversation are being reviewed; update when the reviews are in", "review_in_progress")
             }
             r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so it cannot be updated; retry it from scratch instead", "run_worktree_missing")
             }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
@@ -1184,7 +1184,7 @@ class Orchestrator(
                 throw conflict("The changes from the conversation are being reviewed; update when the reviews are in", "review_in_progress")
             }
             r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so it cannot be updated; retry it from scratch instead", "run_worktree_missing")
             }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
@@ -1825,7 +1825,7 @@ class Orchestrator(
     /** The worktree's HEAD, or null when it cannot be read (e.g. the worktree is gone). Blocking-safe. */
     private suspend fun headOf(run: RunRecord): String? = withContext(Dispatchers.IO) {
         val wt = worktreeOf(run)
-        if (!java.nio.file.Files.isDirectory(wt)) null
+        if (!workspaces.trees.isDirectory(wt)) null
         else runCatching { workspaces.git.head(wt, workspaces.home(run.ownerUsername)) }
             .onFailure { log.warn("Could not read HEAD of run {}: {}", run.id, it.message) }.getOrNull()
     }
@@ -1853,7 +1853,7 @@ class Orchestrator(
                 throw conflict("You already have ${cfg.maxAgentsPerUser} agents running", "too_many_agents")
             }
             val worktree = worktreeOf(r)
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktree) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktree) }) {
                 throw conflict("The run's worktree is gone, so the agent cannot work on it; start a new run instead", "run_worktree_missing")
             }
             val sessionId = r.advisorSessionId ?: createAdvisor(r, user)
@@ -2023,7 +2023,7 @@ class Orchestrator(
         val run = session.runId?.let { runs.get(it) } ?: throw notFound("Run not found")
         requireWaiting(run)
         val ctx = runContext(run, owner)
-        if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(ctx.worktree) }) {
+        if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(ctx.worktree) }) {
             throw conflict("The run's worktree is gone, so the agent cannot work on it", "run_worktree_missing")
         }
         return AdvisorLaunch(ctx.root, run.id, advisorContext(runs.get(run.id)!!, ctx), ctx.projectFilesDir)
@@ -2246,7 +2246,7 @@ class Orchestrator(
         val branch = run.branch ?: return null
         val owner = users.byId(run.ownerId) ?: return null
         val worktree = worktreeOf(run)
-        if (!java.nio.file.Files.isDirectory(worktree)) return null
+        if (!workspaces.trees.isDirectory(worktree)) return null
         val message = "WIP: uncommitted work of Agern run ${run.id}, saved when the run failed\n\n" +
             "The run failed with: ${reason.lineSequence().first().take(300)}\n\n" +
             "This commit was made by Agern, not by the builder. It holds everything that was uncommitted in the\n" +
@@ -2888,7 +2888,7 @@ class Orchestrator(
                 val why = if (!sandboxes.enabled) "Sandboxes are switched off on this server." else decision?.reason ?: "The run has no sandbox decision."
                 throw conflict("This run has no sandbox: $why", "sandbox_unavailable")
             }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so its commands cannot run", "run_worktree_missing")
             }
             val check = dk.egernet.factory.BlockerCheckDto(dk.egernet.factory.BlockerCheckState.RUNNING, user.username, now().iso())
@@ -3741,7 +3741,7 @@ class Orchestrator(
     private fun reviewComparison(run: RunRecord, owner: UserRecord): Pair<String, dk.egernet.factory.git.BranchComparison>? = try {
         val base = run.baseBranch
         val wt = worktreeOf(run)
-        if (base == null || !java.nio.file.Files.isDirectory(wt)) null
+        if (base == null || !workspaces.trees.isDirectory(wt)) null
         else {
             val home = workspaces.home(owner.username)
             val id = runCatching { identity(owner) }.getOrNull()
@@ -5630,7 +5630,7 @@ class Orchestrator(
     private fun autoUpdateAllowed(run: RunRecord, owner: UserRecord): Boolean =
         keepsUpToDate(run) && run.mergePolicy != MergePolicy.GITHUB && run.updateRounds < run.maxUpdateRounds &&
             run.branch != null && run.prNumber != null && owner.claudeCredEnc != null &&
-            java.nio.file.Files.isDirectory(worktreeOf(run))
+            workspaces.trees.isDirectory(worktreeOf(run))
 
     /** The run's update rounds, for the way forward a merge refusal names. */
     private fun rounds(run: RunRecord) = MigrationCheck.Rounds(run.updateRounds, run.maxUpdateRounds)

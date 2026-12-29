@@ -59,6 +59,10 @@ data class LaunchSpec(
     val mcpToolTimeoutMs: Long = DEFAULT_MCP_TOOL_TIMEOUT_MS,
     /** More environment variables for the agent, e.g. `AGERN_PROJECT_FILES` (docs/ARCHITECTURE.md §5 "Project files"). */
     val extraEnv: Map<String, String> = emptyMap(),
+    /** The first session of the conversation that is resumed: its home holds the CLI's session files (null: a new home). */
+    val homeSession: UUID? = null,
+    /** A reviewer's own copy of [workDir] (isolated work trees only); the agent sees it at [workDir]. */
+    val tree: Path? = null,
 ) {
     companion object {
         /** What `Config()` with its defaults gives: the 60-minute stage limit plus one minute. */
@@ -79,12 +83,14 @@ interface AgentProcess {
     fun stderrTail(): String
 }
 
-/** Starts agent processes. The local launcher can later be replaced by a container- or sudo-based one. */
+/** Starts agent processes: [dk.egernet.factory.runner.RunnerLauncher], or [LocalProcessLauncher] for development. */
 interface AgentLauncher {
     fun launch(spec: LaunchSpec): AgentProcess
 }
 
 object AgentCommand {
+    const val READ_CLAUDE_MD = "If your working directory has a file `CLAUDE.md` (or `.claude/CLAUDE.md`), read it before you start: it holds the project's own notes."
+
     /** Command line for the Claude CLI. The MCP config is passed as a file path so the token is not in argv. */
     fun args(claudeBin: String, spec: LaunchSpec, mcpConfigPath: String): List<String> {
         val a = mutableListOf(
@@ -94,11 +100,15 @@ object AgentCommand {
             "--permission-mode", "bypassPermissions",
             "--strict-mcp-config",
             "--mcp-config", mcpConfigPath,
+            // Settings in the repository (`.claude/settings*.json`) can run commands: hooks, an API key helper, a status
+            // line. Print mode asks nobody whether to trust them, so they are not loaded (checked against 2.1.358).
+            "--setting-sources", "user",
         )
         if (spec.interactive) a += listOf("--input-format", "stream-json", "--include-partial-messages")
         else if (spec.steerable) a += listOf("--input-format", "stream-json", "--replay-user-messages")
         spec.resumeClaudeSessionId?.let { a += listOf("--resume", it) }
-        spec.appendSystemPrompt?.let { a += listOf("--append-system-prompt", it) }
+        // Without the project's settings the CLI does not load its CLAUDE.md either.
+        a += listOf("--append-system-prompt", listOfNotNull(spec.appendSystemPrompt, READ_CLAUDE_MD).joinToString("\n\n"))
         spec.jsonSchema?.let { a += listOf("--json-schema", it) }
         if (spec.disallowedTools.isNotEmpty()) a += listOf("--disallowedTools", spec.disallowedTools.joinToString(","))
         return a
@@ -174,7 +184,10 @@ object AgentCommand {
         if (id.githubLogin != null) "${id.githubLogin}@users.noreply.github.com" else "${id.username}@agern.local"
 }
 
-/** Runs the Claude CLI as a child process of the server. */
+/**
+ * Runs the Claude CLI as a child process of the server, with everything the server's user can read. Development only
+ * (`FACTORY_DEV_HOST_AGENTS`), refused by an installed package.
+ */
 class LocalProcessLauncher(private val claudeBin: String, private val agentPath: String) : AgentLauncher {
     private val log = LoggerFactory.getLogger(LocalProcessLauncher::class.java)
 
@@ -198,11 +211,12 @@ class LocalProcessLauncher(private val claudeBin: String, private val agentPath:
             Files.deleteIfExists(mcpFile)
             throw e
         }
-        return LocalAgentProcess(proc, spec.prompt.takeUnless { spec.interactive || spec.steerable }, mcpFile)
+        return StreamAgentProcess(proc, spec.prompt.takeUnless { spec.interactive || spec.steerable }) { Files.deleteIfExists(mcpFile) }
     }
 }
 
-private class LocalAgentProcess(private val proc: Process, prompt: String?, private val mcpFile: Path) : AgentProcess {
+/** An agent behind the three streams of [proc]; [onEnd] runs when it has ended. */
+class StreamAgentProcess(private val proc: Process, prompt: String?, private val onEnd: () -> Unit) : AgentProcess {
     private val out = Channel<String>(Channel.UNLIMITED)
     private val stdin: BufferedWriter = proc.outputStream.bufferedWriter(Charsets.UTF_8)
     private val stderr = StringBuilder()
@@ -229,7 +243,7 @@ private class LocalAgentProcess(private val proc: Process, prompt: String?, priv
             } catch (_: Exception) {
             }
         }, "agent-stderr-${proc.pid()}").apply { isDaemon = true }.start()
-        proc.onExit().thenRun { runCatching { Files.deleteIfExists(mcpFile) } }
+        proc.onExit().thenRun { runCatching { onEnd() } }
         if (prompt != null) {
             try {
                 stdin.write(prompt)
@@ -267,7 +281,7 @@ private class LocalAgentProcess(private val proc: Process, prompt: String?, priv
 
     override suspend fun awaitExit(): Int = withContext(Dispatchers.IO) {
         val code = proc.waitFor()
-        runCatching { Files.deleteIfExists(mcpFile) }
+        runCatching { onEnd() }
         code
     }
 

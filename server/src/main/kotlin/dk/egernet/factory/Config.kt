@@ -25,6 +25,15 @@ data class Config(
     val claudeBin: String = "claude",
     /** The OpenAI Codex CLI (image provider `codex`); a bare name is resolved on [agentPath]. */
     val codexBin: String = "codex",
+    /** FACTORY_RUNNER_SOCKET: the runner that owns the containers agents run in (docs/ARCHITECTURE.md §9 "Isolation"). */
+    val runnerSocket: Path = Paths.get("/run/agern-runner/runner.sock"),
+    /** FACTORY_MCP_SOCKET: where agent containers reach `/mcp`; its directory is mounted into them. */
+    val mcpSocket: Path = Paths.get("/run/agern-mcp/mcp/mcp.sock"),
+    /**
+     * FACTORY_DEV_HOST_AGENTS: agents run as child processes of the server and can read everything it can. For development
+     * only; an installed package refuses to start with it.
+     */
+    val devHostAgents: Boolean = false,
     val publicUrl: String = "http://localhost:8080",
     val allowedOrigins: Set<String> = emptySet(),
     val maxAgentsPerUser: Int = 8,
@@ -147,6 +156,14 @@ data class Config(
         fun defaultAgentPath(): String =
             System.getenv("PATH")?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
 
+        /** Whether the server runs from an installed package: the release files lie beside its jar, or it is in a system directory. */
+        fun installed(jar: Path? = runCatching { Paths.get(Config::class.java.protectionDomain.codeSource.location.toURI()) }.getOrNull()): Boolean {
+            // Not knowing where it runs from counts as installed.
+            val p = jar?.toAbsolutePath()?.normalize() ?: return true
+            if (listOf("/usr", "/opt").any { p.startsWith(it) }) return true
+            return java.nio.file.Files.isRegularFile(p) && listOf("VERSION", "release-signers").any { java.nio.file.Files.exists(p.resolveSibling(it)) }
+        }
+
         fun fromEnv(env: Map<String, String> = System.getenv()): Config {
             fun get(name: String): String? = env[name]?.trim()?.takeIf { it.isNotEmpty() }
             fun required(name: String): String =
@@ -176,6 +193,15 @@ data class Config(
             if (sandbox.mode == "fake") require(fakeGithub) { "FACTORY_SANDBOX=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
             val deploy = DeployConfig.fromEnv(::get)
             if (deploy.mode == "fake") require(fakeGithub) { "FACTORY_DEPLOY=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
+            val devHostAgents = when (get("FACTORY_DEV_HOST_AGENTS")?.lowercase()) {
+                null, "", "false" -> false
+                "true" -> true
+                else -> throw IllegalArgumentException("FACTORY_DEV_HOST_AGENTS must be 'true' or 'false'")
+            }
+            require(!devHostAgents || !installed()) {
+                "FACTORY_DEV_HOST_AGENTS runs agents with the server's own rights and is for development from the source tree only. " +
+                    "An installed Agern runs every agent in a container (docs/INSTALL-LINUX.md)"
+            }
             val sandboxVm = SandboxVmConfig.fromEnv(::get)
             if (sandboxVm.mode == "fake") require(fakeGithub) { "FACTORY_SANDBOX_VM=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
 
@@ -207,6 +233,9 @@ data class Config(
                 webDir = get("FACTORY_WEB_DIR")?.let { Paths.get(it).toAbsolutePath().normalize() },
                 claudeBin = get("FACTORY_CLAUDE_BIN") ?: "claude",
                 codexBin = get("FACTORY_CODEX_BIN") ?: "codex",
+                runnerSocket = get("FACTORY_RUNNER_SOCKET")?.let(Paths::get) ?: Paths.get("/run/agern-runner/runner.sock"),
+                mcpSocket = get("FACTORY_MCP_SOCKET")?.let(Paths::get) ?: Paths.get("/run/agern-mcp/mcp/mcp.sock"),
+                devHostAgents = devHostAgents,
                 publicUrl = get("FACTORY_PUBLIC_URL") ?: "http://localhost:8080",
                 allowedOrigins = (get("FACTORY_ALLOWED_ORIGINS") ?: "").split(',').map { originOf(it.trim()) }
                     .filter { it.isNotEmpty() }.toSet(),
