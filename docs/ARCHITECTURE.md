@@ -5653,24 +5653,43 @@ macOS) and a Debian package for Debian 12/13 and Ubuntu 24.04 (below).
 tree is clean, `main` is level with `origin/main` and the tag is new, then creates and pushes the
 annotated tag `v<version>` (`--dry-run` only checks). GitHub Actions (`.github/workflows/release.yml`)
 then checks and tests frontend and server, builds with `scripts/package.sh --deb <version>` (the
-same script works locally), smoke-tests the package and publishes a GitHub Release with
+same script works locally), smoke-tests the package and creates a **draft** GitHub Release with
 `agern-<version>.tar.gz` (`agern.jar`, the `agern` CLI, `install.sh`, the systemd unit and launchd
 plist templates, `.env.example`, `VERSION`), `install.sh` on its own (for bootstrapping),
 `agern_<version>_all.deb` and `SHA256SUMS` covering all three. Versions with a suffix (`-rc.1`)
-are published as pre-releases.
+become pre-releases. The workflow has two jobs: `build` runs the third-party build code with read-only
+permissions, no git credentials and no caches; `draft` has `contents: write`, checks nothing out and only uploads.
+A person then runs `scripts/sign-release.sh` on their own machine, which checks the files against the tag,
+signs, and uploads `MANIFEST` and `MANIFEST.sig`, and publishes the draft.
+
+**Release signatures.** `MANIFEST` is `key=value` lines: `format=1`, `product=agern`, `version`, `channel`
+(`stable` | `prerelease`, derived from the version), `date` (UTC time of the commit), `commit`, and
+`file=<sha256> <size> <name>` per file. `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y sign`, namespace
+`agern-release-manifest`, principal `agern-release`), so FIDO keys work. The trusted keys are `packaging/release-signers`,
+installed as `/usr/share/agern/release-signers` or `versions/<v>/release-signers`; only the installed,
+root-owned copy counts, in one strict line format, and without a key everything is refused.
+`scripts/package.sh` refuses to build a release while the file has none. One block of shell functions, the same
+in `packaging/agern` and `packaging/install.sh`, does every check: `verify_manifest` (signature first, then a
+strict parse), `check_release` (the version asked for, else a stable one), `allow_version` (not older than the
+installed version or its `BUILD` date; `--force` plus a confirmation on the terminal overrides), `verify_file`.
+Tests: `scripts/signed-release-test.sh`. Procedures: [INSTALL-LINUX.md §14](INSTALL-LINUX.md#14-release-signatures).
 
 **Installing and upgrading a host** (`packaging/`). `install.sh` either runs from an unpacked
-release or, downloaded alone, fetches the latest (or `--version`) release, verifies it against
-`SHA256SUMS` and runs the installer inside it. As root it creates the unprivileged service user
+release (only one that comes with its verified manifest, or with `--allow-unsigned`) or, downloaded alone, fetches
+the latest (or `--version`) release, verifies its signature with the keys in `--signers FILE` (or those of the
+installed version) and runs the installer inside it. As root it creates the unprivileged service user
 `agern` (the service never runs as root), unpacks to `/opt/agern/versions/<version>` with symlinks
 `current` and `previous`, creates `/etc/agern/agern.env` on first install (generated
 `FACTORY_MASTER_KEY`, mode `0600`, never overwritten or printed), creates the data directory
 (`/var/lib/agern`, macOS `/usr/local/var/agern`) and registers a service: systemd on Linux (the
 env file is root-owned and read via `EnvironmentFile`), launchd on macOS (`dk.egernet.agern`; the
-env file is owned by `agern` and read by `agern run`). `agern upgrade [version]` downloads a
-release, verifies its checksum, unpacks it, switches `current` (the old one becomes `previous`),
+env file is `root:agern 0640` and read by `agern run`). Without a service manager root starts the server as the
+service user, which opens its own log; the pid file is in the root-owned `run/`, and only a process of the service
+user is ever signalled. `agern upgrade [version]` downloads a
+release, verifies its signature and tarball, unpacks it, switches `current` (the old one becomes `previous`),
 restarts and waits for `/api/health` to report the new version — switching back automatically if
-it does not; `agern rollback` swaps `current` and `previous`. `AGERN_PREFIX` relocates everything
+it does not; `agern rollback` returns to `previous` after verifying it again: its signed manifest, the kept
+tarball, and the unpacked files against that tarball. `AGERN_PREFIX` relocates everything
 for an unprivileged, service-manager-less install (pid file), and `AGERN_RELEASE_BASE_URL`
 replaces `https://github.com/Egernet-CS/agern/releases` (any URL with the same `latest/download/…`
 and `download/v<version>/…` layout, `file://` included). Database migrations run on startup and
@@ -5683,11 +5702,11 @@ package version replaces the `-` that starts a pre-release with `~` so dpkg sort
 first (`1.3.0-rc.1` → `1.3.0~rc.1` < `1.3.0`). Depends: `default-jre-headless (>= 2:1.17) |
 java17-runtime-headless` (checked with `apt-cache` on all three: Debian 12's default is OpenJDK 17,
 Debian 13's and Ubuntu 24.04's 21; `openjdk-17/21-jre-headless` provide `java17-runtime-headless`),
-`git`, `ca-certificates`, `curl`, `passwd`; Recommends `postgresql`, `chromium` (the UI reviewers' headless browser,
+`git`, `ca-certificates`, `curl`, `openssh-client` (verifies releases), `passwd`; Recommends `postgresql`, `chromium` (the UI reviewers' headless browser,
 §6 "Screenshots"; on Ubuntu apt satisfies it with `chromium-browser`, a launcher for the snap, which `agern doctor`
 flags); Suggests `gh`. The `claude`
 CLI is not a dependency (`agern doctor` reports it and how to install it). Layout: `/usr/bin/agern`,
-`/usr/share/agern/{agern.jar,VERSION,env.example}`, `/usr/lib/systemd/system/{agern.service,
+`/usr/share/agern/{agern.jar,VERSION,BUILD,release-signers,env.example}`, `/usr/lib/systemd/system/{agern.service,
 agern-upgrade.service,agern-upgrade.timer}` (`/usr/lib`, not `/lib`: all targets are merged-/usr),
 `/etc/agern/agern.env`, `/var/lib/agern`, `/var/cache/agern`, logs in journald. The `agern`
 command detects the layout from where it lives (`<dir>/../share/agern/agern.jar` → deb, otherwise
@@ -5718,27 +5737,28 @@ test (network, writable `/var/lib/agern`, private `/tmp`, devices) but closes th
 `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `ProtectSystem=full`,
 `ProtectHome=true`, `ProtectProc=invisible`, kernel/cgroup/clock protection.
 
-**Upgrades of a deb install.** `agern upgrade [--channel stable|main] [--version X] [--file F]
-[--force]` (root): resolves `SHA256SUMS` of the release (`latest/download/`, `download/main-latest/`
-or `download/v<X>/`), downloads `agern_<semver>_all.deb` into root-only `/var/cache/agern/partial`,
-verifies the SHA-256 and the package's name, architecture and version, then installs with
+**Upgrades of a deb install.** `agern upgrade [--version X] [--file F [--allow-unsigned]] [--force]` (root):
+downloads the manifest of the release (`latest/download/` or `download/v<X>/`) into root-only
+`/var/cache/agern/partial` and verifies it, then the package, by size and SHA-256, before `dpkg-deb` reads its
+name, architecture and version, then installs that file with
 `apt-get install --allow-downgrades` (dependencies resolve) and waits for `/api/health` to report
 the new version — reinstalling the previous package if it does not. `--file` installs a package
-the admin names (copied root-only first; no checksum). The installed package and the one before
-it are kept as `/var/cache/agern/{current,previous}.deb`; `agern rollback` reinstalls
-`previous.deb` (downgrade). Without a cached copy of the version being replaced, `agern upgrade`
-fetches it from its release (`download/v<semver>/`, or `main-latest` while that still holds it;
-checksum- and version-verified), else rebuilds it with `dpkg-deb` from dpkg's own records
-(`/var/lib/dpkg/info/agern.{list,postinst,prerm,postrm,md5sums}`, `dpkg-query -s` for the control
-file) and the listed files under `/usr` — only when `dpkg --verify agern` is clean and every file is
-root-owned and not group/world-writable, so nothing the service user can write ends up in a package
-root installs. Failing both, it warns that no rollback copy was kept and `agern rollback` refuses
-with a pointer to `agern upgrade --version X.Y.Z --force`. Packages carry `DEBIAN/md5sums`. Without `--force`, upgrade and rollback refuse while the server is
+the admin names (copied root-only first), verified with the `MANIFEST` and `MANIFEST.sig` next to it, or without
+any check when `--allow-unsigned` is given too. The installed package and the last healthy one before
+it are kept as `/var/cache/agern/{current,previous}.deb` with `.manifest` and `.manifest.sig`; `agern rollback`
+verifies and reinstalls `previous.deb` (downgrade). Without a kept copy of the version being replaced,
+`agern upgrade` fetches it from its release (`download/v<semver>/`, verified the same way); if that fails it warns
+that no rollback copy was kept and `agern rollback` refuses with a pointer to
+`agern upgrade --version X.Y.Z --force`. Unsigned packages are never kept. What is known about versions is in
+`/var/cache/agern/versions.state` (tarball: `<prefix>/versions.state`), written by root: `healthy=` (seen
+running), `failed=` (did not come up: never a rollback target, never installed automatically again) and `skip=` (a
+person rolled back from it: not installed automatically again). Packages carry `DEBIAN/md5sums`. Without `--force`, upgrade and rollback refuse while the server is
 busy (below), refuse downgrades and do nothing when the version is installed. Downloads are
 anonymous (the repository is public); no token is ever used.
 
-**Channels.** `stable` is the latest GitHub release (`releases/latest` skips pre-releases). `main`
-is the rolling pre-release `main-latest`, which CI (`ci.yml`, job `publish-main`) replaces on every
+**Channels.** `stable` is the latest GitHub release (`releases/latest` skips pre-releases) and the only channel
+Agern installs from. The rolling pre-release `main-latest` is **unsigned** and for testing by hand
+(`--file … --allow-unsigned`). CI (`ci.yml`, job `publish-main`) replaces it on every
 push to `main` after the tests, the migration check (§6 "Database migrations") and the package smoke tests on Debian 12, Debian 13 and Ubuntu 24.04
 passed: it moves the tag `main-latest` to the commit and uploads the package and its `SHA256SUMS`
 (only when the commit is still the head of `main`). Main builds are versioned by
@@ -5749,14 +5769,15 @@ passed: it moves the tag `main-latest` to the commit and uploads the package and
 
 **Automatic upgrades.** `agern-upgrade.timer` (disabled by default; `agern auto-upgrade on|off|status`)
 runs `agern-upgrade.service` (root, `Type=oneshot`) every 15 minutes: `agern auto-upgrade run`
-reads `AGERN_UPGRADE_CHANNEL` (`stable`/`main`) and `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24)
-from `agern.env`, and when the channel has a newer version asks `GET /api/internal/activity` on
+reads `AGERN_UPGRADE_CHANNEL` (only `stable`; with `main` from an earlier version it fails with a message) and `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24)
+from `agern.env`, and when there is a newer signed release that has not failed here asks `GET /api/internal/activity` on
 `127.0.0.1` whether a restart is safe. *Idle* means no run in progress and no agent starting or
 mid-turn — the same states a restart would fail; a stopped server counts as idle, a running
 server that does not answer as busy. Busy: postpone to the next tick (state in
 `/var/cache/agern/auto-upgrade.state`). Waiting longer than the maximum for the same version:
 give up on that version with a warning-priority journal message; a newer version starts a new
-wait. Idle: download and verify, look once more, install as above. The endpoint was chosen over
+wait. Idle: download and verify, look once more, install as above. A failed download or `apt` run is retried after
+30 minutes times the number of failures (at most 4 hours); three failed `apt` runs count as `failed=`. The endpoint was chosen over
 reading the database from the script because it needs no database credentials or `psql` in the
 root path and reflects exactly the states the server itself treats as unfinished.
 
@@ -5780,7 +5801,7 @@ state and the rules; one lock serialises the events and the decisions that depen
   version X." and `resume_at` = now + 20 minutes, and the server overwrites `<FACTORY_DATA_DIR>/upgrade-request`
   with the time (errors are logged). The paused release leaves the server idle.
 - *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
-  timer) starts `agern-upgrade.service` within seconds. The file is only a signal; nothing in it is read. With
+  timer) starts `agern-upgrade.service` within seconds. The file is only a signal: root never opens it, so its contents, or a symbolic link in its place, change nothing. With
   another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
   The `agern` user (every agent) can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
   `TriggerLimitBurst=3` (systemd 250+; the server asks once per pause). Past the limit systemd puts the path unit
@@ -5789,7 +5810,7 @@ state and the rules; one lock serialises the events and the decisions that depen
   start limit (`StartLimitIntervalSec=60s`, `StartLimitBurst=15`) is far above what the path unit and the timer can
   start together, because a start limit counts, and would refuse, the timer's starts as well. A run that finds the
   release's `.deb` already downloaded and verified by an earlier, postponed run (root-only `/var/cache/agern`,
-  same SHA-256) does not download it again, so an extra run costs one `SHA256SUMS` request.
+  same SHA-256) does not download it again, so an extra run costs two small requests (manifest and signature).
 - *Accepted install.* Upgrade-paused releases lose their `resume_at` and get the installing note; new runs
   (`Orchestrator.create`: new, release and retried runs) are refused with 409 `upgrade_in_progress` ("Agern is
   installing version X and restarts in a moment. Try again in a few minutes."). Other ways back into progress (a
@@ -5817,15 +5838,15 @@ state and the rules; one lock serialises the events and the decisions that depen
 **Security boundary.** Agents run as `agern` with permissions bypassed, so the `agern` user is
 treated as hostile towards root: it has no sudo rules (the package adds none; `agern doctor`
 fails on `sudo`/`wheel`/`admin` membership and warns about root-equivalent groups such as
-`docker`); the service cannot gain privileges (above); only root installs packages, and only a
-release package that matches its `SHA256SUMS` or a file the admin passes — an agent can build a
+`docker`); the service cannot gain privileges (above); only root installs packages, and only the
+package of a release signed with a trusted key, or a file the admin passes with `--allow-unsigned` — an agent can build a
 `.deb` but cannot have it installed. Nothing the `agern` user can write is executed or sourced by
 root on the upgrade path: units and `/usr/bin/agern` are root-owned package files, the timer runs
 with systemd's default `PATH`, `agern.env` is parsed as data (only known keys, set without
 `export`, and only when it is root-owned and not group/world-writable), downloads and state live
 in root-only `/var/cache/agern`, and root never runs a program found via the agents' `PATH`
-(`agern doctor` only looks those up). The checksum guards against corrupt downloads, not against
-a compromised GitHub release; the activity answer is advisory (it decides when, never what).
+(`agern doctor` only looks those up). The signature is made offline, so a compromised GitHub
+release, repository token or CI run cannot get anything installed by itself; the activity answer is advisory (it decides when, never what).
 The upgrade protocol keeps it that way: `/api/internal/upgrade` is host-local and unauthenticated like the activity
 endpoint, so agents on the host can call it, and everything it carries is advisory and validated (a strict version
 pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A faked event can delay or pause work on

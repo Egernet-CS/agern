@@ -1,7 +1,7 @@
 \chapter{Upgrading}\label{ch:upgrade}
 
 \emph{You want to install new versions of Agern safely, and go back if one misbehaves.} The
-\cmd{agern} command downloads a version from GitHub, verifies its checksum, installs it with
+\cmd{agern} command downloads a version from GitHub, verifies its signature, installs it with
 \cmd{apt-get}, restarts Agern and waits until it answers with the new version. If it does not come
 up, the previous version is reinstalled automatically.
 
@@ -16,16 +16,14 @@ up, the previous version is reinstalled automatically.
 
 \screenshot[0.45\linewidth]{48-user-menu-desktop}{The user menu with the running version (here the demo's).}{user-menu}
 
-There are two \term[channel]{channels}:
+Agern installs tagged releases such as \texttt{1.4.0}, the \term[channel]{channel} \textbf{stable}. Releases with
+a suffix, such as \texttt{1.5.0-rc.1}, are pre-releases and are only installed when you name them. Every
+release is signed by Agern's maintainers, and Agern installs it only when the signature fits a release key
+that came with the version you already run.
 
-\begin{itemize}
-  \item \textbf{stable} (the default): tagged releases such as \texttt{1.4.0}. Releases with a suffix,
-    such as \texttt{1.5.0-rc.1}, are pre-releases and are only installed when you name them.
-  \item \textbf{main}: the rolling build \texttt{main-latest}, rebuilt after every change merged into
-    Agern's \texttt{main} branch. Its versions look like \texttt{1.4.1-main.20261119101500.g1a2b3c4}:
-    after the last release, before the next, in commit order. Choose it only for a factory whose
-    users accept that a bad merge reaches them minutes later.
-\end{itemize}
+The rolling build \texttt{main-latest}, rebuilt after every change merged into Agern's \texttt{main} branch, is not
+signed. Its versions look like \texttt{1.4.1-main.20261119101500.g1a2b3c4}. It is for testing only and never
+installed by itself.
 
 \section{Upgrade by hand}\label{sec:upgrade}
 
@@ -34,15 +32,13 @@ There are two \term[channel]{channels}:
 \begin{lstlisting}
 sudo agern upgrade
 \end{lstlisting}
-    Or to a specific release, or to the newest build of \texttt{main}:
+    Or to a specific release:
 \begin{lstlisting}
 sudo agern upgrade --version 1.4.0
-sudo agern upgrade --channel main
 \end{lstlisting}
-  \item If you installed a build of \texttt{main} because there was no release yet
-    (section~\ref{sec:install-deb}), stay on that channel: \cmd{sudo agern upgrade --channel main}.
-    Without a tagged release, a plain \cmd{agern upgrade} fails with
-    \msg{agern: error: download failed: \ldots/releases/latest/download/SHA256SUMS}.
+  \item If Agern says that no trusted release key is configured, or that the release is not signed by a
+    trusted key, nothing was changed. An Agern from before signed releases must be brought over once by hand:
+    \repodoc{INSTALL-LINUX.md\#14-release-signatures}{\texttt{INSTALL-LINUX.md}, section~14}.
   \item If runs or agents are working, Agern refuses, because a restart fails runs in progress:
     \msg{agern: error: not restarting now, the server is busy: 1 run(s) in progress, 2 agent(s)
     working. Try again later, or use -{}-force (interrupted runs fail)}. Wait, or add
@@ -63,6 +59,9 @@ sudo agern rollback
 \end{lstlisting}
 \end{enumerate}
 
+Only a signed version that ran without problems here is kept. Automatic upgrades do not bring the version you left
+back; they install the next release.
+
 A rollback does not undo database changes. Rolling back across a change of the database schema is
 only safe if the older version tolerates the newer schema.
 
@@ -72,10 +71,9 @@ Agern can install new versions by itself, when nobody's work is in progress or b
 release.
 
 \begin{enumerate}
-  \item Turn it on, optionally for the main channel:
+  \item Turn it on:
 \begin{lstlisting}
 sudo agern auto-upgrade on
-sudo agern auto-upgrade on --channel main
 \end{lstlisting}
   \item Every 15 minutes a timer looks for a newer version. It installs it as soon as no run is
     queued, specifying, building, reviewing or approving and no agent is starting or mid-turn. Runs
@@ -123,5 +121,4 @@ suits you. Details:
 \repodoc{INSTALL-LINUX.md\#8-upgrades-rollback-and-automatic-upgrades}{\texttt{INSTALL-LINUX.md}, section~8}.
 
 \whatyouhave
-You know which version runs, how to upgrade by hand or automatically, from releases or from
-\texttt{main}, and how to roll back. Next, protect your data: chapter~\ref{ch:backup}.
+You know which version runs, how to upgrade by hand or automatically, and how to roll back. Next, protect your data: chapter~\ref{ch:backup}.

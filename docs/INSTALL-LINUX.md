@@ -24,6 +24,7 @@ is described in the [README](../README.md#production-install); do not mix the tw
 - [11. Security boundary](#11-security-boundary)
 - [12. Developing Agern with Agern](#12-developing-agern-with-agern)
 - [13. Sandboxes](#13-sandboxes)
+- [14. Release signatures](#14-release-signatures)
 - [Appendix: Proxmox](#appendix-proxmox)
 
 ## 1. The machine
@@ -57,19 +58,37 @@ it resolves to `chromium-browser`, only a launcher for the chromium snap; `agern
 
 ## 3. Install the package
 
-Download the latest release's package and its checksums, verify and install. `apt` (not `dpkg -i`)
+Download the latest release, check its signature and install it. `apt` (not `dpkg -i`)
 resolves the dependencies: a Java 17+ runtime (`default-jre-headless`: OpenJDK 17 on Debian 12,
-21 on Debian 13 and Ubuntu 24.04), `git`, `curl`, `ca-certificates`.
+21 on Debian 13 and Ubuntu 24.04), `git`, `curl`, `ca-certificates`, `openssh-client`.
+
+This first check is yours to make: the machine has no Agern yet, so nothing on it knows Agern's release
+key. From then on `agern upgrade` checks every release against the key(s) that came with the installed
+package ([section 14](#14-release-signatures)).
 
 ```sh
-cd /tmp
+cd "$(mktemp -d)"
 base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
+curl -fsSLO "$base/MANIFEST" && curl -fsSLO "$base/MANIFEST.sig"
+curl -fsSLO https://raw.githubusercontent.com/Egernet-CS/agern/main/packaging/release-signers
+
+# 1. The key. Compare the fingerprint(s) with the ones you got from the maintainers some other way than
+#    GitHub (in person, by phone, a signed mail). Stop if they differ, or if you have nothing to compare with.
+grep '^agern-release ' release-signers | cut -d' ' -f3- | ssh-keygen -lf -
+
+# 2. The signature. Must print: Good "agern-release-manifest" signature for agern-release ...
+ssh-keygen -Y verify -f release-signers -I agern-release -n agern-release-manifest -s MANIFEST.sig <MANIFEST
+
+# 3. Only now read the manifest (is it the version and date you expect?), get the package and check it.
+cat MANIFEST
+deb=$(sed -n 's/^file=.* \(agern_[^ ]*_all\.deb\)$/\1/p' MANIFEST)
 curl -fsSLO "$base/$deb"
-sha256sum --check --ignore-missing SHA256SUMS
+sed -n 's/^file=\([0-9a-f]*\) [0-9]* /\1  /p' MANIFEST | sha256sum --check --ignore-missing   # agern_…: OK
 sudo apt install "./$deb"
 ```
+
+`SHA256SUMS` in a release only detects a broken download. It comes from the same place as the package and
+proves nothing about who made it.
 
 The package installs:
 
@@ -79,7 +98,8 @@ The package installs:
 | `/usr/share/agern/agern.jar` | the server, frontend embedded |
 | `/etc/agern/agern.env` | configuration, `root:agern 0640`. Created on the first install with a freshly generated `FACTORY_MASTER_KEY` (never printed); **never overwritten** by upgrades |
 | `/var/lib/agern` | data: git workspaces, per-user homes; home of the `agern` user (`agern:agern 0750`) |
-| `/var/cache/agern` | the installed and the previous package, for rollback (root only) |
+| `/usr/share/agern/release-signers` | the public release key(s) this installation trusts ([section 14](#14-release-signatures)) |
+| `/var/cache/agern` | the installed and the previous package with their signed manifests, for rollback (writable by root only) |
 | `agern.service` | the server, as the unprivileged system user `agern`; enabled, but not started until configured |
 | `agern-upgrade.timer`, `agern-upgrade.path` | automatic upgrades, **off** by default (the path unit starts an upgrade check as soon as a release pauses for one) |
 | logs | journald: `agern logs [-f]` or `journalctl -u agern` |
@@ -218,47 +238,70 @@ headers) is summarised in [README.md, "Security: read this first"](../README.md#
 ## 8. Upgrades, rollback and automatic upgrades
 
 ```sh
-sudo agern upgrade                       # latest release (stable channel)
+sudo agern upgrade                       # latest release
 sudo agern upgrade --version 1.4.0       # a specific release
-sudo agern upgrade --channel main        # the newest build of main (see §12)
-sudo agern upgrade --file ./agern_1.4.0_all.deb   # a package you have (no checksum check)
+sudo agern upgrade --file ./agern_1.4.0_all.deb   # a downloaded release, with MANIFEST and MANIFEST.sig next to it
 sudo agern rollback                      # reinstall the previous package
 agern version
 ```
 
-`agern upgrade` downloads `SHA256SUMS` and the package from the GitHub release (anonymously; the
-repository is public), verifies the SHA-256 (refusing on a mismatch before anything changes),
-installs with `apt-get install`, so new dependencies resolve, and waits until `/api/health`
-reports the new version — reinstalling the previous package automatically if it does not come up.
-It refuses while pipeline runs or agents are active (a restart fails runs in progress); `--force`
-overrides that, reinstalls the installed version and allows a downgrade. The installed package and
-the one before it are kept in `/var/cache/agern` for `agern rollback`. When the version being
-replaced was installed some other way (the first `apt install`, a main build that has since moved
-on), `agern upgrade` downloads it again from its release if it can, and otherwise rebuilds the
-package from the installed files (only when `dpkg --verify agern` finds them unchanged). If neither
-works it says that no rollback copy could be kept, and `agern rollback` then refuses and points to
-`agern upgrade --version X.Y.Z --force`. Database migrations run on startup and are not undone by a
-rollback.
+`agern upgrade` downloads the release's `MANIFEST` and `MANIFEST.sig` (anonymously; the repository is
+public) and checks the signature with the installed release keys before it looks at anything else
+([section 14](#14-release-signatures)). The manifest must be for the version asked for (without one: a
+stable release), and not older, by version or build date, than what is installed. Then it downloads the
+package into a root-only directory, checks its size and SHA-256 against the manifest, installs that
+same file with `apt-get install`, so new dependencies resolve, and waits until `/api/health` reports the
+new version. Any mismatch stops it before `dpkg` or `apt` has read the package. Without a trusted
+release key it refuses every release.
 
-You can also upgrade with plain `apt install ./agern_….deb`; the configuration is never touched
-either way.
+It also refuses while pipeline runs or agents are active (a restart fails runs in progress); `--force`
+overrides that and reinstalls the installed version. A **downgrade** needs `--force` *and* typing the version
+on the terminal: an old release stays validly signed, so going back to its known holes must be a person's
+decision. (Before, `--force` alone was enough; scripts that downgrade no longer work unattended.)
+
+**Rollback.** The installed package and the one before it are kept in `/var/cache/agern` with their signed
+manifests, and `agern rollback` verifies them again before it reinstalls. Only a version that was seen running
+healthy here is kept; one that did not come up after its installation is replaced by the version
+before it at once, never becomes the rollback target, and is not installed automatically again. When the
+version being replaced was installed some other way (the first `apt install`), `agern upgrade` downloads
+its signed release again. If there is none (an unsigned build), it says so: then neither `agern rollback`
+nor the automatic rollback can return to it, and the way back is `agern upgrade --version X.Y.Z --force`.
+After `agern rollback` the timer does not bring the version you left back; a newer release it installs.
+Database migrations run on startup and are not undone by a rollback.
+
+**A package that is not signed**, such as a build of `main` or your own, is only installed from a local
+file and only when you say so:
+
+```sh
+sudo agern upgrade --file ./agern_….deb --allow-unsigned
+```
+
+Its maintainer scripts run as root, so do this only with a package you built or checked. There is no such option
+for downloads or automatic upgrades, and unsigned packages are not kept for a rollback.
+
+You can also upgrade with plain `apt install ./agern_….deb` (`apt` checks no signature: do steps 1–3 of
+[section 3](#3-install-the-package) yourself); the configuration is never touched either way.
 
 **Automatic upgrades** (opt-in):
 
 ```sh
-sudo agern auto-upgrade on                  # channel from AGERN_UPGRADE_CHANNEL (default stable)
-sudo agern auto-upgrade on --channel main   # also stores the channel in agern.env
+sudo agern auto-upgrade on                  # signed stable releases, the only channel
 agern auto-upgrade status                   # channel, next check, waiting/given up, the server's view, recent log
 sudo agern auto-upgrade off
 ```
 
-`agern-upgrade.timer` runs every 15 minutes (as root). When the channel has a newer version, it
-asks the server (on loopback) whether anybody's work is in progress: runs in `queued`, `spec`,
+`agern-upgrade.timer` runs every 15 minutes (as root). It installs only the latest signed
+stable release, never a pre-release, a downgrade or a build of `main`; with `AGERN_UPGRADE_CHANNEL=main`
+left from an earlier version it installs nothing and fails with a message
+(`sudo agern auto-upgrade on --channel stable`). When there is a newer version, it asks the server (on loopback) whether anybody's work is in progress: runs in `queued`, `spec`,
 `building`, `reviewing` or `approving`, or agents that are starting or mid-turn. Runs waiting for a
 human and chats between turns survive a restart and do not count. While busy it postpones to the
 next tick; after `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24) of waiting for the same version it
 gives up on that version with a warning in the journal (`journalctl -u agern-upgrade -p warning`)
 — a newer version starts a new wait, and `sudo agern upgrade` installs it whenever you like.
+A version that did not come up is not tried again automatically. A failed download or `apt` run is tried
+again after 30 minutes, then an hour, and so on (at most 4 hours apart); after three failed `apt` runs that
+version is left alone too. `agern auto-upgrade status` as root lists these versions.
 
 A building release is never idle at a timer tick, so the timer also reports what it found to the
 server (`POST /api/internal/upgrade` on loopback). When a newer version is waiting and no other run
@@ -348,9 +391,10 @@ reach:
   without `NoNewPrivileges`, so that `newuidmap`/`newgidmap` can map the subordinate ids root gave
   `agern` — ids that belong to no account. Its socket is `agern`'s alone. No rootful Podman, no
   `docker` group, no privileged helper, no sudo rule.
-- **Only root installs packages**, by hand or through the root-owned timer, and only an
-  `agern_*.deb` from a GitHub release whose SHA-256 matches the release's `SHA256SUMS`, or a file
-  the administrator names with `--file`. An agent can build a `.deb` but cannot get it installed.
+- **Only root installs packages**, by hand or through the root-owned timer, and only the package of a
+  release whose manifest is signed by a key in the root-owned `release-signers` file (section 14), or a
+  file the administrator names with `--file … --allow-unsigned`. An agent can build a `.deb`, and even
+  someone who can edit the GitHub release cannot get another one installed.
 - **Nothing the `agern` user can write is executed or sourced by root** on the upgrade path: the
   units and `/usr/bin/agern` are root-owned package files; `/etc/agern/agern.env` is
   `root:agern 0640` (readable by the service, which has these values in its environment anyway)
@@ -363,7 +407,12 @@ reach:
   validated (strict version pattern, bounded message) and can at most pause or delay work on this
   host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
   `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs,
-  at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted).
+  at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted). That run takes no
+  version, channel, URL, force or rollback from anywhere the `agern` user can write.
+- **What remains:** the `agern` user runs the server, so an agent can claim to be busy (delaying an
+  upgrade until `AGERN_UPGRADE_MAX_WAIT_HOURS`, after which that version waits for you) or break the server
+  right after an upgrade (the previous healthy version is then reinstalled, once per version). It cannot
+  choose what is installed. Watch `agern auto-upgrade status` and `journalctl -u agern-upgrade`.
 
 ## 12. Developing Agern with Agern
 
@@ -375,26 +424,18 @@ organization that contains the `agern` repository, and the loop is:
 2. **CI** on `main` builds, tests and smoke-tests a `.deb` on Debian 12, Debian 13 and Ubuntu 24.04
    and publishes it as the rolling pre-release **`main-latest`**, versioned
    `<next>-main.<commit time UTC>.g<sha>` (package version `<next>~main.<time>.g<sha>`, so it sorts
-   after the last release, before the next one, and in commit order).
-3. With `sudo agern auto-upgrade on --channel main`, the **timer** notices the new build within
-   15 minutes and installs it **as soon as no run or agent is busy** — including the run that
-   produced it, which has finished by then.
-4. A tag `v1.5.0` (`scripts/release.sh 1.5.0`) publishes a normal release; the main channel moves
-   on to `1.5.1~main.…`, and a stable host upgrades to `1.5.0`.
+   after the last release, before the next one, and in commit order). These builds are **not signed**:
+   everything merged to `main` ends up there without a person looking at the result, so no Agern
+   installs them by itself. To try one, on a machine you can afford to lose: download it and
+   `sudo agern upgrade --file <package> --allow-unsigned`.
+3. A release is a decision of a person: `scripts/release.sh 1.5.0` pushes the tag `v1.5.0`, the release
+   workflow builds a **draft**, and whoever holds a release key checks and signs it on their own machine
+   (section 14) and publishes it.
+4. Hosts with `sudo agern auto-upgrade on` install it within 15 minutes, **as soon as no run or agent is
+   busy**. A host on a `main` build takes the next release too: it sorts after the builds before it.
 
-**`main` or `stable`?**
-
-| | `main` | `stable` |
-|---|---|---|
-| What you run | every merged change, minutes after the merge | tagged releases only |
-| Risk | a bad merge reaches the factory itself; it may break the very runs that would fix it | releases are cut deliberately |
-| Recovery | `sudo agern rollback` (the previous build is kept), or `agern upgrade --version <last release> --force` | `sudo agern rollback` |
-| Good for | a factory dedicated to developing Agern, watched by its developers | a factory others depend on |
-
-Practical advice for `main`: keep at least one person able to reach the machine over SSH (the
-web UI may be what broke), keep `AGERN_UPGRADE_MAX_WAIT_HOURS` moderate so long runs are not
-interrupted, and remember that database migrations are not undone by a rollback — a migration
-merged to `main` is effectively released on this machine.
+Keep at least one person able to reach the machine over SSH (the web UI may be what broke), and remember
+that database migrations are not undone by a rollback.
 
 ## 13. Sandboxes
 
@@ -578,6 +619,74 @@ It prints `PASS`/`FAIL` per check: enabling and the self-test, `agern doctor`, t
 hardened unit) reaching the sandbox service, the Podman integration test run as `agern` inside
 `agern.service` (needs a JDK; one is installed if missing), an upgrade keeping sandboxes on,
 pruning, disabling and purging.
+
+## 14. Release signatures
+
+A release on GitHub can be changed by everyone, and every token, that may write to the repository. So
+Agern does not trust GitHub for what it installs as root. Every release carries
+
+- `MANIFEST`: format, product, version, channel (`stable`, or `prerelease` for versions with a suffix), build
+  date (the time of the commit), commit, and SHA-256 and size of every file;
+- `MANIFEST.sig`: a signature of that file made with `ssh-keygen -Y sign` (namespace
+  `agern-release-manifest`) by a person, on their own machine, with a key that is not on GitHub or in CI.
+
+The public keys an installation accepts are in its own `/usr/share/agern/release-signers` (tarball installs:
+`/opt/agern/current/release-signers`), root-owned, installed with the package. Keys in a download are never
+used to check that download. `sudo agern doctor` prints their fingerprints. With no key in the file, or with a
+file others can write, every upgrade and download is refused.
+
+### Moving an existing installation to signed releases
+
+An Agern from before signatures has no key and does not check any. Bring it over **once, by hand**:
+
+1. `sudo agern auto-upgrade off`: the old version would install whatever the release holds.
+2. Get the fingerprint of the release key from the maintainers some other way than GitHub.
+3. Do steps 1–3 of [section 3](#3-install-the-package) on the machine, comparing the fingerprint, down to
+   `sudo apt install "./$deb"`. This replaces the package and keeps the configuration and data. (It restarts
+   the server: pick a quiet moment.)
+4. `sudo agern doctor` must list the same fingerprint(s) under "trusted release keys".
+5. `sudo agern auto-upgrade on --channel stable`, if you want automatic upgrades.
+
+The version you came from has no signed package, so `agern rollback` cannot return to it; keep its `.deb` if
+you may need it (`agern upgrade --file … --allow-unsigned --force`).
+
+Tarball installs: put the checked `release-signers` file in a root-owned directory and run the new
+`install.sh` (checked against the manifest like the package above) with it, once:
+
+```sh
+sudo install -m 0600 -o root release-signers /root/agern-release-signers
+sudo bash install.sh --signers /root/agern-release-signers
+```
+
+### Signing a release (maintainers)
+
+Create the key once, preferably on a FIDO security key, where it cannot be copied. Make a second one as a
+backup, kept somewhere else, and add both:
+
+```sh
+ssh-keygen -t ed25519-sk -O verify-required -C "agern release key 1" -f ~/.ssh/agern-release-1
+# packaging/release-signers, one line per key:
+printf 'agern-release namespaces="agern-release-manifest" %s\n' "$(cat ~/.ssh/agern-release-1.pub)"
+ssh-keygen -lf ~/.ssh/agern-release-1.pub    # the fingerprint to give to administrators, not only on GitHub
+```
+
+Then for every release:
+
+```sh
+scripts/release.sh 1.5.0                                          # tag; the workflow builds a draft
+scripts/sign-release.sh --key ~/.ssh/agern-release-1 1.5.0        # download, check, show, sign, upload
+gh release edit v1.5.0 --draft=false                              # publish
+```
+
+`sign-release.sh` compares every script, unit and key file in the packages with the tag, but it cannot do so for
+`agern.jar`: the signature says "this is what CI built from that commit, and I meant to release it". Look at
+what changed since the last release before you sign, and at the hashes in the workflow's summary.
+
+**Rotation.** Hosts check with the keys of the version they run. Add the new key next to the old one, publish at
+least one release signed with the **old** key, then sign with the new one, and remove the old line later. A host
+that skipped that release needs the manual step above. **A lost or stolen key:** publish a release without its
+line, signed with the backup key, and tell administrators to install it at once; a host accepts the stolen key
+until it runs that release.
 
 ## Appendix: Proxmox
 

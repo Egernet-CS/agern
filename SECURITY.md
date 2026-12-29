@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-Security fixes go into `main` (published as the `main-latest` pre-release) and the latest release.
-Older releases get no fixes: upgrade to the latest release.
+Security fixes go into `main` and the latest signed release. The `main-latest` pre-release is an unsigned
+test build and not a way to get fixes. Older releases get no fixes: upgrade to the latest release.
 
 ## Reporting a vulnerability
 
@@ -29,6 +29,13 @@ to you, open a public issue that only asks for a private contact, without any de
 
 We acknowledge the report, prepare a fix privately in a GitHub security advisory, and publish it
 with the release that fixes it. We credit you in the advisory if you want.
+
+## Releases and upgrades
+
+Every release is signed offline with a key that is not on GitHub or in CI, and an installed Agern installs only
+releases signed by a key it was installed with; see
+[docs/INSTALL-LINUX.md, "Release signatures"](docs/INSTALL-LINUX.md#14-release-signatures). Getting an
+installation to install anything else, without an administrator using `--allow-unsigned`, is a vulnerability.
 
 ## Known limits that are not vulnerabilities
 

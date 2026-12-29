@@ -45,7 +45,7 @@ first project, chat, pipeline run and release, and on to upgrades, backups and t
 Download `agern-manual-<version>.pdf` from the assets of the
 [latest release](https://github.com/Egernet-CS/agern/releases/latest), or from the
 [`main-latest`](https://github.com/Egernet-CS/agern/releases/tag/main-latest) pre-release for the
-`main` channel.
+unsigned test builds of `main`.
 
 Its LaTeX sources are in [`docs/manual/`](docs/manual/); the screenshots are taken from the mock app
 by `web/scripts/screenshots.mjs`, never committed. To build it yourself you need Node.js (24), the
@@ -284,9 +284,8 @@ develops Agern with Agern is set up. Step by step, from an empty VM (Proxmox not
 
 ```sh
 sudo apt install postgresql
-base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS" && deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
-curl -fsSLO "$base/$deb" && sha256sum --check --ignore-missing SHA256SUMS
+# download the latest release, check the release key's fingerprint and the signature, then install:
+#   docs/INSTALL-LINUX.md, section 3
 sudo apt install "./$deb"
 sudo agern setup-db                 # role, database, FACTORY_DB_* in /etc/agern/agern.env
 sudoedit /etc/agern/agern.env       # FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL, FACTORY_ADMINS, FACTORY_AUTH
@@ -302,7 +301,7 @@ sudo agern doctor && sudo agern start
 - Recommended: a headless browser (`chromium`, `chromium-browser`, `google-chrome`) on that `PATH`, so the
   UX and UI design reviewers can run the app under review and attach screenshots (`agern doctor` checks it)
 - Optional: the OpenAI `codex` CLI, for users who generate images with their ChatGPT login (`FACTORY_CODEX_BIN`)
-- `curl`, `tar` and `openssl` for the installer
+- `curl`, `tar`, `openssl` and `ssh-keygen` (OpenSSH) for the installer
 
 **1. Database.** Create a role and a database (Flyway creates and migrates the schema on startup):
 
@@ -311,17 +310,19 @@ sudo -u postgres createuser --pwprompt factory
 sudo -u postgres createdb --owner=factory factory
 ```
 
-**2. Install** the latest release (the installer downloads the release tarball and verifies it
-against the release's `SHA256SUMS`):
+**2. Install** the latest release (the installer downloads the release tarball and verifies its
+signature). It needs the public release key(s) in a root-owned file, whose fingerprint you checked with the
+maintainers some other way than GitHub, and `install.sh` itself must match the signed manifest: steps 1–3 of
+[docs/INSTALL-LINUX.md §3](docs/INSTALL-LINUX.md#3-install-the-package) show how to check both.
 
 ```sh
 curl -fsSLO https://github.com/Egernet-CS/agern/releases/latest/download/install.sh
-sudo bash install.sh                    # or: sudo bash install.sh --version 1.2.3
+sudo bash install.sh --signers /root/agern-release-signers      # and optionally: --version 1.2.3
 ```
 
 This creates the unprivileged service user `agern`, installs to `/opt/agern`, links
 `/usr/local/bin/agern` (when that directory exists), writes `/etc/agern/agern.env` with a freshly generated
-`FACTORY_MASTER_KEY` (mode `0600`, never overwritten by later installs, the key is never printed)
+`FACTORY_MASTER_KEY` (not readable by other users, never overwritten by later installs, the key is never printed)
 and registers the service (`agern.service`, or `dk.egernet.agern` in `/Library/LaunchDaemons`).
 It does not start Agern on a first install.
 
@@ -419,50 +420,56 @@ agern upgrade                 # latest release      — or: agern upgrade 1.2.3
 agern rollback                # back to the previous version
 agern doctor
 # .deb installs also:
-agern upgrade --channel main  # newest build of main;  --file ./agern_1.2.3_all.deb  installs a file
+agern upgrade --file ./agern_1.2.3_all.deb   # a local file (signed, or with --allow-unsigned)
 agern setup-db                # PostgreSQL role and database on the local server
-agern auto-upgrade on|off|status   # install new versions automatically when no agent is working
+agern auto-upgrade on|off|status   # install new signed releases automatically when no agent is working
 ```
 
-On `.deb` installs `agern upgrade` verifies the package against the release's `SHA256SUMS`,
+On `.deb` installs `agern upgrade` verifies the release's signature and the package,
 installs it with `apt-get` and keeps the previous package for `agern rollback`; it waits while
 runs or agents are active (`--force` overrides). See
 [docs/INSTALL-LINUX.md §8](docs/INSTALL-LINUX.md#8-upgrades-rollback-and-automatic-upgrades).
 For tarball installs:
 
-`agern upgrade` downloads the release tarball from GitHub Releases, verifies its SHA-256 against
-the release's `SHA256SUMS` (refusing on mismatch before anything changes), unpacks it next to the
+`agern upgrade` downloads the release tarball from GitHub Releases, verifies the release's signature and
+the tarball (refusing before anything is unpacked), unpacks it next to the
 current version, switches `current` (the old one becomes `previous`), restarts and waits until
 `/api/health` reports the new version. If it does not, it switches back and restarts the previous
 version automatically. Database migrations run on startup; a rollback does not undo them, so
 rolling back across a schema change is only safe if the older version tolerates the newer schema.
 Unfinished pipeline runs are marked failed when the server restarts (v1).
 
-The checksum protects against corrupted or truncated downloads; it comes from the same GitHub
-release as the tarball, so it is not a signature.
+Releases are signed offline by a maintainer; an installed Agern trusts only the release keys it was
+installed with, not GitHub ([docs/INSTALL-LINUX.md §14](docs/INSTALL-LINUX.md#14-release-signatures), also for
+installations from before signatures). `SHA256SUMS` only detects broken downloads.
 
 ## Releasing
 
 ```sh
-scripts/release.sh 1.2.0              # or --dry-run first
+scripts/release.sh 1.2.0              # or --dry-run first; tags, and GitHub builds a draft
+scripts/sign-release.sh --key <key> 1.2.0    # checks and signs the draft on your machine
+gh release edit v1.2.0 --draft=false         # publish
 ```
 
 The script checks that the version is semantic, the tree is clean, you are on `main` and level with
 `origin/main`, and the tag does not exist; then it creates and pushes the annotated tag `v1.2.0`.
 Nothing is built locally. The [release workflow](.github/workflows/release.yml) then runs the
 frontend checks and server tests, builds the jar with that version (`scripts/package.sh`, which you
-can also run locally; `--deb` needs `dpkg-deb`) and publishes a GitHub Release with
+can also run locally; `--deb` needs `dpkg-deb`) and creates a **draft** GitHub Release with
 `agern-1.2.0.tar.gz`, `install.sh`, `agern_1.2.0_all.deb`, `SHA256SUMS` and the manual
-`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). Versions with a suffix
+`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). `sign-release.sh` adds `MANIFEST` and
+`MANIFEST.sig`; without them no Agern installs the release. The build fails while
+[`packaging/release-signers`](packaging/release-signers) has no key. Versions with a suffix
 (`1.3.0-rc.1`) become pre-releases, which `agern upgrade` without a version ignores. Every push to
-`main` also publishes a `.deb` and the manual as the rolling pre-release `main-latest` (the `main` channel).
+`main` also publishes a `.deb` and the manual as the rolling pre-release `main-latest`: unsigned, for
+testing only, never installed by `agern upgrade`.
 
 ## Repository
 
 ```
 server/      Kotlin + Ktor backend          web/        React + TypeScript frontend
 packaging/   installer, agern CLI, service units, deb/ (Debian package)
-scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
+scripts/     release.sh, sign-release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
              flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
              manual/ (the getting-started manual, LaTeX)

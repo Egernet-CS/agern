@@ -23,27 +23,37 @@ sudo apt install postgresql
 
 \section{Download, verify and install the package}\label{sec:install-deb}
 
-Every release of Agern on GitHub carries the package \texttt{agern\_<version>\_all.deb} and a file
-\texttt{SHA256SUMS} with its checksum.
+Every release of Agern on GitHub carries the package \texttt{agern\_<version>\_all.deb}, a file
+\texttt{MANIFEST} with its checksum, and \texttt{MANIFEST.sig}, the maintainers' signature of that file. Ask the
+maintainers for the fingerprint of their release key first, some other way than through GitHub.
 
 \begin{enumerate}
-  \item Download the checksums of the latest release and, from them, the package:
+  \item Download the manifest of the latest release, its signature and the public release key:
 \begin{lstlisting}
-cd /tmp
+cd "$(mktemp -d)"
 base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
+curl -fsSLO "$base/MANIFEST"
+curl -fsSLO "$base/MANIFEST.sig"
+raw=https://raw.githubusercontent.com/Egernet-CS/agern
+curl -fsSLO "$raw/main/packaging/release-signers"
+\end{lstlisting}
+  \item Show the key's fingerprint and compare it with the one you were given. Stop if it differs:
+\begin{lstlisting}
+grep '^agern-release ' release-signers | cut -d' ' -f3- \
+  | ssh-keygen -lf -
+\end{lstlisting}
+  \item Check the signature. The command must print \texttt{Good "agern-release-manifest" signature}:
+\begin{lstlisting}
+ssh-keygen -Y verify -f release-signers -I agern-release \
+  -n agern-release-manifest -s MANIFEST.sig <MANIFEST
+\end{lstlisting}
+  \item Download the package and check it against the manifest. The last command must print the package
+    name followed by \texttt{OK}:
+\begin{lstlisting}
+deb=$(sed -n 's/^file=.* \(agern_[^ ]*_all\.deb\)$/\1/p' MANIFEST)
 curl -fsSLO "$base/$deb"
-\end{lstlisting}
-    If the first \cmd{curl} fails with \texttt{The requested URL returned error: 404}, Agern has no
-    tagged release yet. Take the rolling build of \texttt{main} instead (section~\ref{sec:version}),
-    and repeat the three \cmd{curl} lines with
-\begin{lstlisting}
-base=https://github.com/Egernet-CS/agern/releases/download/main-latest
-\end{lstlisting}
-  \item Verify the download. The command must print the package name followed by \texttt{OK}:
-\begin{lstlisting}
-sha256sum --check --ignore-missing SHA256SUMS
+sed -n 's/^file=\([0-9a-f]*\) [0-9]* /\1  /p' MANIFEST \
+  | sha256sum --check --ignore-missing
 \end{lstlisting}
   \item Install the package with \cmd{apt}, which also installs what it depends on (a Java runtime,
     \texttt{git}, \texttt{curl}) and what it recommends (PostgreSQL and \texttt{chromium}):

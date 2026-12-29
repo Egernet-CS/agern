@@ -7,6 +7,8 @@ Files
   /etc/agern/agern.env             configuration (root:agern 0640), created on first install with
                                    a fresh FACTORY_MASTER_KEY and never overwritten by upgrades
   /var/lib/agern                   data: git workspaces, per-user homes (home of the 'agern' user)
+  /usr/share/agern/release-signers the public keys releases must be signed with ('agern doctor' shows
+                                   their fingerprints); without a key every upgrade is refused
   /var/cache/agern                 current.deb / previous.deb kept for 'agern rollback' (root)
   agern.service                    the server, runs as the unprivileged 'agern' user
   agern-upgrade.timer/.service     automatic upgrades, off by default ('agern auto-upgrade on');
