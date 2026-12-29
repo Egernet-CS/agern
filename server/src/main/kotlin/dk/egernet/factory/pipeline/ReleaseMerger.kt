@@ -563,6 +563,8 @@ class ReleaseMerger(
                 io { client.comment(org, withPr.repo, prNumber, readyText(withPr, owner)) }
             }
         }
+        // The release page shows what an approval would cover.
+        if (headSha != null) reviewHead(id, client)
         if (trigger != Trigger.APPROVAL && owner != null && headSha != null && checks != null) {
             // A pending approval comes before the automatic-mode logic (docs/ARCHITECTURE.md §6 "Approved, waiting for checks").
             val refusal = when {
@@ -1289,7 +1291,7 @@ class ReleaseMerger(
 
     /**
      * What the current head commits of release [id] contain that no run of Agern put there (docs/ARCHITECTURE.md §6 "What an
-     * approval covers"), stored for the release page. A person's approval covers it; an automatic release waits for one.
+     * approval covers") and the protected files they change (§6 "Protected files"), stored for the release page. A person's approval covers it; an automatic release waits for one.
      * Anything that cannot be read completely counts as something to look at. Null while the head commits are not known.
      */
     private suspend fun reviewHead(id: UUID, client: GitHubClient): ReleaseHeadReviewDto? {
@@ -1297,6 +1299,7 @@ class ReleaseMerger(
         val key = r.headKey ?: return null
         r.headReview?.takeIf { it.key == key && it.clean }?.let { return it }
         var foreign = 0
+        val protectedPaths = mutableListOf<String>()
         var error: String? = null
         for (s in r.gateSlots.orEmpty()) {
             val cmp = try {
@@ -1311,8 +1314,10 @@ class ReleaseMerger(
             }
             val known = io { store.commits(id, s.repo) }
             foreign += cmp.commits.count { it !in known }
+            protectedPaths += ProtectedPaths.of(cmp).map { if (s.member) "${s.repo}/$it" else it }
+            if (!cmp.filesComplete) error = "The files pull request ${s.ref} changes could not all be read."
         }
-        val review = ReleaseHeadReviewDto(key, foreign, error)
+        val review = ReleaseHeadReviewDto(key, foreign, error, protectedPaths.take(ProtectedPaths.MAX_LISTED), protectedPaths.size)
         if (review != r.headReview) io { store.setHeadReview(id, review) }
         return review
     }
@@ -1322,7 +1327,7 @@ class ReleaseMerger(
         val h = reviewHead(id, client) ?: return true
         if (h.clean) return false
         val r = current(id)
-        val why = h.error ?: ("${h.foreignCommits} commit${if (h.foreignCommits == 1) "" else "s"} on `${r.branch}` " +
+        val why = h.error ?: if (h.protectedCount > 0) "The release changes protected files: ${ProtectedPaths.listed(h.protectedPaths)}." else ("${h.foreignCommits} commit${if (h.foreignCommits == 1) "" else "s"} on `${r.branch}` " +
             "${if (h.foreignCommits == 1) "was" else "were"} not put there by Agern's runs.")
         setNotice(id, "$why The release is not merged automatically: look at its pull request, then approve it by hand.")
         return true
@@ -1485,6 +1490,7 @@ class ReleaseMerger(
                 bestEffort("comment on the release pull request") { io { client.comment(org, st.slot.repo, pr, readyText(now, owner)) } }
             }
         }
+        if (ready && open.isNotEmpty()) reviewHead(id, client)
         if (trigger != Trigger.APPROVAL) {
             // A pending approval comes before the automatic-mode logic (docs/ARCHITECTURE.md §6 "Approved, waiting for checks").
             val refusal = problem ?: open.firstOrNull { it.mergeState == ReleaseMergeState.CONFLICT }?.let {

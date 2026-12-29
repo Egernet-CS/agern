@@ -50,7 +50,7 @@ class HttpGitHubPullFieldsTest {
                     200 to """{"status":"ahead","total_commits":150,"behind_by":2,"commits":[$commits],"files":$files}"""
                 }
                 path == "/repos/acme/app/compare/main...many" ->
-                    200 to """{"total_commits":2,"commits":[{"sha":"c1"}],"files":[${(1..300).joinToString(",") { """{"filename":"f$it"}""" }}]}"""
+                    200 to """{"total_commits":2,"commits":[${if ("&page=1" in ex.requestURI.rawQuery) """{"sha":"c1"}""" else ""}],"files":[${(1..300).joinToString(",") { """{"filename":"f$it"}""" }}]}"""
                 else -> 404 to """{"message":"Not Found"}"""
             }
             val bytes = out.toByteArray()

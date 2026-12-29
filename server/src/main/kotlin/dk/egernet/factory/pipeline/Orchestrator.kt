@@ -1055,7 +1055,8 @@ class Orchestrator(
 
     private fun bindApproval(runId: UUID, target: RunMergeTargetDto) {
         runs.setMergeTarget(runId, target.copy(lapsed = null))
-        runs.setApproval(runId, target.headSha, target.base)
+        // Only a person's approval, and only when the run page could show what it covers.
+        runs.setApproval(runId, target.headSha, target.base, protectedSeen = target.filesKnown)
     }
 
     /**
@@ -1099,8 +1100,53 @@ class Orchestrator(
         val now = targetNow(run, info, null)
         val shown = runs.get(run.id)?.mergeTarget
         if (shown?.headSha == now.headSha && shown.base == now.base) return
-        runs.setMergeTarget(run.id, now.copy(lapsed = shown?.lapsed))
+        runs.setMergeTarget(run.id, withFiles(run, gh(owner(run)), now.copy(lapsed = shown?.lapsed)))
         publish(run.id)
+    }
+
+    /**
+     * [t] with the protected files its commit changes (docs/ARCHITECTURE.md §6 "Protected files"), read from GitHub once
+     * per commit and base; a list that cannot be read completely is an error, never an empty list. Blocking.
+     */
+    private fun withFiles(run: RunRecord, client: GitHubClient, t: RunMergeTargetDto): RunMergeTargetDto {
+        if (t.protectedPaths != null || t.headSha.isEmpty()) return t
+        return try {
+            val cmp = client.compare(org, prRepo(run), t.base, t.headSha)
+            val paths = ProtectedPaths.of(cmp)
+            t.copy(
+                protectedPaths = paths.take(ProtectedPaths.MAX_LISTED), protectedCount = paths.size,
+                protectedError = if (cmp.filesComplete) null else "GitHub did not list every file this commit changes.",
+            )
+        } catch (e: Exception) {
+            log.info("Run {}: the files {} changes could not be read: {}", run.id, t.headSha.take(7), Transient.describe(e))
+            t.copy(protectedError = "The files this commit changes could not be read from GitHub.")
+        }
+    }
+
+    /**
+     * Whether the approved commit changes protected files that no person confirmed for exactly this commit (policy
+     * `automatic`, or an approval given before they could be shown): nothing is merged and the run needs a human, who
+     * then sees them. Asked after [approvalLapsed]. Blocking.
+     */
+    private fun protectedUnconfirmed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int): MergeStep? {
+        val r = runs.get(run.id) ?: return MergeStep.Done
+        if (r.approvedProtected) return null
+        val sha = r.approvedSha ?: return MergeStep.Done
+        val base = r.approvedBase ?: return MergeStep.Done
+        val shown = r.mergeTarget?.takeIf { it.headSha == sha && it.base == base }
+            ?: RunMergeTargetDto(sha, base, reviewed = r.gateReviewed && sha == r.gateSha && base == r.gateBase)
+        val t = withFiles(run, client, shown)
+        if (t != r.mergeTarget) runs.setMergeTarget(run.id, t)
+        if (!t.needsPerson) return null
+        val what = if (t.protectedCount > 0) "changes protected files: ${ProtectedPaths.listed(t.protectedPaths.orEmpty())}" else
+            "may change protected files. ${t.protectedError}"
+        runs.setFailure(run.id, null, null)
+        needsHuman(
+            run, owner,
+            "Pull request ${prRef(run, pr)} at `${sha.take(7)}` ${what.trimEnd('.')}. These files decide what runs automatically or what agents are " +
+                "told, so Agern merges the commit only after a person looked at it and approved it.",
+        )
+        return MergeStep.Done
     }
 
     /** The target [info] is at now; reviewed when it is exactly what the last review round looked at. */
@@ -1140,7 +1186,7 @@ class Orchestrator(
             )
             return MergeStep.Done
         }
-        if (head.isNotEmpty()) runs.setMergeTarget(run.id, targetNow(run, info, "$why."))
+        if (head.isNotEmpty()) runs.setMergeTarget(run.id, withFiles(run, client, targetNow(run, info, "$why.")))
         runs.setFailure(run.id, null, null)
         val next = if (base != null && info.base.ref != base) "Change the base branch back on GitHub, then approve again."
             else "Look at the pull request as it is now and approve that commit on the run page."
@@ -4419,6 +4465,10 @@ class Orchestrator(
             runs.clearApproval(run.id)
         }
         val client = gh(owner)
+        // What approving would cover, with its protected files, before anybody is asked to.
+        if (run.prNumber != null && run.mergePolicy != MergePolicy.GITHUB) {
+            runs.get(run.id)?.mergeTarget?.let { t -> withFiles(run, client, t).let { if (it != t) runs.setMergeTarget(run.id, it) } }
+        }
         val block = escalation?.let { Verdicts.escalationMarkdown(it) }?.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty()
         if (run.isReview) {
             // Everything goes to the pull request, once ([comment] false: the combined review was posted instead).
@@ -4749,6 +4799,7 @@ class Orchestrator(
         reviewHeadMoved(run, client, pr, firstRead)?.let { return it }
         // Every merge: only what was approved (docs/ARCHITECTURE.md §6 "What an approval covers").
         approvalLapsed(run, owner, client, pr, firstRead)?.let { return it }
+        protectedUnconfirmed(run, owner, client, pr)?.let { return it }
         var read: GhPullInfo? = firstRead
         // One comparison of the branch with its target per evaluation: the migration guard and the freshness check. A
         // review run compares its worktree (the reviewed commit) with the freshly fetched base: it has no pushed branch.
@@ -5210,6 +5261,7 @@ class Orchestrator(
         }
         if (notOpenAtGate(run, owner, client, pr, info, mergedMeanwhile = false) != null) return
         if (approvalLapsed(run, owner, client, pr, info) != null) return
+        if (protectedUnconfirmed(run, owner, client, pr) != null) return
         try {
             client.squashMerge(org, prRepo(run), pr, prTitle(run, run.issueTitle), expectedHeadSha = headSha, message = coAuthorMessage(run))
         } catch (e: GitHubException) {
@@ -5724,7 +5776,7 @@ class Orchestrator(
             else client.forceUpdateBranch(org, ws, branch, commit)
             val p = pull ?: client.findOpenPull(org, ws, branch) ?: client.createPull(org, ws, branch, defaultBranch, title, body)
             pull = p
-            if (!autoMerge) {
+            if (!autoMerge || ProtectedPaths.matches(dir)) {
                 pointerNotice(run, client, "info", "**Agern: submodule pointer** `$dir` → `${sha.take(12)}`: pull request ${p.htmlUrl} " +
                     "is open for a human to merge.")
                 return

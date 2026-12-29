@@ -463,6 +463,8 @@ data class RunRecord(
     /** The commit and base branch the current approval covers; null without one. */
     val approvedSha: String? = null,
     val approvedBase: String? = null,
+    /** A person gave the approval after seeing which protected files the commit changes (§6 "Protected files"). */
+    val approvedProtected: Boolean = false,
     /** JSON of [dk.egernet.factory.RunMergeTargetDto]: the target last shown to people. */
     val mergeTargetJson: String? = null,
 ) {
@@ -679,6 +681,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         reviewJson = rs.getString("review_text"),
         gateSha = rs.getString("gate_sha"), gateBase = rs.getString("gate_base"), gateReviewed = rs.getBoolean("gate_reviewed"),
         approvedSha = rs.getString("approved_sha"), approvedBase = rs.getString("approved_base"),
+        approvedProtected = rs.getBoolean("approved_protected"),
         mergeTargetJson = rs.getString("merge_target"),
     )
 
@@ -1191,9 +1194,9 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     private fun mergeTargetParam(t: dk.egernet.factory.RunMergeTargetDto) =
         JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunMergeTargetDto.serializer(), t))
 
-    /** Binds the run's approval to commit [sha] into [base]. */
-    fun setApproval(id: UUID, sha: String, base: String) =
-        db.update("UPDATE runs SET approved_sha = ?, approved_base = ? WHERE id = ?", sha, base, id)
+    /** Binds the run's approval to commit [sha] into [base]; [protectedSeen]: it covers the commit's protected files too. */
+    fun setApproval(id: UUID, sha: String, base: String, protectedSeen: Boolean = false) =
+        db.update("UPDATE runs SET approved_sha = ?, approved_base = ?, approved_protected = ? WHERE id = ?", sha, base, protectedSeen, id)
 
     /** The run's approval no longer holds. */
     fun clearApproval(id: UUID) =

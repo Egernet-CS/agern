@@ -1,6 +1,8 @@
 package dk.egernet.factory
 
 import dk.egernet.factory.db.RunRecord
+import dk.egernet.factory.github.GhChangedFile
+import dk.egernet.factory.pipeline.ProtectedPaths
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -67,7 +69,7 @@ class MergeTargetTest {
     fun `the run page's target is what the reviewers looked at, and approving it merges exactly that commit`() {
         val run = waiting("Plain")
         val t = s.runs.toDto(run).mergeTarget!!
-        assertEquals(RunMergeTargetDto(headOf(run), "main", reviewed = true), t)
+        assertEquals(RunMergeTargetDto(headOf(run), "main", reviewed = true, protectedPaths = emptyList()), t)
         val merged = approve(run.id, t.headSha, t.base)
         assertEquals(RunStatus.MERGED, merged.status, merged.error)
         assertEquals(t.headSha, gh.squashMergeShas[run.prNumber!!])
@@ -171,5 +173,67 @@ class MergeTargetTest {
         gh.beforePullRead = null
         assertEquals(RunStatus.NEEDS_HUMAN, after.status)
         notMerged(run)
+    }
+
+    // ------------------------------------------------------------ protected files (§6 "Protected files")
+
+    /** Policy `automatic`: a run whose branch changes [files]. */
+    private fun automatic(title: String, vararg files: GhChangedFile): RunRecord {
+        policy(MergePolicy.AUTOMATIC)
+        beforeApproval = { s.runs.list("demo-app", activeOnly = true).forEach { gh.changedFiles.putIfAbsent("demo-app:${it.branch}", files.toList()) } }
+        return ended(start(title).id)
+    }
+
+    @Test
+    fun `a commit that changes protected files waits for a person whatever the policy`() {
+        val files = mapOf(
+            "changed" to GhChangedFile(".github/workflows/ci.yml"),
+            "deleted" to GhChangedFile("docs/CODEOWNERS", "removed"),
+            "renamed away" to GhChangedFile("notes.txt", "renamed", "app/.claude/settings.json"),
+            "renamed to" to GhChangedFile(".mcp.json", "renamed", "notes.json"),
+        )
+        for ((title, f) in files) {
+            val run = automatic(title, GhChangedFile("src/App.kt"), f)
+            assertEquals(RunStatus.NEEDS_HUMAN, run.status, title)
+            val path = listOf(f.filename, f.previousFilename).filterNotNull().single { ProtectedPaths.matches(it) }
+            assertTrue("changes protected files: `$path`" in run.error!!, run.error)
+            assertEquals(listOf(path), run.mergeTarget!!.protectedPaths)
+            notMerged(run)
+        }
+        // The person's approval names the commit; a later commit needs a new one.
+        val run = s.runs.list("demo-app", activeOnly = false).first { it.issueTitle == "changed" }
+        gh.addCommit("demo-app", run.branch!!, "one more")
+        assertEquals(409 to "approval_target_changed", code { approve(run.id, run.mergeTarget!!.headSha, "main") })
+        val t = s.runs.get(run.id)!!.mergeTarget!!
+        assertEquals(listOf(".github/workflows/ci.yml"), t.protectedPaths)
+        assertEquals(RunStatus.MERGED, approve(run.id, t.headSha, "main").status)
+    }
+
+    @Test
+    fun `a file list that cannot be read completely counts as protected`() {
+        gh.filesIncomplete = true
+        val cut = automatic("Too many files", GhChangedFile("src/App.kt"))
+        assertEquals(RunStatus.NEEDS_HUMAN, cut.status)
+        assertTrue("GitHub did not list every file" in cut.error!!, cut.error)
+        notMerged(cut)
+        gh.filesIncomplete = false
+        gh.compareFailure = 502
+        val unread = automatic("Not readable", GhChangedFile("src/App.kt"))
+        assertEquals(RunStatus.NEEDS_HUMAN, unread.status)
+        assertNotNull(unread.mergeTarget!!.protectedError)
+        notMerged(unread)
+        gh.compareFailure = null
+        assertEquals(RunStatus.MERGED, automatic("Harmless", GhChangedFile("src/App.kt")).status)
+    }
+
+    @Test
+    fun `protected paths are matched at any depth and in any letter case`() {
+        for (p in listOf(
+            ".github/workflows/a.yml", ".GitHub/Workflows/a.yml", ".github/actions/x/action.yml", ".agern/sandbox.yml", "a/b/.claude/x", ".claude",
+            "sub/CLAUDE.md", "Agents.md", ".mcp.json", ".gitmodules", "CODEOWNERS", ".github/CODEOWNERS", "docs/codeowners", "./.agern/x",
+        )) assertTrue(ProtectedPaths.matches(p), p)
+        for (p in listOf("src/App.kt", ".github/ISSUE_TEMPLATE/a.md", "workflows/a.yml", "claude.mdx", "x.agern/a", "gitmodules", "")) {
+            assertFalse(ProtectedPaths.matches(p), p)
+        }
     }
 }

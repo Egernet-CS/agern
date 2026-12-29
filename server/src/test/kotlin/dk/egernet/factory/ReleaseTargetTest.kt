@@ -1,6 +1,7 @@
 package dk.egernet.factory
 
 import dk.egernet.factory.db.ReleaseRecord
+import dk.egernet.factory.github.GhChangedFile
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
@@ -153,14 +154,17 @@ class ReleaseTargetTest {
 
     @Test
     fun `an automatic release whose commits cannot be read waits for its owner`() {
+        val r = ready("unread", mode = ReleaseMode.AUTOMATIC, pending = true)
         gh.compareFailure = 502
-        val r = ready("unread", mode = ReleaseMode.AUTOMATIC)
+        gh.addCommit("demo-app", "release/unread", "another head")
+        gh.setStatus("demo-app", "release/unread", "ci", "success")
         runBlocking { s.releaseMerger.tick() }
         assertEquals(ReleaseStatus.READY, get(r.id).status)
         assertTrue("could not all be read" in get(r.id).notice!!)
         gh.compareFailure = null
         runBlocking { s.releaseMerger.tick() }
-        assertEquals(ReleaseStatus.RELEASED, get(r.id).status)
+        assertTrue("was not put there by Agern's runs" in get(r.id).notice!!)
+        assertTrue(merges().isEmpty())
     }
 
     @Test
@@ -170,5 +174,26 @@ class ReleaseTargetTest {
         assertEquals("release_partially_merged", code { s.releases.approve(alice, r.id) })
         assertTrue(merges().none { " demo-shop #" in it }, merges().toString())
         assertTrue("has new commits since the approval" in get(r.id).notice!!, get(r.id).notice)
+    }
+
+    @Test
+    fun `an automatic release that changes protected files waits for its owner`() {
+        gh.changedFiles["demo-app:release/prot"] = listOf(GhChangedFile("x.md", "renamed", "CLAUDE.md"))
+        val r = ready("prot", mode = ReleaseMode.AUTOMATIC)
+        runBlocking { s.releaseMerger.tick() }
+        val waiting = get(r.id)
+        assertEquals(ReleaseStatus.READY, waiting.status)
+        assertTrue("changes protected files: `CLAUDE.md`" in waiting.notice!!, waiting.notice)
+        assertTrue(merges().isEmpty())
+        assertEquals(ReleaseStatus.RELEASED, approve(r.id, waiting.approvalKey).status)
+    }
+
+    @Test
+    fun `protected files of a repository the viewer cannot read are not named`() {
+        gh.changedFiles["demo-shop-api:release/hid"] = listOf(GhChangedFile(".mcp.json"))
+        val r = ready("hid", repo = "demo-shop", issues = listOf(1, 3))
+        val dto = await(r.id, "looked at") { it.toDto().headReview != null }.toDto()
+        assertEquals(listOf("demo-shop-api/.mcp.json"), dto.headReview!!.protectedPaths)
+        assertEquals(emptyList(), dto.forViewer { it != "demo-shop-api" }.headReview!!.protectedPaths)
     }
 }

@@ -490,6 +490,13 @@ data class ReleaseDto(
             },
             issues = issues.map { if (it.targetRepo in hidden) it.copy(prNumber = null, prUrl = null) else it },
             pulls = pulls.filter { it.repo !in hidden },
+            headReview = headReview?.let { h ->
+                h.copy(
+                    protectedPaths = h.protectedPaths.filter { p -> hidden.none { p.startsWith("$it/") } },
+                    error = if (names(h.error)) "Something in a repository you cannot read could not be checked." else h.error,
+                )
+            },
+            notice = if (names(notice) || notice != null && hidden.any { notice.contains("`$it/") }) "(about a repository you cannot read)" else notice,
             gate = gate?.let { g -> if (names(g.reason)) g.copy(reason = "Checks have not passed in a repository you cannot read.") else g },
             history = history.map { if (names(it.text)) it.copy(text = "(about a repository you cannot read)") else it },
         )
@@ -789,7 +796,21 @@ data class RunDto(
  * longer holds.
  */
 @Serializable
-data class RunMergeTargetDto(val headSha: String, val base: String, val reviewed: Boolean, val lapsed: String? = null)
+data class RunMergeTargetDto(
+    val headSha: String, val base: String, val reviewed: Boolean, val lapsed: String? = null,
+    /**
+     * The protected files the commit changes (docs/ARCHITECTURE.md §6 "Protected files"), at most 50 of [protectedCount];
+     * null while they were not looked at. A person must confirm a commit with any. Untrusted text.
+     */
+    val protectedPaths: List<String>? = null,
+    val protectedCount: Int = 0,
+    /** Why the changed files could not be read completely; a person must confirm the commit then too. */
+    val protectedError: String? = null,
+) {
+    /** The changed files were looked at, or it is known that they could not be. */
+    val filesKnown: Boolean get() = protectedPaths != null || protectedError != null
+    val needsPerson: Boolean get() = protectedCount > 0 || protectedError != null
+}
 
 /**
  * One automatic re-run of failed checks on head commit [sha] at [at] (docs/ARCHITECTURE.md §6 "Automatic re-run"): the
@@ -940,12 +961,16 @@ data class RunChecksDto(
 
 /**
  * What the head commits [key] of a release contain that a person must look at, so that an automatic release waits for one
- * (docs/ARCHITECTURE.md §6 "What an approval covers"): [foreignCommits] that no run of Agern put there. [error]: why it
+ * (docs/ARCHITECTURE.md §6 "What an approval covers"): [foreignCommits] that no run of Agern put there, or protected files. [error]: why it
  * could not be determined (counts as something to look at).
  */
 @Serializable
-data class ReleaseHeadReviewDto(val key: String, val foreignCommits: Int = 0, val error: String? = null) {
-    val clean: Boolean get() = foreignCommits == 0 && error == null
+data class ReleaseHeadReviewDto(
+    val key: String, val foreignCommits: Int = 0, val error: String? = null,
+    /** The protected files the release changes (docs/ARCHITECTURE.md §6 "Protected files"), at most 50 of [protectedCount]. */
+    val protectedPaths: List<String> = emptyList(), val protectedCount: Int = 0,
+) {
+    val clean: Boolean get() = foreignCommits == 0 && error == null && protectedCount == 0
 }
 
 /** Ways to retry a failed run (docs/ARCHITECTURE.md §6 "Retrying a run"). */
