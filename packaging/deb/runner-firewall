@@ -1,0 +1,21 @@
+#!/bin/sh
+# ExecStartPre (as root) of agern-runner.service; installed as /usr/lib/agern/runner-firewall.
+#
+# The traffic of a rootless container leaves the host as traffic of the user agern-runner. This rule refuses that user
+# every connection to an address of this host (loopback, LAN, any other), so an agent reaches the server only through
+# the MCP socket in its container, and no other service here at all. DNS stays allowed: the host's resolver may be local.
+# It does not limit where else on the network an agent can connect.
+set -eu
+uid=$(id -u agern-runner)
+nft -f - <<EOF
+table inet agern_runner
+delete table inet agern_runner
+table inet agern_runner {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid $uid fib daddr type local udp dport 53 accept
+        meta skuid $uid fib daddr type local tcp dport 53 accept
+        meta skuid $uid fib daddr type local reject
+    }
+}
+EOF

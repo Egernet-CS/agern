@@ -1,0 +1,20 @@
+#!/bin/sh
+# Entry point of an agent container: agern-agent claude|codex ARGS...
+# Offers Agern's MCP socket (/agern/mcp/mcp.sock, the only way to the host) as 127.0.0.1:$AGERN_MCP_PORT and runs the
+# program. It stays process 1, so everything the agent started ends with the container.
+set -u
+tool=${1:?agern-agent claude|codex ARGS}
+shift
+case $tool in claude | codex) ;; *) echo "agern-agent: unknown program $tool" >&2; exit 64 ;; esac
+
+port=${AGERN_MCP_PORT:-8080}
+unset AGERN_MCP_PORT
+if [ -S /agern/mcp/mcp.sock ]; then
+    socat "TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr" UNIX-CONNECT:/agern/mcp/mcp.sock </dev/null >/dev/null 2>&1 &
+    # Wait until it listens (state 0A in /proc/net/tcp).
+    hex=$(printf '0100007F:%04X' "$port")
+    i=0
+    while ! grep -q "$hex 00000000:0000 0A" /proc/net/tcp && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done
+fi
+
+"$tool" "$@"

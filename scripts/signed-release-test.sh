@@ -4,7 +4,7 @@
 # here. Keys are generated for the run and thrown away. No root, no network: apt-get, dpkg-query,
 # systemctl, flock and the server's HTTP answers are fakes on the PATH, 'id' and 'stat' present the
 # caller as root to the deb layout, and its absolute paths point into a temporary directory. What only a real
-# system can show (dpkg, systemd) is in packaging/deb/smoke-test.sh and sandbox-host-test.sh.
+# system can show (dpkg, systemd) is in packaging/deb/smoke-test.sh and runner-host-test.sh.
 #
 # Every refusal is checked together with "nothing was installed": no apt call, and not a byte changed
 # in the installed files. Prints PASS/FAIL per case; exits non-zero on any failure.

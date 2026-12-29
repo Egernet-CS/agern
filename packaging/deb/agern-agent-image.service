@@ -1,0 +1,13 @@
+# Builds the image agents run in when it is missing or its Containerfile changed. Started by the package after an
+# installation or upgrade; by hand: 'sudo agern agent-image build'.
+[Unit]
+Description=Agern - build the agent image
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+After=network-online.target agern-runner.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/agern agent-image build --if-needed
+Nice=10
+TimeoutStartSec=3600

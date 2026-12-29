@@ -5,19 +5,19 @@ Maintainer: Agern developers <https://github.com/Egernet-CS/agern/issues>
 Section: devel
 Priority: optional
 Installed-Size: @INSTALLED_SIZE@
-Depends: default-jre-headless (>= 2:1.17) | java17-runtime-headless, git, ca-certificates, curl, openssh-client, passwd
-Recommends: postgresql, chromium
-Suggests: gh, podman (>= 4.3), uidmap, netavark, aardvark-dns, crun, slirp4netns
+Depends: default-jre-headless (>= 2:1.17) | java17-runtime-headless, git, ca-certificates, curl, openssh-client, passwd,
+ podman (>= 4.3), uidmap, netavark, aardvark-dns, crun, slirp4netns, nftables, util-linux
+Recommends: postgresql
 Homepage: https://github.com/Egernet-CS/agern
 Description: Agern - the software factory
  A self-hosted web system where people put Claude agents to work building
  software. A GitHub organization is the source of truth: repositories are
- projects and issues are tasks. Agents are 'claude' CLI processes started by
- the server as the unprivileged 'agern' user.
+ projects and issues are tasks. Agents are 'claude' CLI processes, each in a
+ rootless Podman container of the unprivileged user 'agern-runner'; the server
+ runs as another user, 'agern'.
  .
  Needs a PostgreSQL database ('agern setup-db' creates one on a local
- PostgreSQL), the 'claude' CLI and 'gh' for the agern user ('agern doctor'
- says what is missing). The UX and UI design reviewers screenshot the apps they
- review with a headless browser ('chromium', recommended). Optional build/test
- sandboxes in rootless Podman are off until 'agern sandbox enable' (which says
- what to install). See /usr/share/doc/agern/README.Debian.
+ PostgreSQL) and the image agents run in, which is built on this host after the
+ installation (about 1 GB is downloaded; 'agern agent-image build' does it by
+ hand). 'agern doctor' says what is missing. Build/test sandboxes for projects
+ are off until 'agern sandbox enable'. See /usr/share/doc/agern/README.Debian.

@@ -143,9 +143,11 @@ while IFS= read -r p; do
         */ | "$S/agern.jar" | "$S/VERSION" | "$S/BUILD") ;;
         ./usr/bin/agern | "$S/release-signers") same_as_tag "$D" "$p" "packaging/${p##*/}" "$DEB" ;;
         "$S/env.example") same_as_tag "$D" "$p" .env.example "$DEB" ;;
-        ./usr/share/doc/agern/README.Debian | ./usr/lib/agern/sandbox-service | ./usr/lib/systemd/system/agern*)
+        ./usr/share/doc/agern/README.Debian | ./usr/lib/agern/runner-* | ./usr/lib/systemd/system/agern* | "$S/runner/runner.env")
             same_as_tag "$D" "$p" "packaging/deb/${p##*/}" "$DEB" ;;
-        "$S/podman/containers.conf" | "$S/podman/storage.conf") same_as_tag "$D" "$p" "packaging/deb/podman/${p##*/}" "$DEB" ;;
+        ./usr/lib/tmpfiles.d/agern.conf) same_as_tag "$D" "$p" packaging/deb/agern.tmpfiles "$DEB" ;;
+        "$S/runner/containers.conf" | "$S/runner/storage.conf") same_as_tag "$D" "$p" "packaging/deb/runner-podman/${p##*/}" "$DEB" ;;
+        "$S/agent-image/Containerfile" | "$S/agent-image/agern-agent") same_as_tag "$D" "$p" "packaging/agent-image/${p##*/}" "$DEB" ;;
         *) die "$DEB contains the unexpected file $p" ;;
     esac
 done < <(tar -tf "$D")

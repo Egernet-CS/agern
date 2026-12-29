@@ -1,0 +1,17 @@
+# The runner's socket (docs/ARCHITECTURE.md §9 "Isolation"). Installed by the agern .deb as
+# /usr/lib/systemd/system/agern-runner.socket. Only the server's user may open it; the runner also
+# checks who is at the other end.
+[Unit]
+Description=Agern runner - socket of the service that runs agents in containers
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+
+[Socket]
+ListenStream=/run/agern-runner/runner.sock
+SocketUser=agern
+SocketGroup=agern
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
