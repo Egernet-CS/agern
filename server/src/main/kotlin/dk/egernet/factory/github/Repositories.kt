@@ -3,9 +3,6 @@ package dk.egernet.factory.github
 import dk.egernet.factory.db.KnownRepository
 import dk.egernet.factory.db.RepositoryStore
 import org.slf4j.LoggerFactory
-import java.lang.reflect.InvocationTargetException
-import java.lang.reflect.Method
-import java.lang.reflect.Proxy
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -82,37 +79,14 @@ class Repositories(
     }
 
     /**
-     * [github] whose clients cannot use a blocked repository: it is missing from lists, and every call that names it
-     * answers like one that does not exist, whoever makes the call.
+     * [github] whose clients cannot use a blocked repository, whoever makes the call ([KnownRepositoriesClient]).
      */
     fun guard(github: GitHub): GitHub = object : GitHub by github {
-        override fun client(token: String): GitHubClient = guard(github.client(token))
-    }
-
-    private fun guard(client: GitHubClient): GitHubClient =
-        Proxy.newProxyInstance(GitHubClient::class.java.classLoader, arrayOf(GitHubClient::class.java)) { _, m, args -> call(client, m, args ?: emptyArray()) } as GitHubClient
-
-    private fun call(client: GitHubClient, m: Method, args: Array<Any?>): Any? {
-        // Every method about one repository starts with (org, repo); those that make one have no repository yet.
-        val repo = if (m.name in CREATES || args.getOrNull(0) !is String) null else args.getOrNull(1) as? String
-        // Blocked repositories are still looked up by getRepo: the old one may have its name back.
-        if (repo != null && m.name != "getRepo" && isBlocked(repo)) throw GitHubException(404, "Not Found")
-        if (repo != null && get(repo)?.archived == true) return null
-        val result = try {
-            m.invoke(client, *args)
-        } catch (e: InvocationTargetException) {
-            throw e.targetException
-        }
-        return when {
-            m.name == "getRepo" && result is GhRepo -> result.takeIf { admit(repo!!, it) }
-            m.name == "listOrgRepos" && result is List<*> -> result.filter { it is GhRepo && admit(it.name, it) }
-            else -> result
-        }
+        override fun client(token: String): GitHubClient = KnownRepositoriesClient(github.client(token), this@Repositories)
     }
 
     companion object {
         /** How far GitHub's clock and the server's may be apart. */
         private val CLOCK_SKEW: Duration = Duration.ofMinutes(10)
-        private val CREATES = setOf("createOrgRepo", "createRepoFromTemplate")
     }
 }

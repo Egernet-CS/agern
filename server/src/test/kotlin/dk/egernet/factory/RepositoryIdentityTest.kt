@@ -76,6 +76,41 @@ class RepositoryIdentityTest {
         assertTrue(Repositories(RepositoryStore(s.db)).isBlocked("DEMO-APP"))
     }
 
+    @Test
+    fun `every call about a blocked repository is refused, and other failures pass unchanged`() {
+        s.access.requireVisible(alice, "demo-app")
+        history()
+        replace()
+        s.access.canSee(alice, "demo-app")
+        val client = s.access.requireClient(alice)
+        // checkRunsRefused and rememberCheckRunsRefused only read and write memory.
+        val methods = dk.egernet.factory.github.GitHubClient::class.java.methods.filter { m ->
+            !java.lang.reflect.Modifier.isStatic(m.modifiers) && m.parameterTypes.take(2) == listOf(String::class.java, String::class.java) &&
+                m.name !in setOf("createOrgRepo", "createRepoFromTemplate", "getRepo", "checkRunsRefused", "rememberCheckRunsRefused")
+        }
+        assertTrue(methods.size > 40, "${methods.size}")
+        for (m in methods) {
+            val args = m.parameterTypes.mapIndexed { i, t ->
+                when {
+                    i == 0 -> "test-org"
+                    i == 1 -> "demo-app"
+                    t == String::class.java -> "x"
+                    t == Int::class.java -> 1
+                    t == Long::class.java -> 1L
+                    t == Boolean::class.java -> false
+                    t == List::class.java -> emptyList<String>()
+                    else -> emptyMap<String, String>()
+                }
+            }
+            val e = runCatching { m.invoke(client, *args.toTypedArray()) }.exceptionOrNull()?.cause
+            assertEquals(404, (e as? dk.egernet.factory.github.GitHubException)?.status, m.name)
+        }
+        world.github.unreachable = true
+        assertFailsWith<java.net.ConnectException> { client.getRepo("test-org", "web-shop") }
+        assertFailsWith<java.net.ConnectException> { client.listOrgRepos("test-org") }
+        world.github.unreachable = false
+    }
+
     private fun mcp(token: String): Boolean = runBlocking { s.mcpAuth.authenticate(token, "192.0.2.1") } is McpAuth.Granted
 
     @Test
