@@ -115,6 +115,20 @@ class RedactorTest {
         val s = Redactor().stream()
         assertEquals("Hello ", s.next("Hello wor"))
         assertEquals("world ", s.next("ld and").removeSuffix("and"))
+        // Nor when a long value with white space is in use: only what may be its beginning waits.
+        val lines = Redactor().apply { register((1..20).joinToString("\n") { "line $it of the value" }) }
+        val live = lines.stream()
+        assertEquals("1 2 3 ", live.next("1 ") + live.next("2 ") + live.next("3 "))
+        assertEquals("", live.next("line 1 of ") + live.next("the value\nline 2 "))
+        assertEquals("line 1 of the value\nline 2 is ", live.next("is ") + live.next("another ").let { it.removeSuffix("another ") })
+        val long = "before line 1 " + (1..20).joinToString("\n") { "line $it of the value" } + "x after"
+        repeat(300) {
+            val s2 = lines.stream()
+            val out = StringBuilder()
+            var i = 0
+            while (i < long.length) { val n = random.nextInt(1, 60).coerceAtMost(long.length - i); out.append(s2.next(long.substring(i, i + n))); i += n }
+            assertEquals(lines.redact(long), out.toString() + s2.end())
+        }
         // One endless word does not pile up.
         val endless = r.stream()
         var shown = 0

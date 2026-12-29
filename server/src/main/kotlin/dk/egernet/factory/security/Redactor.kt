@@ -29,8 +29,8 @@ class Redactor {
         val byStart: Map<Int, List<Rule>> = rules.groupBy { key(it.start, 0) }.mapValues { (_, v) -> v.sortedByDescending { it.start.length } }
         val possible = BooleanArray(1 shl 16).also { t -> byStart.keys.forEach { t[slot(it)] = true } }
         val longest = rules.maxOf { it.start.length }
-        /** The longest value in use with a space in it; 0 without one. */
-        val spaced = rules.filter { it is Known && it.start.any(Char::isWhitespace) }.maxOfOrNull { it.start.length } ?: 0
+        /** The values in use with white space in them, such as a private key. */
+        val spaced = rules.filter { it is Known && it.start.any(Char::isWhitespace) }.map { it.start }
     }
 
     private val known = ConcurrentHashMap.newKeySet<String>()
@@ -157,8 +157,8 @@ class Redactor {
                 inKey = false
             }
             var cut = wordStart(held.length)
-            // A value in use with spaces in it may have begun up to its own length ago; `Bearer ` says what comes next.
-            if (index.spaced > 0) cut = wordStart(minOf(cut, maxOf(0, held.length - index.spaced)))
+            // A value in use with spaces in it may have begun some words ago; `Bearer ` says what comes next.
+            while (true) cut = wordStart(spacedAcross(cut) ?: break)
             SCHEMES.firstOrNull { cut >= it.length && held.startsWith(it, cut - it.length, ignoreCase = true) }?.let { cut -= it.length }
             val key = held.lastIndexOf(PEM)
             if (key >= 0) {
@@ -188,6 +188,11 @@ class Redactor {
             held.delete(0, cut)
             return shown
         }
+
+        /** Where a value with spaces starts that goes on after [cut], or would if more of it comes. */
+        private fun spacedAcross(cut: Int): Int? = index.spaced.mapNotNull { v ->
+            (maxOf(0, cut - v.length + 1) until cut).firstOrNull { held.regionMatches(it, v, 0, minOf(v.length, held.length - it)) }
+        }.minOrNull()
 
         /** Where the word that reaches [end] starts. */
         private fun wordStart(end: Int): Int {
