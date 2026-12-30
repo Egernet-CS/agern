@@ -164,6 +164,7 @@ if [ "$DEB" != no ]; then
         packaging/deb/agern-upgrade.path \
         packaging/deb/agern-runner.socket packaging/deb/agern-runner.service packaging/deb/agern-agent-image.service \
         packaging/deb/agern-runner-prune.service packaging/deb/agern-runner-prune.timer \
+        packaging/deb/agern-agent-image-refresh.service packaging/deb/agern-agent-image-refresh.timer \
         "$STAGE/usr/lib/systemd/system/"
     cp packaging/deb/runner-setup packaging/deb/runner-start packaging/deb/runner-firewall "$STAGE/usr/lib/agern/"
     cp packaging/deb/runner-podman/containers.conf packaging/deb/runner-podman/storage.conf packaging/deb/runner.env "$STAGE/usr/share/agern/runner/"

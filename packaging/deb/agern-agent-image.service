@@ -1,13 +1,22 @@
 # Builds the image agents run in when it is missing or its Containerfile changed. Started by the package after an
 # installation or upgrade; by hand: 'sudo agern agent-image build'.
+#
+# After a failure (usually the network) it is tried again after 2, about 5, 13 and 30 minutes and an hour; after 6 attempts
+# within a day it stays failed, and 'agern doctor' says so.
 [Unit]
 Description=Agern - build the agent image
 Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 After=network-online.target agern-runner.socket
 Wants=network-online.target
+StartLimitIntervalSec=1d
+StartLimitBurst=6
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/agern agent-image build --if-needed
+Restart=on-failure
+RestartSec=2min
+RestartSteps=4
+RestartMaxDelaySec=1h
 Nice=10
 TimeoutStartSec=3600

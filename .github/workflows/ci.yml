@@ -195,6 +195,8 @@ jobs:
             packaging/deb/runner-setup packaging/deb/runner-start packaging/deb/runner-firewall packaging/agent-image/agern-agent \
             packaging/deb/runner-host-test.sh packaging/deb/isolation-test.sh packaging/deb/isolation-e2e.sh packaging/deb/isolation-git.sh \
             server/src/main/resources/sandbox/prepare-user.sh
+      - name: Retries of the agent image's downloads (tests)
+        run: scripts/agent-image-test.sh
       # The manual's TeX image script against a fake docker (no Docker, no network).
       - name: TeX image script (tests)
         run: scripts/manual-tex-image-test.sh
