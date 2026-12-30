@@ -14,11 +14,16 @@ async function thief(browser: Browser, page: Page) {
   return { context, page: await context.newPage() };
 }
 
+let chat = '';
 async function newChat(page: Page): Promise<string> {
   const r = await page.request.post(`${BASE()}/api/projects/demo-app/sessions`, { headers: mutate, data: {} });
   expect(r.status()).toBe(201);
-  return (await r.json()).id;
+  return (chat = (await r.json()).id);
 }
+// Open chats count towards the agents a user may have running.
+test.afterEach(async ({ page }) => {
+  await page.request.delete(`${BASE()}/api/sessions/${chat}`, { headers: mutate });
+});
 const sent = async (page: Page, id: string) => JSON.stringify(await (await page.request.get(`${BASE()}/api/sessions/${id}/events`)).json());
 
 test('a copied session cookie reads, but starts and writes nothing until the code is typed', async ({ browser, page }) => {
