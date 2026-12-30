@@ -18,6 +18,8 @@ test('create a token in Settings, use it on /mcp, revoke it', async ({ page, pla
   await section.getByLabel('Name').fill('laptop');
   await section.getByLabel('Project').selectOption('demo-app');
   await expect(section.getByLabel('Expires')).toHaveValue('90');
+  const mayStart = section.getByRole('checkbox', { name: /May start work/ });
+  await expect(mayStart).not.toBeChecked();
   await create.click();
 
   const dialog = page.getByRole('dialog', { name: 'Your new token' });
@@ -44,6 +46,7 @@ test('create a token in Settings, use it on /mcp, revoke it', async ({ page, pla
 
   const row = section.locator('.mcp-tokens-table tbody tr', { hasText: 'laptop' });
   await expect(row).toContainText('demo-app');
+  await expect(row.locator('td[data-label="may start work"]')).toHaveText('no');
   await expect(row.locator('td[data-label="last used"]')).toHaveText('never');
 
   // The token works on /mcp from outside the browser (no Origin header) and names the instance and project.
@@ -55,6 +58,10 @@ test('create a token in Settings, use it on /mcp, revoke it', async ({ page, pla
   expect(info.serverInfo.name).toBe(`agern-127-0-0-1-${port}-demo-app`);
   expect(info.instructions).toContain('demo-app');
   expect(info.instructions).toContain('alice');
+  const start = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'factory_start_run', arguments: { issueNumber: 1 } } };
+  const denied = (await (await client.post(`${BASE()}/mcp`, { headers: auth, data: start })).json()).result;
+  expect(denied.isError).toBe(true);
+  expect(denied.content[0].text).toContain('This token may not start work');
   await page.reload();
   await expect(row.locator('td[data-label="last used"]')).not.toHaveText('never');
 

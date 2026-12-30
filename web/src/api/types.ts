@@ -654,6 +654,8 @@ export type McpToken = {
   lastUsedAt: string | null;
   expiresAt: string;
   expired: boolean;
+  /** May start runs, write to running agents and change what a release builds; the others only read, plan and ask. */
+  mayStartWork: boolean;
 };
 
 /** The answer to creating a token: the only place the secret ever appears. */

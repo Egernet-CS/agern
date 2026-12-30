@@ -623,11 +623,11 @@ object ReleaseEventKind {
 @Serializable
 data class McpTokenDto(
     val id: String, val name: String, val repo: String, val owner: OwnerDto, val createdAt: String,
-    val lastUsedAt: String?, val expiresAt: String, val expired: Boolean,
+    val lastUsedAt: String?, val expiresAt: String, val expired: Boolean, val mayStartWork: Boolean,
 )
 
 /** `expiresInDays`: 1…366, required; nullable only so a missing one gets a clear answer. */
-@Serializable data class CreateMcpTokenReq(val name: String, val repo: String, val expiresInDays: Int? = null)
+@Serializable data class CreateMcpTokenReq(val name: String, val repo: String, val expiresInDays: Int? = null, val mayStartWork: Boolean = false)
 
 /** The answer to creating a token: the only place [secret] ever appears. */
 @Serializable data class CreatedMcpTokenDto(val token: McpTokenDto, val secret: String, val mcpUrl: String, val serverName: String)

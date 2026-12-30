@@ -13,6 +13,7 @@ export function McpTokenTable({ tokens, showUser, onRevoke }: { tokens: McpToken
             {showUser && <th scope="col">user</th>}
             <th scope="col">name</th>
             <th scope="col">project</th>
+            <th scope="col">may start work</th>
             <th scope="col">created</th>
             <th scope="col">last used</th>
             <th scope="col">expires</th>
@@ -27,6 +28,7 @@ export function McpTokenTable({ tokens, showUser, onRevoke }: { tokens: McpToken
               )}
               <td data-label="name"><strong>{t.name}</strong></td>
               <td data-label="project"><code>{t.repo}</code></td>
+              <td data-label="may start work">{t.mayStartWork ? 'yes' : 'no'}</td>
               <td data-label="created" title={dateTime(t.createdAt)}>{timeAgo(t.createdAt)}</td>
               <td data-label="last used" title={t.lastUsedAt ? dateTime(t.lastUsedAt) : undefined}>{t.lastUsedAt ? timeAgo(t.lastUsedAt) : 'never'}</td>
               <td data-label="expires">

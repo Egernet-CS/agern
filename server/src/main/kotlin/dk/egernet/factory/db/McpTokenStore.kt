@@ -10,13 +10,13 @@ import java.util.UUID
 data class McpTokenRecord(
     val id: UUID, val userId: UUID, val repo: String, val name: String,
     val createdAt: Instant, val expiresAt: Instant, val lastUsedAt: Instant?, val revokedAt: Instant?,
-    val ownerUsername: String, val ownerDisplayName: String,
+    val ownerUsername: String, val ownerDisplayName: String, val mayStartWork: Boolean,
 ) {
     fun expired(now: Instant): Boolean = !expiresAt.isAfter(now)
 
     fun toDto(now: Instant) = McpTokenDto(
         id = id.toString(), name = name, repo = repo, owner = OwnerDto(ownerUsername, ownerDisplayName),
-        createdAt = createdAt.iso(), lastUsedAt = lastUsedAt?.iso(), expiresAt = expiresAt.iso(), expired = expired(now),
+        createdAt = createdAt.iso(), lastUsedAt = lastUsedAt?.iso(), expiresAt = expiresAt.iso(), expired = expired(now), mayStartWork = mayStartWork,
     )
 }
 
@@ -27,14 +27,16 @@ class McpTokenStore(private val db: Db) {
     private fun map(rs: ResultSet) = McpTokenRecord(
         rs.uuid("id"), rs.uuid("user_id"), rs.getString("repo"), rs.getString("name"),
         rs.instant("created_at"), rs.instant("expires_at"), rs.instantOrNull("last_used_at"), rs.instantOrNull("revoked_at"),
-        rs.getString("username"), rs.getString("display_name"),
+        rs.getString("username"), rs.getString("display_name"), rs.getBoolean("may_start_work"),
     )
 
-    fun create(userId: UUID, repo: String, name: String, tokenHash: String, createdAt: Instant, expiresAt: Instant): McpTokenRecord {
+    fun create(
+        userId: UUID, repo: String, name: String, tokenHash: String, createdAt: Instant, expiresAt: Instant, mayStartWork: Boolean = false,
+    ): McpTokenRecord {
         val id = UUID.randomUUID()
         db.update(
-            "INSERT INTO mcp_tokens(id, user_id, repo, name, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            id, userId, repo, name, tokenHash, createdAt, expiresAt,
+            "INSERT INTO mcp_tokens(id, user_id, repo, name, token_hash, created_at, expires_at, may_start_work) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            id, userId, repo, name, tokenHash, createdAt, expiresAt, mayStartWork,
         )
         return byId(id)!!
     }

@@ -313,6 +313,7 @@ function McpTokensSection() {
   const [name, setName] = useState('');
   const [repo, setRepo] = useState('');
   const [expiry, setExpiry] = useState('90');
+  const [mayStartWork, setMayStartWork] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedMcpToken | null>(null);
@@ -326,9 +327,10 @@ function McpTokensSection() {
     setBusy(true);
     setErr(null);
     try {
-      const c = await api.createMcpToken({ name: name.trim(), repo: chosenRepo, expiresInDays: Number(expiry) });
+      const c = await api.createMcpToken({ name: name.trim(), repo: chosenRepo, expiresInDays: Number(expiry), mayStartWork });
       setCreated(c);
       setName('');
+      setMayStartWork(false);
       tokens.setData((d) => [c.token, ...(d ?? [])]);
     } catch (e2) {
       setErr((e2 as Error).message);
@@ -373,6 +375,10 @@ function McpTokensSection() {
             </select>
           </div>
         </fieldset>
+        <label className="check">
+          <input type="checkbox" checked={mayStartWork} onChange={(e) => setMayStartWork(e.target.checked)} />
+          <span>May start work: runs, messages to running agents and the issues of a release, without a code from you</span>
+        </label>
         {noProjects && <p className="muted small">You see no projects — add a GitHub token first.</p>}
         {err && <p className="form-error" role="alert">{err}</p>}
         <div className="row">

@@ -60,10 +60,10 @@ class PersonalMcpTokenTest {
     private fun json(r: String) = AppJson.parseToJsonElement(r)
 
     /** A token created directly through the store, as the create endpoint does. */
-    private fun token(user: String, repo: String = "demo-app", name: String = "laptop", expiresAt: java.time.Instant = clock.instant().plus(Duration.ofDays(90))): Pair<UUID, String> {
+    private fun token(user: String, repo: String = "demo-app", name: String = "laptop", expiresAt: java.time.Instant = clock.instant().plus(Duration.ofDays(90)), mayStartWork: Boolean = true): Pair<UUID, String> {
         val u = s.users.byUsername(user) ?: world.user(user)
         val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
-        val rec = s.mcpTokens.create(u.id, repo, name, Tokens.sha256Hex(secret), clock.instant(), expiresAt)
+        val rec = s.mcpTokens.create(u.id, repo, name, Tokens.sha256Hex(secret), clock.instant(), expiresAt, mayStartWork)
         return rec.id to secret
     }
 
@@ -84,6 +84,29 @@ class PersonalMcpTokenTest {
     }
 
     private fun errorMessage(text: String?) = json(text!!).jsonObject["error"]!!.jsonObject["message"]!!.jsonPrimitive.content
+
+    @Test
+    fun `a token without the right to start work can read, plan and stop, and is told why not more`() = testApplication {
+        world.user("alice").let { s.users.setGithub(it.id, "alice", s.box.encrypt("fake-alice", "alice")) }
+        val (_, plain) = token("alice", mayStartWork = false)
+        val (_, starter) = token("alice", name = "starter")
+        for (tool in McpRegistry.STARTS_WORK) {
+            val (error, text) = call(plain, tool, """{"issueNumber":1}""")
+            assertTrue(error && text.startsWith("This token may not start work"), "$tool: $text")
+        }
+        assertFalse(call(plain, "factory_list_issues").first)
+        assertFalse(call(plain, "factory_create_issue", """{"title":"t","body":"b","kind":"task"}""").first)
+        assertEquals(emptyList(), s.runs.list("demo-app", activeOnly = false).map { it.id }, "nothing started")
+        // The same calls with the right get past the check.
+        for (tool in McpRegistry.STARTS_WORK) {
+            assertFalse(call(starter, tool, """{"issueNumber":1}""").second.startsWith("This token"), tool)
+        }
+
+        application { agernModule(s) }
+        val alice = signedIn("alice", "pw-a")
+        val r = alice.create("""{"name":"runner","repo":"demo-app","expiresInDays":30,"mayStartWork":true}""")
+        assertEquals("true", json(r.bodyAsText()).jsonObject["token"]!!.jsonObject["mayStartWork"]!!.jsonPrimitive.content)
+    }
 
     // ------------------------------------------------------------ endpoints
 
@@ -112,6 +135,7 @@ class PersonalMcpTokenTest {
         assertEquals("agern-localhost-demo-app", body["serverName"]!!.jsonPrimitive.content)
         val dto = body["token"]!!.jsonObject
         assertEquals("laptop", dto["name"]!!.jsonPrimitive.content)
+        assertEquals("false", dto["mayStartWork"]!!.jsonPrimitive.content, "only when asked for")
         assertEquals("demo-app", dto["repo"]!!.jsonPrimitive.content)
         assertEquals("alice", dto["owner"]!!.jsonObject["username"]!!.jsonPrimitive.content)
         assertEquals(clock.instant().plus(Duration.ofDays(90)), java.time.Instant.parse(dto["expiresAt"]!!.jsonPrimitive.content))

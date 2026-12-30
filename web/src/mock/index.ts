@@ -165,7 +165,7 @@ const mcpTokens: MockMcpToken[] = [
   {
     id: 'mcp-seed-bob', name: 'workstation', repo: 'web-shop', owner: { username: 'bob', displayName: 'Bob Kjær' },
     createdAt: new Date(Date.now() - 6 * 86_400_000).toISOString(), lastUsedAt: new Date(Date.now() - 3_600_000).toISOString(),
-    expiresAt: new Date(Date.now() + 84 * 86_400_000).toISOString(), expired: false, revoked: false,
+    expiresAt: new Date(Date.now() + 84 * 86_400_000).toISOString(), expired: false, mayStartWork: false, revoked: false,
   },
 ];
 /** Like the server's McpIdentity.serverName, for the mock's public URL (the page's own origin). */
@@ -177,7 +177,7 @@ function mockServerName(repo: string) {
 function mcpTokenDto(t: MockMcpToken): McpToken {
   return {
     id: t.id, name: t.name, repo: t.repo, owner: t.owner, createdAt: t.createdAt, lastUsedAt: t.lastUsedAt, expiresAt: t.expiresAt,
-    expired: Date.parse(t.expiresAt) <= Date.now(),
+    expired: Date.parse(t.expiresAt) <= Date.now(), mayStartWork: t.mayStartWork,
   };
 }
 const ownMcpTokens = () => mcpTokens.filter((t) => !t.revoked && t.owner.username === me().username).map(mcpTokenDto);
@@ -429,7 +429,7 @@ export const mockApi: Api = {
       return u;
     }),
   mcpTokens: () => ok(ownMcpTokens),
-  createMcpToken: ({ name, repo, expiresInDays }) =>
+  createMcpToken: ({ name, repo, expiresInDays, mayStartWork }) =>
     ok(() => {
       const u = me();
       security.needStepUp();
@@ -446,7 +446,7 @@ export const mockApi: Api = {
       const t: MockMcpToken = {
         id: `mcp-${now.toString(36)}`, name: n, repo, owner: { username: u.username, displayName: u.displayName },
         createdAt: new Date(now).toISOString(), lastUsedAt: null,
-        expiresAt: new Date(now + expiresInDays * 86_400_000).toISOString(), expired: false, revoked: false,
+        expiresAt: new Date(now + expiresInDays * 86_400_000).toISOString(), expired: false, mayStartWork, revoked: false,
       };
       mcpTokens.push(t);
       const secret = `agern_pat_mock${Array.from({ length: 39 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789-_'[Math.floor(Math.random() * 38)]).join('')}`;

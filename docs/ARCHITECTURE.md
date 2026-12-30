@@ -4411,6 +4411,12 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
   requests have no session. `factory_approve_run` and `factory_cancel_run` refuse a run of another project (`Run
   belongs to another project`), like `factory_get_run`. Any other tool (sandbox, screenshot, image, project files) is refused as
   `Tool <name> is not available to this agent`.
+- *Starting work.* A token has no computer that proves itself, so starting work is a right of its own: `may_start_work`
+  (V58), a box in the form that is off by default; tokens from before V58 do not have it. Without it
+  `McpRegistry.STARTS_WORK` (`factory_start_run`, `factory_start_review_run`, `factory_send_to_agent`,
+  `factory_assign_issues`, `factory_unassign_issues`) answer `This token may not start work …`. What is left: reading,
+  creating issues and releases, requesting software, cancelling runs, and asking for approvals, which are confirmed in the
+  web UI. No personal token can open or write in a chat, deploy or push.
 - *Why no image tool.* `factory_generate_image` belongs to an agent session: files are written on the server for
   that agent, the result is offered for selection in the chat, and the budget is per chat message. A local Claude
   could not read the returned server path. `factory_list_project_files` is left out for the same reason: its paths are
@@ -5381,7 +5387,9 @@ type SoftwareRequest = { id: string; name: string; reason: string; repo: string;
 type McpToken = { id: string; name: string; repo: string;            // a personal MCP token (§7); never the secret
   owner: { username: string; displayName: string }; createdAt: string;
   lastUsedAt: string | null; expiresAt: string;                      // null: never used
-  expired: boolean };
+  expired: boolean; mayStartWork: boolean };                         // §7 "Starting work"
+type KnownDevice = { id: string; createdAt: string; lastUsedAt: string; expiresAt: string;   // §4 "Known computers"
+  remote: string | null; userAgent: string | null; current: boolean };
 type CreatedMcpToken = { token: McpToken; secret: string;            // secret: shown once, `agern_pat_…`
   mcpUrl: string;                                                    // FACTORY_PUBLIC_URL without trailing / + "/mcp"
   serverName: string };                                              // suggested name in Claude (§7 "Personal tokens")
@@ -5415,7 +5423,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/me/recovery-codes` | `{ code }` → `{ recoveryCodes: string[] }` | regenerate; needs a current TOTP code |
 | `POST /api/admin/users/{id}/reset-2fa` | → `User` | admin |
 | `GET /api/me/mcp-tokens` | → `McpToken[]` | the caller's personal MCP tokens that are not revoked, newest first; expired ones included (`expired: true`) |
-| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays }` → `CreatedMcpToken` | full session, step-up. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` 1…366, required (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
+| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays, mayStartWork? }` → `CreatedMcpToken` | full session, step-up. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` 1…366, required (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
 | `DELETE /api/me/mcp-tokens/{id}` | → `McpToken[]` | revokes one of the caller's tokens (404 for an unknown, another user's or an already revoked one); answers the updated list. Audit `mcp_token_revoked` |
 | `GET /api/admin/mcp-tokens` | → `McpToken[]` | admin. Every user's tokens that are not revoked, newest first |
 | `DELETE /api/admin/mcp-tokens/{id}` | → `McpToken[]` | admin. Revokes any token (404 as above); answers the updated full list. Audit `mcp_token_revoked … by admin <username>` for another user's token |

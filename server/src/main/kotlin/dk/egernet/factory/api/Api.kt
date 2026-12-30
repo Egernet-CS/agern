@@ -781,9 +781,9 @@ private fun Route.meRoutes(s: Services) {
         val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
         val now = s.clock.instant()
         val rec = s.mcpTokens.create(
-            u.id, repo, name, Tokens.sha256Hex(secret), now, now.plus(java.time.Duration.ofDays(expiresInDays.toLong())),
+            u.id, repo, name, Tokens.sha256Hex(secret), now, now.plus(java.time.Duration.ofDays(expiresInDays.toLong())), req.mayStartWork,
         )
-        call.audit(s, u, "mcp_token_created", "\"$name\" for $repo, expires ${rec.expiresAt}")
+        call.audit(s, u, "mcp_token_created", "\"$name\" for $repo, expires ${rec.expiresAt}${if (req.mayStartWork) ", may start work" else ""}")
         log.info("User {} created personal MCP token {} (\"{}\") for {}", u.username, rec.id, name, repo)
         call.response.header(HttpHeaders.CacheControl, "no-store")
         call.respond(

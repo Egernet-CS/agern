@@ -69,7 +69,7 @@ class McpAuthenticator(
         }
         tokens.touch(row.id, now)
         return McpAuth.Granted(
-            McpGrant(null, user.id, access.canonicalRepo(user, row.repo), null, McpRegistry.PERSONAL_TOOLS, PersonalTokenRef(row.id, row.name)),
+            McpGrant(null, user.id, access.canonicalRepo(user, row.repo), null, McpRegistry.PERSONAL_TOOLS, PersonalTokenRef(row.id, row.name), mayStartWork = row.mayStartWork),
         )
     }
 

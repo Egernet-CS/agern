@@ -194,8 +194,11 @@ deletes them). Agents can do everything the token permits.
 **Personal MCP tokens** ([below](#use-agern-from-claude-code-on-your-computer)).
 
 - Created in Settings › Claude on your computer. One token acts as you in one project with the chat
-  agent's factory tools except image generation: creating issues, starting and cancelling runs,
-  approving your own runs and releases, messaging running agents. It can therefore cause merges.
+  agent's factory tools except image generation: reading, creating issues, cancelling runs, and asking for
+  approvals, which you confirm in the web UI.
+- Only a token created with "May start work" can start runs, message running agents and change what a release
+  builds. It can therefore cause merges, from any computer it is copied to. Tokens from before this right
+  existed do not have it: create a new one.
 - It is shown once and stored only as a hash. It expires after 30 days, 90 days or 1 year; Settings
   shows when it was last used.
 - Revoke it in Settings (admins can revoke anyone's under Admin); revocation takes effect at once. A
@@ -221,12 +224,12 @@ deletes them). Agents can do everything the token permits.
 
 - A login lasts 12 hours without use and 7 days at most. Settings › Sign-in security shows where you are
   signed in and signs any of it out at once.
-- Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and
-  accounts need a code from your authenticator app from the last ten minutes.
-- Secrets Agern knows are taken out of agent output before it is stored or shown. That is a safety net, not a
 - Only a computer Agern knows can start, write or change anything as you; a stolen session cookie can only read. A
   computer becomes known with a code from your authenticator app, at login or when Agern asks for it, and is
   forgotten after 30 days without use and after 90 days in any case. Settings lists them and forgets any at once.
+- Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and
+  accounts need a code from your authenticator app from the last ten minutes.
+- Secrets Agern knows are taken out of agent output before it is stored or shown. That is a safety net, not a
   boundary: an agent that has a secret can write it in a form nothing recognises.
 - Security events are in an append-only audit log (Admin) and in the server log.
 - A repository name that comes to belong to another repository on GitHub is blocked until an admin decides

@@ -396,6 +396,9 @@ class McpServer(
     private suspend fun callTool(grant: McpGrant, params: JsonObject): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull ?: return toolError("Missing tool name")
         if (name !in grant.tools || name !in tools) return toolError("Tool $name is not available to this agent")
+        if (!grant.mayStartWork && name in McpRegistry.STARTS_WORK) {
+            return toolError("This token may not start work (runs, messages to agents, issues in a release). Its user can create one that may, in Agern under Settings > Claude on your computer.")
+        }
         // Deploy tools act on real machines: refused on the server outside a project chat, whatever a grant says.
         if (name in dk.egernet.factory.deploy.DeployManager.TOOLS) {
             val chatOnly = "Deploy tools are only available in a project chat"

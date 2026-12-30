@@ -20,6 +20,8 @@ data class McpGrant(
      * the tools"). Fixed by the server when the grant is issued, never taken from a tool's arguments.
      */
     val sandboxScope: SandboxScope = SandboxScope.BUILD,
+    /** False for a personal token without that right: [McpRegistry.STARTS_WORK] is refused. */
+    val mayStartWork: Boolean = true,
 )
 
 /**
@@ -65,6 +67,10 @@ class McpRegistry {
          * without the tools that work on a session's checkout.
          */
         val PERSONAL_TOOLS = CHAT_TOOLS - "factory_generate_image" - "factory_list_project_files" - "factory_fetch" - "factory_push_branch" - "factory_open_pull"
+        /** What sets agents to work, or changes what they work on, without anybody confirming it in the web UI. */
+        val STARTS_WORK = setOf(
+            "factory_start_run", "factory_start_review_run", "factory_send_to_agent", "factory_assign_issues", "factory_unassign_issues",
+        )
         val STAGE_TOOLS = setOf(
             "factory_get_issue", "factory_list_pulls", "factory_get_pull", "factory_fetch", "factory_request_software", "factory_list_project_files",
         )
