@@ -209,7 +209,7 @@ deletes them). Agents can do everything the token permits.
   adds exceptions), and every mutating request needs a custom header. This stops other web pages
   from acting as you.
 - The server itself speaks plain HTTP and refuses logins that did not come over HTTPS, except on the machine
-  itself. Put a reverse proxy in front, set `FACTORY_HOST=127.0.0.1` and an `https://` public URL
+  itself. A reverse proxy goes in front: `sudo agern https setup <hostname>`, or your own
   ([docs/INSTALL-LINUX.md §7](docs/INSTALL-LINUX.md#7-network-firewall-and-tls)).
 - `/mcp` is the tool endpoint for agents (over loopback, with per-process tokens) and for personal
   tokens (through the public URL). It ignores cookies, refuses browser requests (any `Origin` header)

@@ -21,12 +21,18 @@ Files
                                    'agern-runner' user, who cannot read the server's files
   agern-agent-image.service        builds the image agents run in after an install or upgrade
                                    ('agern agent-image build')
+                                   (tried again up to 5 times when it fails)
+  agern-agent-image-refresh.timer  builds that image again every week, for security updates; a failed
+                                   build leaves the working one in place
   agern-runner-prune.timer         daily removal of unused images (on with 'agern sandbox enable')
   logs                             journald: 'agern logs' or 'journalctl -u agern'
 
 First steps
   sudo apt install postgresql && sudo agern setup-db
-  sudoedit /etc/agern/agern.env    # FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL, FACTORY_ADMINS, FACTORY_AUTH
+  sudoedit /etc/agern/agern.env    # FACTORY_GITHUB_ORG, FACTORY_ADMINS, FACTORY_AUTH
+  sudo agern https setup agern.lan # HTTPS with Caddy and a certificate authority of its own, or use
+                                   # your own reverse proxy and set FACTORY_PUBLIC_URL=https://...
+                                   # Over plain HTTP people can only sign in on this machine itself.
   sudo agern doctor && sudo agern start
 
 Removing

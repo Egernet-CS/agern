@@ -116,10 +116,9 @@ The messages below are exactly what Agern shows.
   \msg{You already have 8 agents running} & You reached \envvar{FACTORY_MAX_AGENTS_PER_USER}. &
   Close chats you no longer need, wait for runs to finish, or raise the limit.\\
   The doctor says \msg{there is no agent image, so no agent can start} & The image was not built yet, or
-  building it failed. & \cmd{sudo agern agent-image build} (section~\ref{sec:agent-tools}).\\
-  The doctor warns \msg{FACTORY\_PUBLIC\_URL is http://localhost:8080 --- set the URL people
-  type in their browser, or every browser request from the LAN is rejected} & The public URL was
-  never set. & Set \envvar{FACTORY_PUBLIC_URL} (section~\ref{sec:minimal-config}).\\
+  building it failed (the doctor shows why). & \cmd{sudo agern agent-image build} (section~\ref{sec:agent-tools}).\\
+  The doctor warns \msg{FACTORY\_PUBLIC\_URL is http://localhost:8080: only a browser on this machine can sign in} & HTTPS was
+  never set up. & \cmd{sudo agern https setup <hostname>} (section~\ref{sec:https}).\\
   \msg{agern: error: not restarting now, the server is busy: \ldots{} Try again later, or use
   -{}-force (interrupted runs fail)} & \cmd{agern upgrade} or \cmd{agern sandbox disable} while
   work is in progress. & Wait until runs finish, or add \cmd{--force} (chapter~\ref{ch:upgrade}).\\

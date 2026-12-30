@@ -126,7 +126,7 @@ sudoedit /etc/agern/agern.env
 | Variable | Set it to |
 |---|---|
 | `FACTORY_GITHUB_ORG` | the GitHub organization whose repositories are the projects (for developing Agern itself: the organization that holds the `agern` repository) |
-| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `https://agern.lan`. It must be `https://` (§7): nobody can sign in over plain HTTP from another machine. Browser requests from any other origin are rejected |
+| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `https://agern.lan`; `sudo agern https setup agern.lan` sets it (§7). It must be `https://` (§7): nobody can sign in over plain HTTP from another machine. Browser requests from any other origin are rejected |
 | `FACTORY_ADMINS` | comma list of usernames that are admins |
 | `FACTORY_AUTH` | `os` (accounts on this machine, via PAM) and/or `ldap` (see the `FACTORY_LDAP_*` lines) |
 
@@ -184,6 +184,14 @@ sudo agern agent-image build           # build it by hand (also to get the distr
 sudo agern agent-image status
 ```
 
+A dropped connection does not matter: downloads are tried again, and a build that fails is started again after 2 minutes, then
+with longer pauses, up to 6 times a day. After that `sudo agern doctor` shows the failure and what to run.
+
+Every Sunday night `agern-agent-image-refresh.timer` builds the image again, so that agents get the distribution's security
+updates. Running agents keep the image they started from, and when the build fails the working image stays. It needs 10 GB
+free. `agern doctor` shows the image's age and warns after 21 days;
+`sudo systemctl disable --now agern-agent-image-refresh.timer` turns it off.
+
 It holds Claude Code and Codex in fixed versions, `git`, `gh`, Node, Python, ripgrep and Chromium (for the
 reviewers' screenshots). Tools a project needs on top belong in its sandbox (section 13). What is installed on the
 host, including a `claude` in `/var/lib/agern/.local/bin` from an earlier version, is not used.
@@ -194,6 +202,20 @@ Agern's Settings, and agents run with the credentials of the person who started 
 The limits of an agent's container (4 GB memory, 2 CPUs, 1024 processes, 20 GB work tree) are in `/etc/agern/runner.env`;
 after a change `sudo systemctl restart agern-runner`, which stops running agents. A machine for four agents at a time
 needs about 16 GB of memory plus what its sandboxes use.
+
+**A file system for the agents.** Give `/var/lib/agern-runner` one of its own (100 GB or more; ext4 or xfs), so that agents
+that fill it do not stop the server and PostgreSQL. `agern doctor` recommends it when there is none. Best before the installation; later, with
+an empty logical volume or disk (here `/dev/vg0/agern-runner`):
+
+```sh
+sudo systemctl stop agern agern-runner.socket agern-runner agern-agent-image
+sudo mkfs.ext4 /dev/vg0/agern-runner && sudo mount /dev/vg0/agern-runner /mnt
+sudo cp -a --sparse=always /var/lib/agern-runner/. /mnt/ && sudo umount /mnt
+echo '/dev/vg0/agern-runner /var/lib/agern-runner ext4 defaults,nodev 0 2' | sudo tee -a /etc/fstab
+sudo mv /var/lib/agern-runner /var/lib/agern-runner.old && sudo mkdir /var/lib/agern-runner
+sudo mount /var/lib/agern-runner && sudo chown agern-runner:agern-runner /var/lib/agern-runner && sudo chmod 0700 /var/lib/agern-runner
+sudo systemctl start agern-runner.socket agern && sudo agern doctor     # then delete /var/lib/agern-runner.old
+```
 
 ## 6. Start
 
@@ -228,14 +250,37 @@ FACTORY_HOST=127.0.0.1
 FACTORY_PUBLIC_URL=https://agern.lan      # exactly what people type
 ```
 
-The proxy must set `X-Forwarded-Proto` and `X-Forwarded-For` itself (not pass on what the browser
-sent) and pass WebSockets (`/api/ws/…`). With Caddy (`sudo apt install caddy`), which does all of
-that by default, `/etc/caddy/Caddyfile` is:
+**The short way: Caddy on this machine, set up by Agern.**
+
+```sh
+sudo agern https setup agern.lan       # the name people will type
+```
+
+This installs Caddy from Debian, writes `/etc/caddy/Caddyfile`, sets the two variables above and `FACTORY_PROXY_SECRET` (what
+Caddy proves itself with, so that no other local user can pass for the proxy), restarts Agern when it is idle and checks the
+address. It refuses when something else uses port 80 or 443, or when you have a Caddyfile of your own; nothing is set
+up unless you run it. The certificate comes from a certificate authority Caddy makes on this machine, so:
+
+```sh
+sudo agern https ca >agern-ca.crt      # its root certificate; prints the fingerprint
+```
+
+Give that file to people to trust (see "The certificate" below), and let the name lead to this machine in your DNS. With a
+certificate you got elsewhere: `sudo agern https setup agern.example.com --cert /path/fullchain.pem --key /path/privkey.pem`
+(files the user `caddy` can read). Caddy's admin endpoint is off, because it would show the secret to every local user: after a
+change by hand, or a new certificate file, use `systemctl restart caddy`, not `reload`.
+
+**By hand.** The proxy must set `X-Forwarded-Proto` and `X-Forwarded-For` itself (not pass on what the browser
+sent) and pass WebSockets (`/api/ws/…`). Give it a secret as well: put the same 32 or more random characters
+(`openssl rand -hex 32`) in `FACTORY_PROXY_SECRET` and in its configuration, which other users must not be able to read. With a
+Caddy of your own:
 
 ```
 agern.lan {
     tls internal
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Agern-Proxy THE-SECRET
+    }
 }
 ```
 
@@ -252,6 +297,7 @@ server {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Agern-Proxy THE-SECRET;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
@@ -271,10 +317,12 @@ server {
   Point e.g. `agern.example.com` at the private address in your DNS (public or internal), and let
   Caddy (with your DNS provider's module), `certbot` or `lego` prove the domain by a DNS record
   instead of a connection. The API token for the DNS zone lies on the machine: allow it only the
-  `_acme-challenge` record when your provider can.
+  `_acme-challenge` record when your provider can. Debian's Caddy has no DNS modules; with `certbot` and the plugin of your
+  provider (e.g. `python3-certbot-dns-rfc2136`) run `certbot certonly` with a deploy hook that copies the two files to where
+  `caddy` can read them and restarts it, then `agern https setup … --cert … --key …`.
 - *Your own certificate authority* (any name, such as `agern.lan`). If your organisation has one, let it
   issue the certificate. Otherwise `tls internal` makes Caddy its own: give people its root
-  certificate, `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`, to add to the trusted
+  certificate (`sudo agern https ca`; it lies in `/var/lib/caddy/.local/share/caddy/pki/authorities/local/`), to add to the trusted
   authorities of their system or browser. Hand it over by a way they trust, and keep the `root.key` beside
   it private: whoever has it can impersonate any site to them. Do not teach people to click past the
   warning; with HSTS the browser does not let them after the first visit.

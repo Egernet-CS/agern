@@ -155,13 +155,17 @@ eq "/usr/share/agern" "root:root 755" "$(stat_of /usr/share/agern)"
 check "agern.service at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern.service
 check "agern-upgrade.timer at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.timer
 check "agern-upgrade.path at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.path
-for u in agern-runner.socket agern-runner.service agern-agent-image.service agern-runner-prune.service agern-runner-prune.timer; do
+for u in agern-runner.socket agern-runner.service agern-agent-image.service agern-runner-prune.service agern-runner-prune.timer \
+    agern-agent-image-refresh.service agern-agent-image-refresh.timer; do
     check "$u at /usr/lib/systemd/system" test -f "/usr/lib/systemd/system/$u"
 done
 for f in runner-setup runner-start runner-firewall; do eq "/usr/lib/agern/$f" "root:root 755" "$(stat_of "/usr/lib/agern/$f")"; done
 for f in runner/containers.conf runner/storage.conf agent-image/Containerfile; do eq "/usr/share/agern/$f" "root:root 644" "$(stat_of "/usr/share/agern/$f")"; done
 check "agern-runner.socket enabled by the install" test -e /etc/systemd/system/sockets.target.wants/agern-runner.socket
 check "no prune timer enabled by the install" test ! -e /etc/systemd/system/timers.target.wants/agern-runner-prune.timer
+check "weekly rebuild of the agent image enabled by the install" test -e /etc/systemd/system/timers.target.wants/agern-agent-image-refresh.timer
+check "Agern listens on loopback only" grep -qx 'FACTORY_HOST=127.0.0.1' /etc/agern/agern.env
+check "no proxy installed or configured by the package" bash -c '! command -v caddy && ! test -e /etc/caddy'
 eq "/etc/agern (agern-runner cannot look in)" "root:agern 750" "$(stat_of /etc/agern)"
 eq "/etc/agern/runner.env" "root:root 640" "$(stat_of /etc/agern/runner.env)"
 eq "/var/lib/agern-runner" "agern-runner:agern-runner 700" "$(stat_of /var/lib/agern-runner)"
@@ -208,6 +212,18 @@ printf '%s' "$doc" | grep -q 'ok    FACTORY_MASTER_KEY is 32 bytes' && pass "doc
 printf '%s' "$doc" | grep -q 'ok    agern is in group(s): agern$' && pass "doctor: agern only in its own group" || fail "doctor: agern groups"
 printf '%s' "$doc" | grep -q 'ok    agern-runner has its subordinate ids' && pass "doctor: subordinate ids" || fail "doctor: subordinate ids"
 printf '%s' "$doc" | grep -q 'FAIL  systemd is not running: agents cannot start' && pass "doctor: no agents without systemd" || fail "doctor: no systemd"
+printf '%s' "$doc" | grep -q 'warn  FACTORY_PUBLIC_URL is http://localhost:8080: only a browser on this machine' && pass "doctor: no HTTPS yet" || fail "doctor: public URL"
+printf '%s' "$doc" | grep -q 'warn  /var/lib/agern-runner is on the same file system' && pass "doctor: recommends a file system for agents" || fail "doctor: file system"
+cp -p /etc/agern/agern.env "$WORK/env.keep"
+sed -i 's|^FACTORY_PUBLIC_URL=.*|FACTORY_PUBLIC_URL=http://agern.example|' /etc/agern/agern.env
+out=$(agern doctor 2>&1) || true
+printf '%s' "$out" | grep -q 'FAIL  FACTORY_PUBLIC_URL=http://agern.example is plain HTTP' && pass "doctor: a plain http address is a problem" || fail "doctor: plain http address"
+cp -p "$WORK/env.keep" /etc/agern/agern.env
+for h in 'https://agern.lan' '192.168.1.5' 'a b' '-x' 'x;id' 'agern.lan {'; do
+    out=$(agern https setup "$h" 2>&1) && fail "agern https setup accepts '$h'" || case $out in *"not a host name"* | *"unknown option"*) pass "agern https setup refuses '$h'" ;; *) fail "agern https setup '$h': $out" ;; esac
+done
+out=$(agern https setup agern.lan 2>&1) && fail "agern https setup without systemd" || pass "agern https setup needs systemd"
+check "and changed nothing" cmp "$WORK/env.keep" /etc/agern/agern.env
 printf '%s' "$doc" | grep -q 'FAIL  FACTORY_GITHUB_ORG is not set' && pass "doctor: org not set" || fail "doctor: org not set"
 sed -i 's/^AGERN_UPGRADE_CHANNEL=stable$/AGERN_UPGRADE_CHANNEL=main/' /etc/agern/agern.env
 # Captured, not piped into 'grep -q': grep exits at the first match and, with pipefail, the SIGPIPE

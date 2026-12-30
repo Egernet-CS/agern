@@ -32,7 +32,17 @@ FACTORY_PUBLIC_URL=https://agern.example.com
 \section{HTTPS behind a reverse proxy}\label{sec:https}
 
 Agern refuses sign-ins over plain HTTP, except from a browser on the same machine. Put a reverse
-proxy such as Caddy or nginx on the same machine in front of Agern to serve HTTPS.
+proxy on the same machine in front of Agern to serve HTTPS. The short way sets up Caddy, with a certificate authority
+of its own:
+
+\begin{lstlisting}
+sudo agern https setup agern.example.com
+sudo agern https ca >agern-ca.crt
+\end{lstlisting}
+
+The first command also sets \envvar{FACTORY_PUBLIC_URL} and checks the address. The second writes the root certificate, which
+people add to the trusted authorities of their computer or browser. Let the name lead to this machine in your DNS.
+To use a proxy of your own instead:
 
 \begin{enumerate}
   \item Make Agern listen only on the loopback address, so that it is reachable only through the
@@ -87,7 +97,7 @@ are the settings worth knowing about; their defaults suit a small team:
   \toprule
   Variable (default) & What it decides\\
   \midrule
-  \envvar{FACTORY_HOST} (\texttt{0.0.0.0}), \envvar{FACTORY_PORT} (\texttt{8080}) & Where Agern listens.\\
+  \envvar{FACTORY_HOST} (\texttt{127.0.0.1}), \envvar{FACTORY_PORT} (\texttt{8080}) & Where Agern listens.\\
   \envvar{FACTORY_MAX_AGENTS_PER_USER} (\texttt{8}) & How many agents one person may run at once.\\
   \envvar{FACTORY_STAGE_TIMEOUT_MINUTES} (\texttt{60}) & The longest a single pipeline stage may take before the run fails.\\
   \envvar{FACTORY_CHAT_IDLE_MINUTES} (\texttt{30}) & After how long an idle chat's process is stopped; your next message resumes it.\\

@@ -11,6 +11,7 @@
 #   agern auto-upgrade on|off|status    automatic upgrades when idle or between the issues of a
 #                                       release (.deb installs, root; status needs no root)
 #   agern agent-image build|status      the image agents run in (.deb)
+#   agern https setup HOSTNAME|ca       HTTPS with Caddy on this machine; its root certificate (.deb)
 #   agern sandbox enable|disable|status|prune|selftest   build/test sandboxes (.deb)
 #   agern run                           run the server in the foreground (used by the service)
 #
@@ -348,7 +349,8 @@ KNOWN_KEYS="$KNOWN_KEYS FACTORY_GITHUB_ORG FACTORY_AUTH FACTORY_2FA FACTORY_ADMI
 KNOWN_KEYS="$KNOWN_KEYS FACTORY_DATA_DIR FACTORY_CLAUDE_BIN FACTORY_AGENT_PATH FACTORY_PUBLIC_URL"
 KNOWN_KEYS="$KNOWN_KEYS AGERN_JAVA AGERN_JAVA_OPTS JAVA_HOME AGERN_UPGRADE_CHANNEL AGERN_UPGRADE_MAX_WAIT_HOURS"
 KNOWN_KEYS="$KNOWN_KEYS FACTORY_SANDBOX FACTORY_SANDBOX_PODMAN_URL FACTORY_SANDBOX_CGROUP_PARENT FACTORY_SANDBOX_REGISTRIES"
-KNOWN_KEYS="$KNOWN_KEYS AGERN_SANDBOX_PRUNE_HOURS AGERN_SANDBOX_TEST_IMAGE FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS "
+KNOWN_KEYS="$KNOWN_KEYS AGERN_SANDBOX_PRUNE_HOURS AGERN_SANDBOX_TEST_IMAGE FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS"
+KNOWN_KEYS="$KNOWN_KEYS FACTORY_TRUSTED_PROXIES FACTORY_PROXY_SECRET FACTORY_SESSION_IDLE_MINUTES FACTORY_SESSION_MAX_HOURS "
 
 # Is FILE safe for root to parse: owned by root and not writable by group or others?
 root_owned_file() { [ -f "$1" ] && trusted_path "$1"; }
@@ -399,7 +401,7 @@ ensure_env() {
 
 server_host() { # the address this host reaches the server on
     ensure_env
-    local host=${FACTORY_HOST:-0.0.0.0}
+    local host=${FACTORY_HOST:-127.0.0.1}
     case $host in '' | 0.0.0.0 | '::' | '[::]') host=127.0.0.1 ;; esac
     case $host in *:*) case $host in \[*) ;; *) host="[$host]" ;; esac ;; esac
     printf '%s\n' "$host"
@@ -1659,7 +1661,7 @@ as_runner() {
         exec /usr/bin/nsenter -t "$pid" -m -- /usr/bin/setpriv --reuid '"$RUNNER_USER"' --regid '"$RUNNER_USER"' --clear-groups \
             /usr/bin/env -i -C '"$RUNNER_HOME"' HOME='"$RUNNER_HOME"' PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
             XDG_RUNTIME_DIR=/run/agern-runner-podman CONTAINERS_CONF=/usr/share/agern/runner/containers.conf \
-            CONTAINERS_STORAGE_CONF=/usr/share/agern/runner/storage.conf "$@"' sh "$cg" "$pid" "$@"
+            CONTAINERS_STORAGE_CONF=/usr/share/agern/runner/storage.conf "$@"' sh "$cg" "$pid" "$@" 8>&- 9>&-
 }
 rpodman() { as_runner podman "$@"; }
 
@@ -1706,38 +1708,91 @@ agent_image_current() { # the build id of the image in use, or nothing
     printf '%s\n' "${l#agent-}"
 }
 
+agent_image_age() { # agent_image_age BUILD_ID — its age in whole days, or nothing
+    local t=${1##*.}
+    [[ $t =~ ^[0-9]{14}$ ]] || return 0
+    t=$(date -u -d "${t:0:8} ${t:8:2}:${t:10:2}:${t:12:2}" +%s 2>/dev/null) || return 0
+    echo $((($(date +%s) - t) / 86400))
+}
+
+# What the last failed build left for doctor; a build that succeeds removes the note.
+IMAGE_FAILED="${CACHE_DIR:-/var/cache/agern}/agent-image.failed"
+IMAGE_LOG="${CACHE_DIR:-/var/cache/agern}/agent-image.log"
+IMAGE_TIMER=agern-agent-image-refresh.timer
+image_failed() {
+    printf '%s, %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$1" >"$IMAGE_FAILED"
+    die "$1"
+}
+agent_image_retry() { # says whether systemd tries again by itself
+    local u
+    for u in agern-agent-image.service agern-agent-image-refresh.service; do
+        case $(systemctl show -p SubState --value "$u" 2>/dev/null || true) in
+            auto-restart*) printf 'it is tried again by itself soon; '; return 0 ;;
+            start) printf 'it is being built again now; '; return 0 ;;
+        esac
+    done
+}
+
 # Builds the image as agern-runner from the package's own files, unpacks it next to the one in use and switches to it.
-# Running agents keep the old one; it is removed at the next build.
+# Running agents keep theirs: an image is removed only when it is neither the current one, the one before, nor in use.
 agent_image_build() {
-    local if_needed=0 want cur dir cg
-    case ${1:-} in --if-needed) if_needed=1 ;; '') ;; *) die "usage: agern agent-image build [--if-needed]" ;; esac
+    local if_needed=0 refresh=0 want cur dir cg avail why
+    case ${1:-} in --if-needed) if_needed=1 ;; --refresh) refresh=1 ;; '') ;; *) die "usage: agern agent-image build [--if-needed | --refresh]" ;; esac
     need_root agent-image build
     need_deb agent-image
+    mkdir -p "$CACHE_DIR"
+    exec 8>"$CACHE_DIR/agent-image.lock"
+    if ! flock -n 8; then info "another build of the agent image is running; waiting for it"; flock 8; fi
     want=$(agent_image_wanted)
     cur=$(agent_image_current)
     if [ "$if_needed" = 1 ] && [ "${cur%%.*}" = "$want" ]; then info "the agent image is current ($cur)"; return 0; fi
-    runner_start
+    # The weekly build must not take the space agents need (they do not start below 2 GB).
+    avail=$(df -Pk "$RUNNER_HOME" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [ "$refresh" = 1 ] && [ "${avail:-0}" -lt 10485760 ]; then image_failed "less than 10 GB free in $RUNNER_HOME; agents keep using ${cur:-no image}"; fi
+    (runner_start) || image_failed "$RUNNER_UNIT does not start (journalctl -u $RUNNER_UNIT)"
     dir="agent-$want.$(date -u +%Y%m%d%H%M%S)"
     # A leaf of its own: 'containers' holds cgroups with limits, so it cannot hold the build's processes itself.
     cg=$(systemctl show -p ControlGroup --value "$RUNNER_UNIT")
     as_runner mkdir -p "/sys/fs/cgroup$cg/build"
     info "building the agent image (this downloads about 1 GB)"
-    rpodman build --pull=missing --no-cache --network private --cgroup-parent "$cg/build" \
-        --tag localhost/agern-agent:latest --file "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR" >&2 || die "building the agent image failed; agents keep using ${cur:-no image}"
+    if ! rpodman build --pull=missing --no-cache --network private --cgroup-parent "$cg/build" \
+        --tag localhost/agern-agent:latest --file "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR" 2>&1 | tee "$IMAGE_LOG" >&2; then
+        # The first error says more than podman's last line.
+        why=$(grep -iE 'ERR!|^E: |error' "$IMAGE_LOG" | head -n 1 | tr -cd '[:print:]' | cut -c1-200 || true)
+        rpodman image prune --force >/dev/null 2>&1 || true
+        image_failed "building the agent image failed${why:+ ($why)}; agents keep using ${cur:-no image}"
+    fi
     # The mount points and files the container runtime needs exist already: the root file system is read-only and not the container's.
     # shellcheck disable=SC2016 # expanded by the shell that agern-runner runs
-    as_runner /bin/sh -c 'set -eu; umask 022; mkdir -p images; cd images; rm -rf .new; mkdir .new
+    as_runner /bin/sh -c 'set -eu; umask 022; mkdir -p images; cd images; [ ! -d .new ] || chmod -R u+w .new; rm -rf .new; mkdir .new
         c=$(podman create localhost/agern-agent:latest); trap "podman rm $c >/dev/null" EXIT
         podman export "$c" | tar -x --no-same-owner -C .new
         cd .new; mkdir -p agern proc sys dev run tmp; : >etc/hosts; : >etc/resolv.conf; : >etc/hostname; : >run/.containerenv
-        chmod -R u+w . ; cd ..; mv .new "$1"; ln -s "$1" .agent; old=$(readlink agent || true); mv -Tf .agent agent
-        for d in agent-*; do case $d in "$1" | "$old") ;; *) chmod -R u+w "$d"; rm -rf "$d" ;; esac; done' sh "$dir" ||
-        die "unpacking the agent image failed; agents keep using ${cur:-no image}"
+        test -x usr/local/bin/agern-agent; test -e usr/local/bin/claude; test -e usr/local/bin/codex
+        chmod -R u+w . ; cd ..; mv .new "$1"; ln -s "$1" .agent; mv -Tf .agent agent' sh "$dir" ||
+        image_failed "unpacking the agent image failed; agents keep using ${cur:-no image}"
     # Only the unpacked copy is used.
     rpodman rmi --force localhost/agern-agent:latest >/dev/null 2>&1 || true
     rpodman image prune --force >/dev/null 2>&1 || true
+    if ! runner_check; then
+        if [ -n "$cur" ]; then
+            # shellcheck disable=SC2016
+            as_runner /bin/sh -c 'cd images && ln -s "agent-$1" .agent && mv -Tf .agent agent && chmod -R u+w "$2" && rm -rf "$2"' sh "$cur" "$dir" ||
+                image_failed "the check of the new agent image failed, and switching back to $cur too"
+        fi
+        image_failed "the check of the new agent image failed; agents keep using ${cur:-the new one, there is no other}"
+    fi
+    # Nothing is removed when podman cannot say what is in use.
+    # shellcheck disable=SC2016
+    as_runner /bin/sh -c 'set -eu; cd images; ids=$(podman ps -aq); used=
+        [ -z "$ids" ] || used=$(podman inspect --type container --format "{{.Rootfs}}" $ids)
+        for d in agent-*; do
+            case $d in "$1" | "$2") continue ;; esac
+            case "$used" in *"/images/$d"*) continue ;; esac
+            chmod -R u+w "$d"; rm -rf "$d"
+        done' sh "$dir" "agent-$cur" 2>/dev/null || info "older agent images stay until the next build"
+    rm -f "$IMAGE_FAILED"
     info "agents use $dir from now on"
-    runner_check || die "the check of the new agent image failed"
 }
 
 cmd_agent_image() {
@@ -1751,9 +1806,141 @@ cmd_agent_image() {
             local cur
             cur=$(agent_image_current)
             say "agent image:     ${cur:-none (sudo agern agent-image build)}"
+            [ -z "$cur" ] || say "age:             $(agent_image_age "$cur") days"
             [ -z "$cur" ] || [ "${cur%%.*}" = "$(agent_image_wanted)" ] || say "                 this package has a newer Containerfile: sudo agern agent-image build"
+            [ ! -f "$IMAGE_FAILED" ] || say "last failure:    $(cat "$IMAGE_FAILED") ($IMAGE_LOG)"
             ;;
-        *) die "usage: agern agent-image build [--if-needed] | status" ;;
+        *) die "usage: agern agent-image build [--if-needed | --refresh] | status" ;;
+    esac
+}
+
+# --- HTTPS with Caddy ------------------------------------------------------------------------
+#
+# 'agern https setup' owns the whole /etc/caddy/Caddyfile, so it only replaces the one Debian ships or its own. Caddy's
+# admin endpoint is off: it listens on loopback without a password, and any local user could read the proxy secret there.
+# (So 'systemctl reload caddy' does not work; restart it.)
+
+CADDYFILE=/etc/caddy/Caddyfile
+CADDY_ROOT=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+CADDY_MARK="# Written by 'agern https setup'"
+HOSTNAME_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+
+caddyfile_free() { # nobody has written a Caddyfile of their own
+    local sum
+    [ -e "$CADDYFILE" ] || return 0
+    head -n 1 "$CADDYFILE" | grep -qF "$CADDY_MARK" && return 0
+    sum=$(dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null | awk -v f="$CADDYFILE" '$1 == f {print $2}')
+    [ -n "$sum" ] && [ "$(md5sum <"$CADDYFILE" | cut -d' ' -f1)" = "$sum" ]
+}
+
+# https_probe URL [CURL OPTION...] — the public login information over real HTTPS, certificate checked, also against
+# Caddy's own authority when there is one. Prints the answer; otherwise curl's exit status.
+https_probe() {
+    local url=$1/api/auth/providers rc=0
+    shift
+    curl -fsS --max-time 10 --noproxy '*' "$@" "$url" 2>/dev/null || rc=$?
+    if [ "$rc" = 60 ] && [ -r "$CADDY_ROOT" ]; then
+        rc=0
+        curl -fsS --max-time 10 --noproxy '*' --cacert "$CADDY_ROOT" "$@" "$url" 2>/dev/null || rc=$?
+    fi
+    return "$rc"
+}
+
+https_setup() {
+    local host="" cert="" key="" port p other tls tmp secret answer=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --cert) shift; cert=${1:?--cert needs a file} ;;
+            --key) shift; key=${1:?--key needs a file} ;;
+            -*) die "unknown option $1" ;;
+            *) [ -z "$host" ] || die "only one host name, please"; host=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') ;;
+        esac
+        shift
+    done
+    [ -n "$host" ] || die "usage: agern https setup HOSTNAME [--cert FILE --key FILE]"
+    [ "${#host}" -le 253 ] && [[ $host =~ $HOSTNAME_RE ]] || die "'$host' is not a host name (a name such as agern.lan, not an address or URL)"
+    if [ -n "$cert$key" ]; then
+        for p in "$cert" "$key"; do
+            [[ $p =~ ^/[A-Za-z0-9._/@+-]+$ ]] && [ -f "$p" ] || die "--cert and --key both need the absolute path of a file"
+        done
+        tls="$cert $key"
+    else tls=internal; fi
+    need_root https setup
+    need_deb https
+    [ "$AGERN_SERVICE" = systemd ] || die "this needs systemd"
+    ensure_env
+    [ "$ENV_LOADED" = 1 ] || die "cannot read $AGERN_ENV_FILE"
+    port=${FACTORY_PORT:-8080}
+    [[ $port =~ ^[0-9]+$ ]] || die "FACTORY_PORT must be a number"
+    caddyfile_free || die "$CADDYFILE is your own; not changing it. Add Agern to it by hand (docs/INSTALL-LINUX.md, section 7)"
+    for p in 80 443; do
+        other=$(ss -Hltnp "sport = :$p" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx caddy | head -n 1 || true)
+        [ -z "$other" ] || die "port $p is taken by $other; add Agern to that proxy by hand (docs/INSTALL-LINUX.md, section 7)"
+    done
+    if ! command -v caddy >/dev/null 2>&1; then
+        info "installing caddy"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy || { apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy; } || die "could not install caddy; nothing is changed"
+    fi
+    secret=${FACTORY_PROXY_SECRET:-$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')}
+    [[ $secret =~ ^[A-Za-z0-9_-]{32,200}$ ]] || die "FACTORY_PROXY_SECRET must be 32 to 200 letters, digits, - or _"
+    tmp=$(mktemp /etc/caddy/.agern.XXXXXX)
+    chmod 0640 "$tmp"
+    chgrp caddy "$tmp"
+    cat >"$tmp" <<EOF
+$CADDY_MARK; run it again to change it. It holds a secret: root:caddy, 0640.
+{
+	admin off
+	skip_install_trust
+}
+
+$host {
+	tls $tls
+	reverse_proxy 127.0.0.1:$port {
+		header_up X-Agern-Proxy $secret
+	}
+}
+EOF
+    if ! (cd / && runuser -u caddy -- env -i HOME=/var/lib/caddy PATH=/usr/sbin:/usr/bin:/sbin:/bin caddy validate --adapter caddyfile --config "$tmp") >/dev/null 2>"$tmp.log"; then
+        tail -n 3 "$tmp.log" | sed "s/$secret/[redacted]/g" >&2
+        rm -f "$tmp" "$tmp.log"
+        die "caddy does not accept the configuration (can the user caddy read the key?); nothing is changed"
+    fi
+    rm -f "$tmp.log"
+    mv -f "$tmp" "$CADDYFILE"
+    systemctl enable caddy.service >/dev/null 2>&1 || warn "could not enable caddy.service"
+    systemctl restart caddy.service || die "caddy does not start (journalctl -u caddy)"
+    set_env_key FACTORY_HOST 127.0.0.1
+    set_env_key FACTORY_PUBLIC_URL "https://$host"
+    set_env_key FACTORY_PROXY_SECRET "$secret"
+    info "caddy serves https://$host and Agern is told so in $AGERN_ENV_FILE"
+    sandbox_restart_server
+    if svc_is_running; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            answer=$(https_probe "https://$host" --resolve "$host:443:127.0.0.1") && break
+            sleep 1
+        done
+        case $answer in
+            *'"insecure":null'*) info "checked: https://$host answers, and people can sign in there" ;;
+            *) warn "https://$host does not let people sign in yet: ${answer:-no answer} ('sudo agern doctor', after a restart)" ;;
+        esac
+    fi
+    say "Next: let the name $host lead to this machine (DNS), and allow port 443 from your network."
+    [ "$tls" != internal ] || say "      Give people the root certificate to trust: sudo agern https ca >agern-ca.crt (docs/INSTALL-LINUX.md, section 7)"
+}
+
+cmd_https() {
+    local sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case $sub in
+        setup) https_setup "$@" ;;
+        ca)
+            need_deb https
+            need_root https ca
+            [ -f "$CADDY_ROOT" ] || die "Caddy has made no certificate authority on this machine"
+            info "SHA-256 fingerprint: $(openssl x509 -in "$CADDY_ROOT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)" >&2
+            cat "$CADDY_ROOT"
+            ;;
+        *) die "usage: agern https setup HOSTNAME [--cert FILE --key FILE] | ca" ;;
     esac
 }
 
@@ -1946,9 +2133,17 @@ doctor_runner() {
     systemctl is-active --quiet "$RUNNER_SOCKET_UNIT" && ok "$RUNNER_SOCKET_UNIT listens" || bad "$RUNNER_SOCKET_UNIT is not active (sudo systemctl enable --now $RUNNER_SOCKET_UNIT)"
     if ! is_root; then meh "run 'sudo agern doctor' to check the runner itself"; return 0; fi
     cur=$(agent_image_current)
+    local age
+    age=$(agent_image_age "$cur")
     if [ -z "$cur" ]; then bad "there is no agent image, so no agent can start: sudo agern agent-image build"
     elif [ "${cur%%.*}" != "$(agent_image_wanted)" ]; then meh "agent image $cur is not this package's: sudo agern agent-image build"
-    else ok "agent image $cur"; fi
+    elif [ -n "$age" ] && [ "$age" -gt 21 ]; then meh "agent image $cur is $age days old, without the security updates since: sudo agern agent-image build"
+    else ok "agent image $cur (${age:-?} days old)"; fi
+    if [ -f "$IMAGE_FAILED" ]; then
+        meh "the last build of the agent image failed: $(cat "$IMAGE_FAILED")"
+        say "          $(agent_image_retry)the whole output: $IMAGE_LOG; to build it now: sudo agern agent-image build"
+    fi
+    systemctl is-enabled --quiet "$IMAGE_TIMER" 2>/dev/null && ok "the image is built again every week ($IMAGE_TIMER)" || meh "$IMAGE_TIMER is off: the agent image gets no security updates by itself (sudo systemctl enable --now $IMAGE_TIMER)"
     if [ -n "$cur" ]; then
         if runner_check; then :; else DOCTOR_FAILS=$((DOCTOR_FAILS + 1)); runner_hints; fi
     fi
@@ -1964,6 +2159,9 @@ doctor_runner() {
     elif [ "$avail" -lt 2097152 ]; then bad "only $((avail / 1024)) MB free for work trees and images: agents do not start"
     elif [ "$avail" -lt 20971520 ]; then meh "$((avail / 1048576)) GB free for work trees and images"
     else ok "$((avail / 1048576)) GB free for work trees and images"; fi
+    if [ -d "$RUNNER_HOME" ] && [ "$(stat -c %d "$RUNNER_HOME")" = "$(stat -c %d "$RUNNER_HOME/..")" ]; then
+        meh "$RUNNER_HOME is on the same file system as the rest: what agents write there can fill the disk of the server and the database. A separate one is recommended (docs/INSTALL-LINUX.md, section 5)"
+    else ok "$RUNNER_HOME is a file system of its own"; fi
     if [ "${FACTORY_SANDBOX:-off}" = podman ]; then ok "sandboxes on"; else ok "sandboxes off ('sudo agern sandbox enable' turns them on)"; fi
 }
 
@@ -2103,6 +2301,36 @@ db_hint() {
     else say "create the role and database, see the README"; fi
 }
 
+doctor_public_url() {
+    local url=${FACTORY_PUBLIC_URL:-} answer rc=0 hint="'sudo agern https setup <hostname>'"
+    [ "$LAYOUT" = deb ] || hint="docs/INSTALL-LINUX.md, section 7"
+    url=${url%/}
+    if [[ -z $url || $url =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$ ]]; then
+        meh "FACTORY_PUBLIC_URL is ${url:-unset}: only a browser on this machine can sign in. HTTPS for everybody else: $hint"
+        return 0
+    fi
+    if [[ $url != https://* ]]; then
+        bad "FACTORY_PUBLIC_URL=$url is plain HTTP: nobody can sign in from another machine. Set up HTTPS: $hint"
+        return 0
+    fi
+    ok "FACTORY_PUBLIC_URL=$url"
+    [ -n "${FACTORY_PROXY_SECRET:-}${FACTORY_TRUSTED_PROXIES:-}" ] || meh "FACTORY_PROXY_SECRET is not set: every user of this machine can pass for the reverse proxy (docs/INSTALL-LINUX.md, section 7)"
+    svc_is_running && command -v curl >/dev/null 2>&1 || return 0
+    answer=$(https_probe "$url") || rc=$?
+    case $rc in
+        0)
+            case $answer in
+                *'"insecure":null'*) ok "$url answers, and people can sign in there" ;;
+                *'"insecure":"'*) bad "$url answers, but nobody can sign in: $(json_str "$answer" insecure)" ;;
+                *) bad "$url is answered by something else than Agern" ;;
+            esac
+            ;;
+        6) meh "this machine does not know the name in $url, so it is not checked; people's computers must (DNS)" ;;
+        60) meh "$url has a certificate this machine does not trust, so it is not checked; people's computers must trust it" ;;
+        *) bad "$url does not answer (curl: $rc). Is the reverse proxy running, and does it lead to Agern?" ;;
+    esac
+}
+
 cmd_doctor() {
     if [ "$LAYOUT" = deb ]; then say "Agern doctor (deb install, $SHARE_DIR)"; else say "Agern doctor ($PREFIX)"; fi
 
@@ -2164,11 +2392,7 @@ cmd_doctor() {
         fi
         if [ -n "${FACTORY_GITHUB_ORG:-}" ]; then ok "FACTORY_GITHUB_ORG=$FACTORY_GITHUB_ORG"; else bad "FACTORY_GITHUB_ORG is not set"; fi
         if [ -n "${FACTORY_DB_URL:-}" ]; then ok "FACTORY_DB_URL=$FACTORY_DB_URL"; else bad "FACTORY_DB_URL is not set ('sudo agern setup-db' creates a local database and sets it)"; fi
-        case ${FACTORY_PUBLIC_URL:-} in
-            '' | http://localhost* | http://127.0.0.1*) meh "FACTORY_PUBLIC_URL is ${FACTORY_PUBLIC_URL:-unset} — set the URL people type in their browser, or every browser request from the LAN is rejected" ;;
-            https://*) ok "FACTORY_PUBLIC_URL=$FACTORY_PUBLIC_URL (Secure cookie)" ;;
-            *) ok "FACTORY_PUBLIC_URL=$FACTORY_PUBLIC_URL (plain HTTP: keep it on a trusted LAN)" ;;
-        esac
+        doctor_public_url
         local twofa auth
         twofa=$(printf '%s' "${FACTORY_2FA:-required}" | tr '[:upper:]' '[:lower:]')
         auth=$(printf '%s' "${FACTORY_AUTH:-os}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
@@ -2299,7 +2523,7 @@ cmd_doctor() {
 }
 
 usage() {
-    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -2363,6 +2587,7 @@ case $cmd in
     setup-db) cmd_setup_db "$@" ;;
     auto-upgrade) cmd_auto_upgrade "$@" ;;
     sandbox) cmd_sandbox "$@" ;;
+    https) cmd_https "$@" ;;
     agent-image) cmd_agent_image "$@" ;;
     run) cmd_run ;;
     activate) cmd_activate "$@" ;;

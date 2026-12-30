@@ -50,7 +50,7 @@ together.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FACTORY_HOST` | `0.0.0.0` | Bind address; `127.0.0.1` behind a reverse proxy on the same machine (§4 "HTTPS"). When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
+| `FACTORY_HOST` | `127.0.0.1` | Bind address; the default is for a reverse proxy on the same machine (§4 "HTTPS"). When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
 | `FACTORY_PORT` | `8080` | HTTP port |
 | `FACTORY_DB_URL` | `jdbc:postgresql://localhost:5432/factory` | JDBC URL (native PostgreSQL; development overrides it to port `54329`, see `docker-compose.dev.yml`) |
 | `FACTORY_DB_USER` / `FACTORY_DB_PASSWORD` | `factory` / `factory` | DB credentials |
@@ -68,6 +68,7 @@ together.
 | `FACTORY_CLAUDE_BIN` | `claude` | Path of the Claude CLI (tests point this at a stub) |
 | `FACTORY_CODEX_BIN` | `codex` | The OpenAI Codex CLI for the image provider `codex` (§4 "Codex login"); a bare name is resolved on `FACTORY_AGENT_PATH`. Optional: without it Codex is listed as unavailable. Tests and the e2e suite point it at `server/src/test/resources/fake-codex` |
 | `FACTORY_PUBLIC_URL` | `http://localhost:8080` | The URL browsers use: `https://` everywhere but on a development machine, because nobody can sign in over plain HTTP from another machine (§4 "HTTPS"); mutating requests and WebSocket upgrades with a different `Origin` are rejected (403). Agents reach MCP over loopback (`http://127.0.0.1:<port>/mcp`), not through this URL; personal MCP tokens (§7 "Personal tokens") reach `POST /mcp` through it (`<FACTORY_PUBLIC_URL>/mcp`), and its host (plus a non-default port) names the instance in their server name, `initialize` answer and tool descriptions. Text Agern writes on GitHub (comments, pull request bodies) links to its pages only when this is a public address; with an internal one (loopback, a private network, a name without a public domain) it names the page instead, so no internal address is published. |
+| `FACTORY_PROXY_SECRET` | unset | 32–200 letters, digits, `-` or `_` that the reverse proxy sends as `X-Agern-Proxy`; then nobody else on this machine is taken for the proxy (§4 "HTTPS"). `agern https setup` generates it |
 | `FACTORY_TRUSTED_PROXIES` | empty | IP addresses or CIDR ranges, comma list, of reverse proxies on *other* machines whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed (§4 "HTTPS"). A proxy on this machine needs no entry |
 | `FACTORY_SESSION_IDLE_MINUTES` | `720` | A web session ends after this long without use (5–720) |
 | `FACTORY_SESSION_MAX_HOURS` | `168` | A web session ends this long after the login in any case (1–168) |
@@ -172,7 +173,13 @@ is TOTP (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step) from an authenticator app.
 - With an `https://` `FACTORY_PUBLIC_URL`, a request counts as secure only when a *trusted proxy* says the browser used
   HTTPS (`X-Forwarded-Proto: https`). Trusted are peers on a loopback address and those in `FACTORY_TRUSTED_PROXIES`.
   Forwarded headers from anyone else are ignored; the client's address is the rightmost one in `X-Forwarded-For` that is
-  not a trusted proxy. A process on the same host can therefore claim any client address; it cannot get a session by it.
+  not a trusted proxy.
+- Loopback says "on this machine", not "the proxy": any local user could claim an address or HTTPS that way. With
+  `FACTORY_PROXY_SECRET` a peer is the proxy only when it also sends that value as `X-Agern-Proxy` (compared in constant
+  time). `agern https setup` always sets it. Without it loopback peers are trusted as they are, and `agern doctor` warns.
+- The listener behind the agents' MCP socket (§9) serves `/mcp` only. What arrives there comes from a container, whatever
+  its headers say: never over HTTPS, never from the host itself, client address `agent-container`. So personal tokens,
+  sessions and logins do not work there, and a container cannot use up another address's failed attempts.
 - With an `http://` one only a browser on the same machine is served: a direct loopback connection with a loopback `Host`.
 - Over any other connection logins answer 403 `https_required`, session cookies and personal MCP tokens are not
   accepted, and `GET /api/auth/providers` says why in `insecure`. The pages themselves load, to show that text.
@@ -216,7 +223,7 @@ keeps GitHub's numeric id for each name, recorded at the first contact.
   lists, every GitHub call that names it fails inside Agern, its MCP tokens stop, nothing is deployed. Users who can
   read the new repository get 409 `repository_replaced`. Without any data the new id is simply recorded.
 - An admin decides on the Admin page. "The same project": everything continues for the new repository. "Another project":
-  runs, releases, files, settings and clones are put aside under `<name>.replaced-<time>`, which nobody can open;
+  runs, releases, files, settings and clones are put aside under `<name>.replaced-<time>` (work trees at the runner too), which nobody can open;
   unfinished work is cancelled; deploy key, approvals and MCP tokens end.
 - Data from before ids were recorded: the first repository seen gets it, unless GitHub says it was created after the oldest
   of that data (then an admin decides). What remains: a name that already belonged to another, *older* repository before the
@@ -230,6 +237,8 @@ until its word ends), stderr and errors; and out of confirmation results, the au
 every value decrypted since the start (GitHub tokens, Claude credentials, image keys, deploy keys), the master key, the
 database and LDAP passwords, in plain, JSON-escaped, URL-encoded and base64 form (so also basic auth), and the shape of
 well-known tokens, Agern's own MCP tokens and session cookies, JWTs, private keys and passwords in URLs.
+What comes back from the runner (output, stderr, why it ended or was refused) goes the same way, also into the stored error
+of a run. The runner is a process of its own with a log of its own: it registers the credentials it is handed.
 It is a safety net, not the boundary: an agent can write a secret backwards, split it over lines or encrypt it, and
 values shorter than 8 characters (or plain words shorter than 12) are left alone because they would garble ordinary
 text. Events stored before this existed are not cleaned; rotate a credential that may be in them.
@@ -5684,8 +5693,8 @@ repository. A generated repository's content arrives shortly after GitHub answer
 
 **Where it runs.** To begin with Agern runs on one machine on a local network, reached by browser
 at `FACTORY_PUBLIC_URL`, over HTTPS: a reverse proxy on the same machine terminates TLS and passes requests to
-`127.0.0.1:<port>` (§4 "HTTPS", INSTALL-LINUX.md §7). The server binds `FACTORY_HOST` (default `0.0.0.0`;
-`127.0.0.1` behind the proxy). Agents reach the MCP endpoint through a socket of its own ("Isolation" below); agents
+`127.0.0.1:<port>` (§4 "HTTPS", INSTALL-LINUX.md §7). The server binds `FACTORY_HOST` (default `127.0.0.1`,
+behind the proxy). Agents reach the MCP endpoint through a socket of its own ("Isolation" below); agents
 of a development host over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
 is one specific non-loopback address the server additionally listens on `127.0.0.1:<port>` (logged
 at startup) rather than refusing to start. WebSocket and mutating requests are
@@ -5769,7 +5778,11 @@ from 2000000000 on that overlaps no range in `/etc/subuid`/`/etc/subgid` and no 
 Chromium from the distribution, Claude Code and Codex in fixed versions. `agern agent-image build` builds it as
 `agern-runner` and unpacks it into a directory that all agent containers share read-only (`--rootfs`), which avoids a copy
 per id range. The package builds it after an installation or an upgrade with another Containerfile
-(`agern-agent-image.service`); running agents keep the old one. Projects do not extend this image: what a project needs for
+(`agern-agent-image.service`), and a timer once a week for the distribution's security updates
+(`agern-agent-image-refresh.timer`). Running agents keep theirs: an image is deleted only when it is neither the current
+one, the one before, nor used by a container. The switch to a new image comes last, and is undone when its check fails, so a
+failed build changes nothing. The downloads in it are tried again; the unit tries a failed build again after 2 minutes up
+to an hour, 6 times a day at most (weekly: 3 times). `agern doctor` shows the image's age and the last failure. Projects do not extend this image: what a project needs for
 its builds is in its sandbox (§5 "Sandboxes"), where an admin approves it and which the runner starts, so nothing a project
 controls runs with the server's rights.
 

@@ -15,9 +15,9 @@ case "$1" in
                 else
                     systemctl stop agern.service >/dev/null 2>&1 || true
                 fi
-                systemctl stop agern-runner-prune.timer agern-agent-image.service agern-runner.socket agern-runner.service >/dev/null 2>&1 || true
+                systemctl stop agern-runner-prune.timer agern-agent-image-refresh.timer agern-agent-image-refresh.service agern-agent-image.service agern-runner.socket agern-runner.service >/dev/null 2>&1 || true
             fi
-            systemctl disable agern.service agern-upgrade.timer agern-upgrade.path agern-runner.socket agern-runner-prune.timer >/dev/null 2>&1 || true
+            systemctl disable agern.service agern-upgrade.timer agern-upgrade.path agern-runner.socket agern-runner-prune.timer agern-agent-image-refresh.timer >/dev/null 2>&1 || true
         fi
         ;;
     upgrade | failed-upgrade) ;;

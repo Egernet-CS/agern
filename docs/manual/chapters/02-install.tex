@@ -102,8 +102,8 @@ FACTORY_AUTH=os
       \item \envvar{FACTORY_GITHUB_ORG}: the GitHub organization whose repositories become the projects.
       \item \envvar{FACTORY_PUBLIC_URL}: exactly the address people will type into their browser,
         with \texttt{https://}: nobody can sign in over plain HTTP from another machine. With
-        \envvar{FACTORY_HOST} Agern answers only the reverse proxy on this machine, which you set up as in
-        section~\ref{sec:https}.
+        \envvar{FACTORY_HOST} Agern answers only the reverse proxy on this machine, which \cmd{sudo agern https setup agern.example.com} sets up
+        (section~\ref{sec:https}).
       \item \envvar{FACTORY_ADMINS}: the user names of the admins, separated by commas. Use the
         account you create in the next section.
       \item \envvar{FACTORY_AUTH}: how people sign in: \texttt{os} for accounts on this machine,
@@ -149,7 +149,8 @@ background after the installation. It downloads about 1~GB. Follow it with
 journalctl -fu agern-agent-image
 \end{lstlisting}
 
-If it failed, for example because the network was not ready, build it by hand:
+A build that fails, for example because the connection dropped, is tried again by itself up to six times a day. To build
+it by hand:
 
 \begin{lstlisting}
 sudo agern agent-image build

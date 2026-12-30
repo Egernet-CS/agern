@@ -138,7 +138,14 @@ case "$1" in
             if grep -Eq "^[[:space:]]*FACTORY_SANDBOX=[\"']?podman" "$ENV_FILE" 2>/dev/null; then
                 systemctl enable agern-runner-prune.timer >/dev/null 2>&1 || true
             fi
+            # The weekly rebuild of the agent image came with 0.2.0; an administrator who turned it off keeps it off.
+            if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.2.0~; then
+                systemctl enable agern-agent-image-refresh.timer >/dev/null 2>&1 || say "warning: could not enable agern-agent-image-refresh.timer"
+            fi
             if systemd_running; then
+                if systemctl is-enabled --quiet agern-agent-image-refresh.timer 2>/dev/null; then
+                    invoke start agern-agent-image-refresh.timer >/dev/null 2>&1 || true
+                fi
                 invoke start agern-runner.socket >/dev/null 2>&1 || say "warning: agern-runner.socket did not start"
                 if systemctl is-active --quiet agern-runner.service; then
                     # The old server first: it must not see its agents fail and start others.
@@ -148,6 +155,8 @@ case "$1" in
                 # restart: a build that was running ended with the runner above. Not through deb-systemd-invoke, which skips
                 # units without [Install]; policy-rc.d is asked here instead.
                 if [ ! -x /usr/sbin/policy-rc.d ] || /usr/sbin/policy-rc.d agern-agent-image restart >/dev/null 2>&1; then
+                    # An installation starts the count of attempts anew.
+                    systemctl reset-failed agern-agent-image.service >/dev/null 2>&1 || true
                     systemctl restart --no-block agern-agent-image.service || say "warning: the agent image is not being built (sudo agern agent-image build)"
                 fi
             fi
@@ -165,6 +174,12 @@ case "$1" in
             fi
         fi
 
+        if [ -n "$2" ] && grep -Eq "^[[:space:]]*FACTORY_PUBLIC_URL=[\"']?http://" "$ENV_FILE" &&
+            ! grep -Eq "^[[:space:]]*FACTORY_PUBLIC_URL=[\"']?http://(localhost|127\.0\.0\.1)([:/\"']|\$)" "$ENV_FILE"; then
+            say "warning: FACTORY_PUBLIC_URL is plain HTTP: nobody can sign in from another machine any more."
+            say "         Set up HTTPS: sudo agern https setup <hostname>"
+        fi
+
         if has_value FACTORY_DB_URL && has_value FACTORY_GITHUB_ORG; then
             if systemd_running; then
                 if [ -z "$2" ]; then
@@ -179,11 +194,12 @@ case "$1" in
 Agern is installed but not configured yet, so it was not started. Next steps:
 
   1. PostgreSQL (native):   sudo apt install postgresql && sudo agern setup-db
-  2. Edit $ENV_FILE: FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL (the URL people
-     type in their browser), FACTORY_ADMINS, FACTORY_AUTH.
-  3. The image agents run in is being built in the background (about 1 GB):
+  2. Edit $ENV_FILE: FACTORY_GITHUB_ORG, FACTORY_ADMINS, FACTORY_AUTH.
+  3. HTTPS, without which people can sign in on this machine only: a reverse proxy of your own
+     and FACTORY_PUBLIC_URL=https://..., or: sudo agern https setup <hostname>
+  4. The image agents run in is being built in the background (about 1 GB):
      journalctl -fu agern-agent-image; by hand: sudo agern agent-image build
-  4. sudo agern doctor && sudo agern start
+  5. sudo agern doctor && sudo agern start
 
 Guide: https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 

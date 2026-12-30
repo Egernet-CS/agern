@@ -7,8 +7,8 @@
 #
 # What it proves, under the packaged units: the .deb installs with everything the runner needs; 'agern agent-image build';
 # 'agern doctor' has no problem with the runner; a hostile agent gets nowhere (isolation-test.sh); chats, a run with a fix
-# round, reviewers and sandboxes work with the server under the hardened agern.service (isolation-e2e.sh, with the fake CLI
-# and a fake GitHub); 'agern sandbox enable', prune and disable; 'agern auto-upgrade on' enables agern-upgrade.path, a
+# round, reviewers and sandboxes work through 'agern https setup' with the server under the hardened agern.service
+# (isolation-e2e.sh, with the fake CLI and a fake GitHub); the image build's retries, their limit and the weekly rebuild; 'agern sandbox enable', prune and disable; 'agern auto-upgrade on' enables agern-upgrade.path, a
 # request file written by the agern user starts agern-upgrade.service (pointed at a local release directory, so it finds
 # nothing to install), at most 3 times before the path unit's trigger limit stops it, and a run like the timer's still
 # starts and re-arms it; an upgrade restarts server and runner and keeps the work trees and the agent image; purge.
@@ -116,12 +116,75 @@ eq "agern.env permissions" "root:agern 640" "$(stat -c '%U:%G %a' /etc/agern/age
 check "agern-runner-prune.timer enabled" systemctl is-enabled --quiet agern-runner-prune.timer
 
 section "chats, a run and sandboxes, end to end (isolation-e2e.sh)"
-if timeout 900 bash "$HERE/isolation-e2e.sh" "$HERE/../../server/src/test/resources/fake-claude" --sandbox >"$WORK/e2e.log" 2>&1; then pass "isolation-e2e.sh"; else fail "isolation-e2e.sh"; fi
+if timeout 900 bash "$HERE/isolation-e2e.sh" "$HERE/../../server/src/test/resources/fake-claude" --sandbox --https >"$WORK/e2e.log" 2>&1; then pass "isolation-e2e.sh"; else fail "isolation-e2e.sh"; fi
 cut -c1-1500 "$WORK/e2e.log"
 systemctl start agern.service
 for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && break; sleep 1; done
 eq "agern.service keeps NoNewPrivileges" yes "$(systemctl show -p NoNewPrivileges --value agern.service)"
 eq "agern.service keeps an empty capability bounding set" "" "$(systemctl show -p CapabilityBoundingSet --value agern.service)"
+
+section "the agent image: a build that fails, its retries and their limit"
+# The unit as packaged, only with short pauses. The first step fails the way a dropped connection does.
+CF=/usr/share/agern/agent-image/Containerfile
+R=/var/lib/agern-runner
+IMAGE=$(readlink $R/images/agent)
+image_state() { systemctl show -p "$1" --value agern-agent-image.service; }
+builds() { journal_since agern-agent-image.service "$T0" | grep -c 'building the agent image (this' || true; }
+eq "attempts within a day" "6 1d" "$(image_state StartLimitBurst) $(image_state StartLimitIntervalUSec)"
+eq "pauses" "2min 1h" "$(image_state RestartUSec) $(image_state RestartMaxDelayUSec)"
+cp -p "$CF" "$WORK/Containerfile"
+sed -i '/^FROM /a RUN echo "npm error code ECONNRESET" >\&2; exit 1' "$CF"
+mkdir -p /run/systemd/system/agern-agent-image.service.d
+printf '[Service]\nRestartSec=2\nRestartMaxDelaySec=4\n' >/run/systemd/system/agern-agent-image.service.d/zz-host-test.conf
+systemctl daemon-reload
+systemctl reset-failed agern-agent-image.service >/dev/null 2>&1 || true
+sleep 1
+T0=$(date +%s)
+systemctl start --no-block agern-agent-image.service
+for _ in $(seq 1 300); do sleep 1; [ "$(image_state ActiveState)" = failed ] && break; done
+eq "it gives up" failed "$(image_state ActiveState)"
+eq "after six attempts" 6 "$(builds)"
+sleep 10
+eq "and stays so" "failed 6" "$(image_state ActiveState) $(builds)"
+eq "agents keep the working image" "$IMAGE" "$(readlink $R/images/agent)"
+agern doctor >"$WORK/doctor.log" 2>&1 || true
+grep -A1 'last build of the agent image' "$WORK/doctor.log" || true
+check "doctor shows the failure" grep -q 'warn  the last build of the agent image failed: 20.*ECONNRESET.*agents keep using' "$WORK/doctor.log"
+check "and what to run" grep -q 'to build it now: sudo agern agent-image build' "$WORK/doctor.log"
+cp -p "$WORK/Containerfile" "$CF"
+rm -rf /run/systemd/system/agern-agent-image.service.d
+systemctl daemon-reload
+
+section "the agent image: the weekly rebuild"
+check "agern-agent-image-refresh.timer enabled" systemctl is-enabled --quiet agern-agent-image-refresh.timer
+check "and started" systemctl is-active --quiet agern-agent-image-refresh.timer
+rp() { (cd / && nsenter -t "$(systemctl show -p MainPID --value agern-runner.service)" -m -- setpriv --reuid agern-runner --regid agern-runner --clear-groups \
+    env -i -C "$R" HOME="$R" PATH=/usr/sbin:/usr/bin:/sbin:/bin XDG_RUNTIME_DIR=/run/agern-runner-podman \
+    CONTAINERS_CONF=/usr/share/agern/runner/containers.conf CONTAINERS_STORAGE_CONF=/usr/share/agern/runner/storage.conf "$@"); }
+# Two older images, one of them still used by a running container.
+rp cp -al "images/$IMAGE" images/agent-inuse
+rp cp -al "images/$IMAGE" images/agent-unused
+C=$(rp podman run -d --cgroups=disabled --network none --rootfs "$R/images/agent-inuse" sleep 100000) || fail "a container that uses an older image"
+RPID=$(systemctl show -p MainPID --value agern-runner.service)
+if timeout 1800 systemctl start agern-agent-image-refresh.service; then pass "the weekly build"; else fail "the weekly build"; journalctl -u agern-agent-image-refresh -n 40 --no-pager -o cat; fi
+NEW=$(readlink $R/images/agent)
+check "agents use a new image" test "$NEW" != "$IMAGE"
+eq "of the same Containerfile" "${IMAGE%%.*}" "${NEW%%.*}"
+check "the one before is kept" test -d "$R/images/$IMAGE"
+check "one in use is kept" test -d "$R/images/agent-inuse"
+check "others are removed" test ! -e "$R/images/agent-unused"
+eq "a running container goes on" true "$(rp podman inspect --format '{{.State.Running}}' "$C")"
+eq "the runner was not restarted" "$RPID" "$(systemctl show -p MainPID --value agern-runner.service)"
+rp podman rm -f -t 0 "$C" >/dev/null || true
+agern doctor >"$WORK/doctor.log" 2>&1 || true
+grep -E 'agent image|every week|file system' "$WORK/doctor.log" || true
+check "doctor: the image's age" grep -q "ok    agent image ${NEW#agent-} (0 days old)" "$WORK/doctor.log"
+check "doctor: the failure is gone" bash -c "! grep -q 'last build of the agent image failed' '$WORK/doctor.log'"
+OLD="${NEW%%.*}.$(date -u -d '30 days ago' +%Y%m%d%H%M%S)"
+rp mv "images/$NEW" "images/$OLD" && rp ln -sfn "$OLD" images/agent
+agern doctor >"$WORK/doctor.log" 2>&1 || true
+check "doctor warns about an old image" grep -q 'warn  agent image .* is 30 days old' "$WORK/doctor.log"
+rp mv "images/$OLD" "images/$NEW" && rp ln -sfn "$NEW" images/agent
 
 section "automatic upgrades: agern-upgrade.path, started by the agern user, rate limited"
 # The runs started here must not replace the package under test: agern-upgrade.service gets a local

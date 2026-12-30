@@ -653,8 +653,8 @@ Agern $VERSION is installed. Next steps:
   1. Create the PostgreSQL role and database (native PostgreSQL 16), e.g. on Linux:
        sudo -u postgres createuser --pwprompt factory
        sudo -u postgres createdb --owner=factory factory
-  2. Edit $ENV_FILE: FACTORY_DB_PASSWORD, FACTORY_PUBLIC_URL (the URL people
-     type in their browser), FACTORY_GITHUB_ORG, FACTORY_ADMINS, FACTORY_AUTH.
+  2. Edit $ENV_FILE: FACTORY_DB_PASSWORD, FACTORY_PUBLIC_URL (the https:// URL
+     people type; a reverse proxy serves it, docs/INSTALL-LINUX.md section 7), FACTORY_GITHUB_ORG, FACTORY_ADMINS, FACTORY_AUTH.
   3. Make sure 'claude', 'git' and 'gh' are installed for the service (on its PATH:
      $SERVICE_PATH, or set FACTORY_AGENT_PATH).
   4. ${sudo_}$agern_cmd doctor
