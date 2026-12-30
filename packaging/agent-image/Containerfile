@@ -10,7 +10,8 @@ ARG CLAUDE_CODE_VERSION=2.1.358
 ARG CODEX_VERSION=0.180.0
 
 # Downloads are tried again after a dropped connection. What is accepted does not change: apt checks signatures, npm the
-# registry's checksums, and the versions stay pinned.
+# registry's checksums, and the versions stay pinned. What an interrupted npm leaves behind makes the next one fail (ENOTEMPTY), so it is removed;
+# finished downloads stay in npm's cache.
 RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' >/etc/apt/apt.conf.d/80agern-retries \
  && apt-get update --error-on=any \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -19,6 +20,7 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https:
  && n=1; until npm install --global --no-fund --no-audit --fetch-retries=5 --fetch-timeout=120000 \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}"; do \
       [ "$n" -lt 4 ] || exit 1; echo "npm install failed; attempt $((n + 1)) of 4 follows" >&2; sleep $((n * 15)); n=$((n + 1)); \
+      rm -rf "$(npm root --global)/@anthropic-ai" "$(npm root --global)/@openai"; \
     done \
  && claude --version && codex --version \
  && npm cache clean --force \

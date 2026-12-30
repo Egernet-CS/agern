@@ -1758,7 +1758,7 @@ agent_image_build() {
     if ! rpodman build --pull=missing --no-cache --network private --cgroup-parent "$cg/build" \
         --tag localhost/agern-agent:latest --file "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR" 2>&1 | tee "$IMAGE_LOG" >&2; then
         # The first error says more than podman's last line.
-        why=$(grep -iE 'ERR!|^E: |error' "$IMAGE_LOG" | head -n 1 | tr -cd '[:print:]' | cut -c1-200 || true)
+        why=$(grep -v '^STEP' "$IMAGE_LOG" | grep -E 'npm (ERR!|error) code|^E: |[Ee]rror:' | head -n 1 | tr -cd '[:print:]' | cut -c1-200 || true)
         rpodman image prune --force >/dev/null 2>&1 || true
         image_failed "building the agent image failed${why:+ ($why)}; agents keep using ${cur:-no image}"
     fi

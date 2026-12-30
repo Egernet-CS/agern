@@ -186,7 +186,7 @@ class ConfigTest {
     fun `defaults and 2FA policy`() {
         val c = Config.fromEnv(base)
         assertEquals("jdbc:postgresql://localhost:5432/factory", c.dbUrl)
-        assertEquals("0.0.0.0", c.host)
+        assertEquals("127.0.0.1", c.host)
         assertTrue(c.twoFactorRequired)
         assertEquals("http://127.0.0.1:8080/mcp", c.mcpUrl)
         assertFalse(c.secureCookies)
