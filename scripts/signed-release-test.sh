@@ -13,7 +13,7 @@
 #
 # Needs bash, git, curl, zip, unzip, tar, python3 (a terminal for the confirmations), ssh-keygen, dpkg-deb.
 
-# shellcheck disable=SC2015,SC2016 # 'test && pass || fail': pass always succeeds; literal $( ) in test data
+# shellcheck disable=SC2015,SC2016,SC2123 # 'test && pass || fail': pass always succeeds; literal $( ) in test data; a PATH without docker
 set -euo pipefail
 
 ROOT=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -68,13 +68,24 @@ NS=agern-release-manifest
 for k in good other next; do ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$W/$k"; done
 signer() { printf 'agern-release namespaces="%s" %s\n' "$NS" "$(cat "$W/$1.pub")"; }
 
-# A repository with this checkout's packaging, whose releases are built and signed by the real scripts.
+# A repository with this checkout's packaging, whose releases are built and signed by the real scripts. Its jars are
+# made up, so its control build is too: it gives $W/control/<version>.jar. The real one is in control-build-test.sh.
 REPO="$W/repo"
 mkdir -p "$REPO/server/build/libs"
 cp -R "$ROOT/packaging" "$ROOT/scripts" "$ROOT/.env.example" "$REPO/"
+mv "$REPO/scripts/control-build.sh" "$REPO/scripts/control-build.real.sh"
+cat >"$REPO/scripts/control-build.sh" <<'SH'
+#!/usr/bin/env bash
+[ ! -e "$T_CONTROL/real" ] || exec "$(dirname "$0")/control-build.real.sh" "$@"
+printf '%s\n' "$*" >"$T_CONTROL/args"
+[ "$1 $3" = "--version --out" ] && cp "$T_CONTROL/$2.jar" "$4"
+SH
+chmod +x "$REPO/scripts/control-build.sh"
+export T_CONTROL="$W/control"
+mkdir "$T_CONTROL"
 printf 'build/\n' >"$REPO/.gitignore"
 g() { git -C "$REPO" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
-g init -q
+g init -q -b main
 g add -A
 GIT_AUTHOR_DATE=2025-12-01T00:00:00Z GIT_COMMITTER_DATE=2025-12-01T00:00:00Z g commit -q -m base
 SIGNERS_IN_REPO="$REPO/packaging/release-signers"
@@ -83,12 +94,15 @@ fake_jar() { # fake_jar VERSION
     printf '%s\n' "$1" >"$W/jar/agern-version.txt"
     echo '<html>' >"$W/jar/web/index.html"
     rm -f "$REPO/server/build/libs/agern.jar"
-    (cd "$W/jar" && zip -q -r "$REPO/server/build/libs/agern.jar" .)
+    (cd "$W/jar" && zip -q -X -r "$REPO/server/build/libs/agern.jar" .)
+    cp "$REPO/server/build/libs/agern.jar" "$T_CONTROL/$1.jar"
 }
 package() { fake_jar "$1"; AGERN_SKIP_JAR=1 "$REPO/scripts/package.sh" --deb "$1"; }
-sign_assets() { # sign_assets KEY DIR VERSION [ANSWER]
+sign_assets() { # sign_assets KEY DIR VERSION [ANSWER [OPTION...]]
+    local k=$1 d=$2 v=$3 a=${4-$3}
+    shift $(($# < 4 ? 3 : 4))
     RC=0
-    OUT=$(cd "$REPO" && printf '%s\n' "${4-$3}" | scripts/sign-release.sh --key "$W/$1" --assets "$2" "$3" 2>&1) || RC=$?
+    OUT=$(cd "$REPO" && printf '%s\n' "$a" | scripts/sign-release.sh --key "$W/$k" --assets "$d" "$@" "$v" 2>&1) || RC=$?
 }
 
 if [[ $PARTS == *" tools "* ]]; then
@@ -160,6 +174,113 @@ if [[ $PARTS == *" tools "* ]]; then
     fresh; rm -rf "$W/x"
     dpkg-deb -R "$D/agern_1.1.0_all.deb" "$W/x" && mkdir "$W/x/etc" && echo x >"$W/x/etc/cron" && dpkg-deb --build --root-owner-group "$W/x" "$D/agern_1.1.0_all.deb" >/dev/null
     sign_assets good "$D" 1.1.0; refused "an extra file in the package" "unexpected file ./etc/cron"
+    deb_with() { # deb_with COMMAND — changes the unpacked package in $W/x with COMMAND and packs it again
+        fresh; rm -rf "$W/x"
+        dpkg-deb -R "$D/agern_1.1.0_all.deb" "$W/x" && (cd "$W/x" && eval "$1") && dpkg-deb --build --root-owner-group "$W/x" "$D/agern_1.1.0_all.deb" >/dev/null
+        sign_assets good "$D" 1.1.0
+    }
+    deb_with 'chmod 0666 usr/share/agern/env.example'; refused "a file anyone can write" "unexpected modes or owners"
+    deb_with 'chmod 4755 usr/bin/agern'; refused "a setuid file" "unexpected modes or owners"
+    deb_with 'rm usr/lib/agern/runner-firewall'; refused "a file that is missing from the package" "lacks ./usr/lib/agern/runner-firewall"
+
+    echo "== sign-release.sh: the control build"
+    fresh; sign_assets good "$D" 1.1.0; ok "the same agern.jar" "agern.jar is identical to the one built here"
+    grep -qx 'control-build=identical' "$D/MANIFEST" && pass "the manifest says so" || fail "manifest" "$(cat "$D/MANIFEST")"
+    eq "it is built from the tag's commit" "$(g rev-parse 'v1.1.0^{commit}')" "$(awk '{print $NF}' "$T_CONTROL/args")"
+    # release_with COMMAND — the release's jar, in both packages, after COMMAND in its unpacked contents.
+    pack_release() { # pack_release JAR — puts JAR into the tarball and the package
+        rm -rf "$W/x" "$W/y"
+        dpkg-deb -R "$D/agern_1.1.0_all.deb" "$W/x" && cp "$1" "$W/x/usr/share/agern/agern.jar" && dpkg-deb --build --root-owner-group "$W/x" "$D/agern_1.1.0_all.deb" >/dev/null
+        mkdir "$W/y" && tar -xzf "$D/agern-1.1.0.tar.gz" -C "$W/y" && cp "$1" "$W/y/agern-1.1.0/agern.jar"
+        if tar --version | grep -q 'GNU tar'; then set -- --owner=0 --group=0; else set -- --uid 0 --gid 0; fi
+        (cd "$W/y" && COPYFILE_DISABLE=1 tar "$@" -czf "$D/agern-1.1.0.tar.gz" agern-1.1.0)
+    }
+    release_with() {
+        fresh; rm -rf "$W/j" "$W/j.jar"; mkdir "$W/j"
+        (cd "$W/j" && unzip -q "$T_CONTROL/1.1.0.jar" && eval "$1" && zip -q -X -r "$W/j.jar" .)
+        pack_release "$W/j.jar"
+        sign_assets good "$D" 1.1.0
+    }
+    differs="agern.jar differs from the control build; nothing was signed"
+    release_with 'echo "<script>" >>web/index.html'; refused "a changed file in agern.jar" "$differs"; said "it is named" "other contents:            'web/index.html'"
+    release_with 'echo x >Extra.class'; refused "a file added to agern.jar" "$differs"; said "it is named" "only in the release:       'Extra.class'"
+    release_with 'rm web/index.html'; refused "a file missing from agern.jar" "$differs"; said "it is named" "missing from the release:  'web/index.html'"
+    release_with 'printf x >"$(printf "a\033[2Kb")"'; refused "a name with control characters" "$differs"; said "it is printed harmlessly" "'a\\x1b[2Kb'"
+    release_with 'touch -t 200001010000 web/index.html'; refused "only another time" "$differs"; said "it is named" "other time, mode or flags: 'web/index.html'"
+    fresh; { cat "$T_CONTROL/1.1.0.jar"; echo x; } >"$W/j.jar"; pack_release "$W/j.jar"; sign_assets good "$D" 1.1.0; refused "bytes after the end of the jar" "$differs"
+    fresh; echo "no jar" >"$W/j.jar"; pack_release "$W/j.jar"; sign_assets good "$D" 1.1.0; refused "agern.jar is no jar" "cannot be read as a jar"
+    deb_with 'echo x >>usr/share/agern/agern.jar'; refused "another agern.jar in the package only" "carry different agern.jar files"
+
+    mv "$T_CONTROL/1.1.0.jar" "$W/keep.jar"
+    fresh; sign_assets good "$D" 1.1.0; refused "a control build that fails" "the control build failed"
+    mv "$W/keep.jar" "$T_CONTROL/1.1.0.jar"
+    touch "$T_CONTROL/real"
+    mkdir "$W/nodocker"
+    IFS=: read -r -a dirs <<<"$PATH"
+    for d in "${dirs[@]}"; do [ ! -d "$d" ] || ln -s "$d"/* "$W/nodocker/" 2>/dev/null || true; done
+    rm -f "$W/nodocker/docker"
+    keep_path=$PATH
+    fresh; PATH="$W/nodocker"; sign_assets good "$D" 1.1.0; PATH=$keep_path; refused "no Docker" "docker not found"
+    mkdir "$W/downdocker" && printf '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n' >"$W/downdocker/docker" && chmod +x "$W/downdocker/docker"
+    fresh; PATH="$W/downdocker:$PATH"; DOCKER_HOST=unix:///nowhere sign_assets good "$D" 1.1.0; refused "Docker is not running" "Docker does not answer"
+    fresh; DOCKER_HOST=ssh://elsewhere sign_assets good "$D" 1.1.0; PATH=$keep_path; refused "Docker on another machine" "Docker is not on this machine"
+    rm "$T_CONTROL/real"
+
+    echo '# changed here' >>"$REPO/packaging/agern"; echo x >"$REPO/untracked"
+    fresh; sign_assets good "$D" 1.1.0; ok "a working tree with changes makes no difference" "all checks passed"
+    g checkout -q packaging/agern; rm "$REPO/untracked"
+
+    skip=(--without-control-build "Docker Hub is down, ticket 12")
+    fresh; rm -f "$T_CONTROL/args"; sign_assets good "$D" 1.1.0 1.1.0 "${skip[@]}"; refused "--without-control-build with the ordinary confirmation" "not confirmed"
+    said "it is loud" "NO CONTROL BUILD"
+    fresh; sign_assets good "$D" 1.1.0 "unchecked 1.1.0"$'\n'1.1.0 --without-control-build; refused "--without-control-build without a reason" "needs a reason"
+    fresh; sign_assets good "$D" 1.1.0 "unchecked 1.1.0"$'\n'1.1.0 --without-control-build $'fake reason\ncontrol-build=identical'; refused "a reason with a line break" "needs a reason"
+    fresh; sign_assets good "$D" 1.1.0 "unchecked 1.1.0"$'\n'1.1.0 "${skip[@]}"; ok "--without-control-build, confirmed" "agern.jar was NOT checked"
+    grep -qx 'control-build=skipped (Docker Hub is down, ticket 12)' "$D/MANIFEST" && pass "the signed manifest records the reason" || fail "manifest" "$(cat "$D/MANIFEST")"
+    cp -R "$D" "$W/skipped"
+
+    echo "== sign-release.sh: the tag"
+    old=$(g rev-parse v1.1.0)
+    g tag -f v1.1.0 v1.2.0 >/dev/null; fresh; sign_assets good "$D" 1.1.0; refused "the tag names another commit than the one built" "was not built from"
+    g tag -f v1.1.0 "$old" >/dev/null
+    g checkout -q -b side v1.1.0; echo side >"$REPO/release-notes"; g commit -q -am side; g tag v1.1.5
+    package 1.1.5 >/dev/null 2>&1; g checkout -q main
+    rm -rf "$D"; cp -R "$REPO/build/release" "$D"
+    sign_assets good "$D" 1.1.5; refused "a tag that is not on main" "is not on main"
+    g replace "$(g rev-parse 'v1.1.0^{commit}')" "$(g rev-parse 'v1.2.0^{commit}')"
+    fresh; sign_assets good "$D" 1.1.0; ok "a replaced commit object is ignored" "all checks passed"
+    g replace -d "$(GIT_NO_REPLACE_OBJECTS=1 g rev-parse 'v1.1.0^{commit}')" >/dev/null
+
+    echo "== sign-release.sh: with GitHub (a fake gh and a local origin)"
+    git init -q --bare "$W/origin.git"
+    g remote add origin "$W/origin.git"
+    g push -q origin main v1.1.0 v1.1.5 v1.2.0
+    mkdir "$W/gh"
+    cat >"$W/gh/gh" <<'SH'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "release view") cat "$T_GH/draft" ;;
+    "release download") cp "$T_GH/assets/"* "$5" ;;
+    "release upload") cp "$4" "$5" "$T_GH/uploaded/" ;;
+esac
+SH
+    chmod +x "$W/gh/gh"
+    export T_GH="$W/gh"
+    sign_draft() { # sign_draft VERSION — D holds the draft's files
+        rm -rf "$T_GH/assets" "$T_GH/uploaded"; cp -R "$D" "$T_GH/assets"; mkdir "$T_GH/uploaded"
+        RC=0
+        OUT=$(cd "$REPO" && printf '%s\n' "$1" | PATH="$T_GH:$PATH" scripts/sign-release.sh --key "$W/good" "$1" 2>&1) || RC=$?
+    }
+    refused_draft() { [ "$RC" != 0 ] && [[ $OUT == *"$2"* ]] && [ -z "$(ls "$T_GH/uploaded")" ] && pass "sign-release: $1" || fail "sign-release: $1" "$OUT"; }
+    echo true >"$T_GH/draft"
+    fresh; sign_draft 1.1.0; ok "a draft is signed" "signed and uploaded"
+    eq "manifest and signature are uploaded" "MANIFEST MANIFEST.sig" "$(ls "$T_GH/uploaded" | tr '\n' ' ' | sed 's/ $//')"
+    release_with 'echo x >Extra.class'; sign_draft 1.1.0; refused_draft "a draft with another agern.jar" "$differs"
+    echo false >"$T_GH/draft"; fresh; sign_draft 1.1.0; refused_draft "a published release" "is not a draft"; echo true >"$T_GH/draft"
+    rm -rf "$D"; cp -R "$REPO/build/release" "$D"; sign_draft 1.1.5; refused_draft "a draft whose tag is not on main" "is not on origin/main"
+    git -C "$W/origin.git" update-ref refs/tags/v1.1.0 "$(g rev-parse v1.2.0)"
+    fresh; sign_draft 1.1.0; refused_draft "a tag that was moved on GitHub" "on origin"
+    g remote remove origin
 fi
 
 # --- fakes ---------------------------------------------------------------------------------------
@@ -292,6 +413,11 @@ $OUT"; fi
     eq "the healthy version before it is kept" 1.0.0 "$(kept previous)"
     snap; agern upgrade; untouched "the installed version again" "already installed"
     host 1.0.0
+    edit_manifest 's/^control-build=.*/control-build=skipped (a reason)/'; resign good
+    agern upgrade; ok "a release signed without a control build is installed" "now running 1.1.0"; said "and the host says so" "signed without a control build of agern.jar: (a reason)"
+    host 1.0.0; latest 1.1.0; edit_manifest 's/^control-build=.*/control-build=perhaps/'; resign good
+    refuse_both "an unknown control-build line" "bad control-build"
+    host 1.0.0; latest 1.1.0
     agern auto-upgrade run; ok "auto-upgrade installs a signed release" "upgrading automatically"
     eq "version after the automatic upgrade" 1.1.0 "$(installed)"
 

@@ -107,12 +107,13 @@ signers_ready() {
 release_channel_of() { case $1 in *-*) echo prerelease ;; *) echo stable ;; esac; }
 
 # verify_manifest MANIFEST SIGNATURE SIGNERS — checks the signature first and reads the manifest only
-# after that. Sets M_VERSION, M_CHANNEL (stable | prerelease), M_DATE, M_COMMIT and M_FILES (lines
-# '<sha256> <size> <name>').
+# after that. Sets M_VERSION, M_CHANNEL (stable | prerelease), M_DATE, M_COMMIT, M_CONTROL (what the signer
+# says about the control build, scripts/control-build.sh) and M_FILES (lines '<sha256> <size> <name>').
 verify_manifest() {
     local m=$1 s=$2 signers=$3 f line v out format="" product=""
     local file_re='^([0-9a-f]{64}) ([1-9][0-9]{0,11}) ([A-Za-z0-9][A-Za-z0-9._+~-]*)$'
-    M_VERSION="" M_CHANNEL="" M_DATE="" M_COMMIT="" M_FILES=""
+    local control_re='^(identical|skipped \([A-Za-z0-9 .,:;/_#-]{1,200}\))$'
+    M_VERSION="" M_CHANNEL="" M_DATE="" M_COMMIT="" M_CONTROL="" M_FILES=""
     signers_ready "$signers" || return 1
     command -v ssh-keygen >/dev/null 2>&1 || { warn "ssh-keygen not found: install openssh-client to verify releases"; return 1; }
     for f in "$m" "$s"; do
@@ -132,6 +133,7 @@ verify_manifest() {
             channel=*) [ -z "$M_CHANNEL" ] && [[ $v =~ ^(stable|prerelease)$ ]] && M_CHANNEL=$v || { warn "bad channel in the manifest"; return 1; } ;;
             date=*) [ -z "$M_DATE" ] && [[ $v =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && M_DATE=$v || { warn "bad date in the manifest"; return 1; } ;;
             commit=*) [ -z "$M_COMMIT" ] && [[ $v =~ ^[0-9a-f]{40}$ ]] && M_COMMIT=$v || { warn "bad commit in the manifest"; return 1; } ;;
+            control-build=*) [ -z "$M_CONTROL" ] && [[ $v =~ $control_re ]] && M_CONTROL=$v || { warn "bad control-build in the manifest"; return 1; } ;;
             file=*)
                 [[ $v =~ $file_re ]] || { warn "bad file line in the manifest"; return 1; }
                 case "$M_FILES" in *" ${v##* }"$'\n'*) warn "the manifest lists ${v##* } twice"; return 1 ;; esac
@@ -149,6 +151,7 @@ verify_manifest() {
         warn "the manifest's channel $M_CHANNEL does not fit version $M_VERSION"
         return 1
     fi
+    case $M_CONTROL in skipped*) warn "release $M_VERSION was signed without a control build of agern.jar: ${M_CONTROL#skipped }" ;; esac
     return 0
 }
 

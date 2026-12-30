@@ -6,7 +6,7 @@ From an empty virtual machine to a running Agern, using the Debian package, on a
 |---|---|
 | **Debian 13 (trixie)** | **Recommended.** Tested on a real machine before each release, including sandboxes. |
 | Ubuntu 24.04 LTS | Supported. Tested by CI on every pull request, including sandboxes. |
-| Debian 12 (bookworm) | **No agents.** The package installs (CI still checks that) and the server runs, but its Podman 4.3 with crun 1.8 cannot start the agents' containers. Upgrade the machine to Debian 13. |
+| Debian 12 (bookworm) | **No agents.** The package installs and says so (CI still checks that) and the server runs, but its Podman 4.3 with crun 1.8 cannot start the agents' containers. Upgrade the machine to Debian 13. |
 
 The package is `Architecture: all` (amd64 and arm64 alike). The tarball installer (`install.sh`, also for macOS)
 is described in the [README](../README.md#production-install); do not mix the two on one host.
@@ -720,7 +720,8 @@ A release on GitHub can be changed by everyone, and every token, that may write 
 Agern does not trust GitHub for what it installs as root. Every release carries
 
 - `MANIFEST`: format, product, version, channel (`stable`, or `prerelease` for versions with a suffix), build
-  date (the time of the commit), commit, and SHA-256 and size of every file;
+  date (the time of the commit), commit, whether the signer's own build of the server was `identical`
+  (`control-build=`), and SHA-256 and size of every file;
 - `MANIFEST.sig`: a signature of that file made with `ssh-keygen -Y sign` (namespace
   `agern-release-manifest`) by a person, on their own machine, with a key that is not on GitHub or in CI.
 
@@ -768,13 +769,25 @@ Then for every release:
 
 ```sh
 scripts/release.sh 1.5.0                                          # tag; the workflow builds a draft
-scripts/sign-release.sh --key ~/.ssh/agern-release-1 1.5.0        # download, check, show, sign, upload
+git fetch origin --tags && git switch main && git pull            # the scripts and the tag, up to date
+scripts/sign-release.sh --key ~/.ssh/agern-release-1 1.5.0        # download, check, build, compare, sign, upload
 gh release edit v1.5.0 --draft=false                              # publish
 ```
 
-`sign-release.sh` compares every script, unit and key file in the packages with the tag, but it cannot do so for
-`agern.jar`: the signature says "this is what CI built from that commit, and I meant to release it". Look at
-what changed since the last release before you sign, and at the hashes in the workflow's summary.
+`sign-release.sh` compares every script, unit and key file in the packages with the tag. `agern.jar` it builds again
+from the tag (`scripts/control-build.sh`, a few minutes) and refuses to sign unless CI's is the same file, byte for
+byte; if not, it lists the entries that differ. So a release made by a tampered CI run does not get a signature. This needs
+Docker (on a Mac: Docker Desktop, running) and the network. The build runs in containers that see no file and no
+credential of your machine, and no network once everything is downloaded.
+
+What the signature does not say is that the source is good: a harmful commit, or a harmful dependency that is pinned with its
+checksum, gives the same jar twice. Look at what changed since the last release before you sign
+(`git log v1.4.0..v1.5.0`), also in `gradle/verification-metadata.xml`, `web/package-lock.json` and
+`scripts/control-build/`. The manual's PDF is not compared with anything.
+
+**Without a control build**, in an emergency: `--without-control-build "<reason>"`. It asks for another confirmation, the
+signed `MANIFEST` says `control-build=skipped (<reason>)`, and every host that installs the release prints that. Do not use
+it because the jars differ: find out why first.
 
 **Rotation.** Hosts check with the keys of the version they run. Add the new key next to the old one, publish at
 least one release signed with the **old** key, then sign with the new one, and remove the old line later. A host

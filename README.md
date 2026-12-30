@@ -458,17 +458,20 @@ installations from before signatures). `SHA256SUMS` only detects broken download
 
 ```sh
 scripts/release.sh 1.2.0              # or --dry-run first; tags, and GitHub builds a draft
-scripts/sign-release.sh --key <key> 1.2.0    # checks and signs the draft on your machine
+scripts/sign-release.sh --key <key> 1.2.0    # builds agern.jar again, compares, signs the draft; needs Docker
 gh release edit v1.2.0 --draft=false         # publish
 ```
 
 The script checks that the version is semantic, the tree is clean, you are on `main` and level with
 `origin/main`, and the tag does not exist; then it creates and pushes the annotated tag `v1.2.0`.
 Nothing is built locally. The [release workflow](.github/workflows/release.yml) then runs the
-frontend checks and server tests, builds the jar with that version (`scripts/package.sh`, which you
-can also run locally; `--deb` needs `dpkg-deb`) and creates a **draft** GitHub Release with
+frontend checks and server tests, builds the jar with that version in pinned containers
+(`scripts/control-build.sh`), packs it (`scripts/package.sh`, which you can also run locally, then with a jar built
+without containers; `--deb` needs `dpkg-deb`) and creates a **draft** GitHub Release with
 `agern-1.2.0.tar.gz`, `install.sh`, `agern_1.2.0_all.deb`, `SHA256SUMS` and the manual
-`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). `sign-release.sh` adds `MANIFEST` and
+`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). `sign-release.sh` builds the jar again from the tag on
+your machine and refuses unless it is the same file, byte for byte
+([docs/INSTALL-LINUX.md §14](docs/INSTALL-LINUX.md#signing-a-release-maintainers)). It adds `MANIFEST` and
 `MANIFEST.sig`; without them no Agern installs the release. The build fails while
 [`packaging/release-signers`](packaging/release-signers) has no key. Versions with a suffix
 (`1.3.0-rc.1`) become pre-releases, which `agern upgrade` without a version ignores. Every push to
@@ -479,7 +482,8 @@ testing only, never installed by `agern upgrade`.
 
 Everything the build downloads is pinned by checksum: Gradle and its wrapper, plugins and libraries
 (`gradle/verification-metadata.xml`), npm packages (`web/package-lock.json`; their install scripts do not
-run, `web/.npmrc`).
+run, `web/.npmrc`), the containers of a release build (`scripts/control-build/Dockerfile`) and the actions of the workflows
+(by commit). Dependabot proposes updates (`.github/dependabot.yml`).
 
 After a change to a Gradle dependency the build fails with "Dependency verification failed" until the new checksums are
 added. An empty Gradle home, because Gradle does not list what it already knows:
@@ -494,7 +498,7 @@ git diff gradle/verification-metadata.xml     # only what you meant to change? R
 ```
 server/      Kotlin + Ktor backend          web/        React + TypeScript frontend
 packaging/   installer, agern CLI, service units, deb/ (Debian package)
-scripts/     release.sh, sign-release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
+scripts/     release.sh, sign-release.sh, control-build.sh (agern.jar in pinned containers), package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
              flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
              manual/ (the getting-started manual, LaTeX)
