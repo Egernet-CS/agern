@@ -194,8 +194,11 @@ wait "$long" || true
 grep -q 'firewall rules' "$W/long.json" && ok "a running agent is stopped: $(get exit.reason <"$W/long.json")" || bad "a running agent goes on: $(cat "$W/long.json")"
 r=$(rc "$(cat "$W/req.json")"); [ "$(printf %s "$r" | get reply.code)" = unavailable ] && ok "and none starts" || bad "an agent starts: $r"
 echo "counter-test: with the check off too, everything above is reached"
-echo 'AGERN_RUNNER_CHECK_FIREWALL=false' >>/etc/agern/runner.env; systemctl restart agern-runner; nft delete table inet agern_runner
-echo 'nameserver 10.66.0.2' >/etc/resolv.conf; sleep 3; nft delete table inet agern_runner 2>/dev/null || true
+# Without the path unit, which would set the rules again for the new resolver at some point.
+systemctl stop agern-runner-firewall.path agern-runner-firewall.service
+echo 'AGERN_RUNNER_CHECK_FIREWALL=false' >>/etc/agern/runner.env; systemctl restart agern-runner
+systemctl stop agern-runner-firewall.path agern-runner-firewall.service # started again with the runner, if it wants them
+echo 'nameserver 10.66.0.2' >/etc/resolv.conf; nft delete table inet agern_runner 2>/dev/null || true
 # shellcheck disable=SC2086
 {
     agent allowed "$(targets 18100 $V4 $PUB4 internal.test metadata.test)"
