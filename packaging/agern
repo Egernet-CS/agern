@@ -2414,7 +2414,7 @@ cmd_doctor() {
         local twofa auth
         twofa=$(printf '%s' "${FACTORY_2FA:-required}" | tr '[:upper:]' '[:lower:]')
         auth=$(printf '%s' "${FACTORY_AUTH:-os}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
-        if [ "$twofa" = off ]; then bad "FACTORY_2FA=off — second factor disabled (tests only)"; else ok "2FA required"; fi
+        if [ "$twofa" = off ]; then bad "FACTORY_2FA=off — second factor and known computers disabled (tests only)"; else ok "2FA required"; fi
         case ",$auth," in *,dev,*) bad "FACTORY_AUTH contains 'dev' (static development users)" ;; esac
         case ${FACTORY_DEV_FAKE_GITHUB:-} in 1 | true | TRUE | yes) bad "FACTORY_DEV_FAKE_GITHUB is on (fake GitHub)" ;; esac
         if [ -z "${FACTORY_ADMINS:-}" ]; then meh "FACTORY_ADMINS is empty — nobody can use the admin pages"; fi

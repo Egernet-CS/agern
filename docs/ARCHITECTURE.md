@@ -209,6 +209,32 @@ GitHub token or Claude credential; replacing the authenticator app; and the Admi
 Without it the answer is 403 `step_up_required`; the web UI asks for a code (`POST /api/auth/step-up`) and repeats the
 request. Taking something back (revoke, decline, sign out) never needs it.
 
+**Known computers.** A session cookie alone can read, and nothing else. Every request under `/api` that changes something
+must also be signed by a key only the browser on a known computer has (`auth/KnownDevices.kt`, `web/src/lib/device.ts`).
+- *The key.* The browser makes an ECDSA P-256 pair whose private half no script can export, and keeps it in IndexedDB. The
+  server stores the public half (`known_devices`, V57) only together with a code: at the login's second factor, or later in
+  the dialog "Agern does not know this computer" (`POST /api/auth/device`). Recovery codes count too, otherwise a user
+  without their phone could not replace the authenticator app. Codes go through the same lock and one-time use as a login.
+- *The proof.* `X-Agern-Proof: <key id>.<time in ms>.<nonce>.<SHA-256 of the body, hex>.<signature, base64url>`; the key id
+  is the SHA-256 of the public key. Signed are these lines, joined by `\n`: `agern-request-v1`, the method, the path with its
+  query as sent, the body's hash, the time, the nonce and the id of the session. The time is the server's, which the browser
+  learns from `GET /api/auth/device`. A proof is accepted once, for five minutes (a proxy may hold an upload back that long),
+  and never from before the server's start: used nonces are in memory. The body is hashed while it is read; an upload that
+  turns out to be another one is thrown away.
+- *Refused* is 403 `unknown_device`, before the handler runs. The web UI makes one new proof (another tab may have signed in
+  again), then asks for the code and repeats the request; what was typed in a chat stays in its box until it is sent.
+- *Deny by default.* `DeviceGuard` covers every route; the exceptions are named in `UNPROVED_ROUTES`: login, its second
+  factor, logout, registering a computer, and the host-local `/api/internal/upgrade`, which has no session. A test goes
+  through all routes. WebSockets take nothing from the browser, so opening one needs no proof. `/mcp` ignores cookies and is
+  not concerned: agents have their own grants, for personal tokens see §7.
+- *Forgotten* after 30 days without use and 90 days after the last code; at once by "Forget" in Settings, "Sign out
+  everywhere", an admin's 2FA reset and a closed account. A new authenticator app or new recovery codes forget the others.
+- *Browsers that store nothing* (some private windows) keep the key until the page is reloaded and are asked again then.
+- There is no setting for it. It is off only where the second factor is: `FACTORY_2FA=off`, which needs `FACTORY_AUTH=dev`
+  and which `agern doctor` reports as a fault.
+- What it does not stop: somebody at the unlocked computer, a copy of the whole browser profile, and a script running in
+  Agern's own page, which can use the key though not take it along.
+
 **Removed users.** An admin closes an account on the Admin page: its sessions, sockets and running agents end, and its
 stored credentials, per-process and personal MCP tokens are not used any more until it is opened again. Every ten
 minutes Agern also asks the login provider about accounts that have a session or token: one that is missing twice in a row
@@ -244,7 +270,8 @@ values shorter than 8 characters (or plain words shorter than 12) are left alone
 text. Events stored before this existed are not cleaned; rotate a credential that may be in them.
 
 **Audit log.** `auth_audit` takes rows only: a trigger refuses to change or delete them. It records logins, failures, locks,
-step-ups, confirmations, approvals, commands that merge, changes of tokens, credentials, settings and accounts, repository
+step-ups, known computers (`device_added`, `device_removed`, and `device_refused` at most once a minute per session),
+confirmations, approvals, commands that merge, changes of tokens, credentials, settings and accounts, repository
 decisions and the end of sessions, with user, client address and session id, never a secret. Each row is also a line of the
 logger `agern.audit` in the server log (`event=… user="…" ip=… session=… detail="…"`), to be shipped elsewhere: whoever
 owns the database can drop the trigger. Admins read it on the Admin page.
@@ -5371,12 +5398,16 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/github/status` | → `GitHubStatus` | any logged-in user (no GitHub token needed; 401 otherwise). The same for every user except `rateLimits.own`. `?brief=1` (or `true`): `kinds` is `[]`, `rateLimits` null and no `/rate_limit` call is made — the shell's banner poll (§6 "GitHub status") |
 | `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean, insecure: string \| null }` | no auth; `insecure`: why nobody can sign in over this connection (§4 "HTTPS") |
 | `POST /api/auth/login` | `{ username, password }` → `LoginStep` | sets cookie (pending until 2FA passes) |
-| `POST /api/auth/totp` | `{ code }` → `LoginStep` | pending session; `code` is a TOTP code or a recovery code; 423 when locked |
-| `POST /api/auth/totp/enroll` | `{ code }` → `LoginStep` | pending session in `enroll`; `done` step carries `recoveryCodes` |
+| `POST /api/auth/totp` | `{ code, deviceKey? }` → `LoginStep` | pending session; `code` is a TOTP code or a recovery code; 423 when locked. `deviceKey`: the browser's public key (SPKI, base64), known from now on |
+| `POST /api/auth/totp/enroll` | `{ code, deviceKey? }` → `LoginStep` | pending session in `enroll`; `done` step carries `recoveryCodes` |
+| `GET /api/auth/device?key=<key id>` | → `{ session, time, known }` | full session; what the browser signs its requests with (§4 "Known computers"): the session's id, the server's time in ms, and whether the key is known |
+| `POST /api/auth/device` | `{ code, deviceKey }` → 204 | full session, no proof needed. Makes this computer known; counts as a step-up. 422 `invalid_code`, 423 when locked |
+| `GET /api/me/devices?key=<key id>` | → `KnownDevice[]` | the caller's known computers, newest use first; `current`: the one with this key |
+| `DELETE /api/me/devices/{id}` | → 204 | forgets one; 404 when it is not the caller's |
 | `POST /api/auth/step-up` | `{ code }` → 204 | full session; a TOTP or recovery code makes the session's second factor fresh for ten minutes (§4 "Step-up"). 422 `invalid_code`, 423 when locked |
 | `GET /api/me/sessions` | → `WebSession[]` | the caller's web sessions, newest use first |
-| `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions` | → 204 | ends one (404 when it is not the caller's), or all of them including this one |
-| `POST /api/me/two-factor`, `POST /api/me/two-factor/confirm` | → `{ secret, otpauthUri }`; `{ code }` → `{ recoveryCodes }` | step-up. Replaces the authenticator app; confirming ends the other sessions |
+| `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions` | → 204 | ends one (404 when it is not the caller's), or all of them including this one, and then forgets every known computer |
+| `POST /api/me/two-factor`, `POST /api/me/two-factor/confirm` | → `{ secret, otpauthUri }`; `{ code }` → `{ recoveryCodes }` | step-up. Replaces the authenticator app; confirming ends the other sessions and forgets the other computers |
 | `POST /api/admin/users/{id}/disable`, `…/enable` | → `User` | admin, step-up. Closes or opens an account (§4 "Removed users"); 409 for one's own |
 | `GET /api/admin/audit?before&user&event` | → `AuditEntry[]` | admin. 100 rows older than id `before`, newest first |
 | `GET /api/admin/repositories` | → `BlockedRepository[]` | admin. Names waiting for a decision (§4 "Repository identity") |

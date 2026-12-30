@@ -224,6 +224,9 @@ deletes them). Agents can do everything the token permits.
 - Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and
   accounts need a code from your authenticator app from the last ten minutes.
 - Secrets Agern knows are taken out of agent output before it is stored or shown. That is a safety net, not a
+- Only a computer Agern knows can start, write or change anything as you; a stolen session cookie can only read. A
+  computer becomes known with a code from your authenticator app, at login or when Agern asks for it, and is
+  forgotten after 30 days without use and after 90 days in any case. Settings lists them and forgets any at once.
   boundary: an agent that has a secret can write it in a form nothing recognises.
 - Security events are in an append-only audit log (Admin) and in the server log.
 - A repository name that comes to belong to another repository on GitHub is blocked until an admin decides
