@@ -110,9 +110,8 @@ cancel agents, never drive them. Everybody who can read a repository can watch i
 
 \begin{warning}[Security boundary: use a dedicated machine]
 Each agent runs on the server in a container of its own, with Claude Code's permission checks
-bypassed. It cannot read the server's secrets or another person's work, but it can reach the internet
-and your local network. Agents act on GitHub with their
-owner's token and can do whatever it allows; a run the approver approves is merged into the
+bypassed. It cannot read the server's secrets or another person's work, but it can reach the internet.
+It has no access to GitHub: Agern fetches, pushes and opens pull requests with the owner's token. A run the approver approves is merged into the
 default branch without a human. Run Agern on a dedicated machine or virtual machine that holds
 nothing else of value, keep it on a trusted network, and never add the \texttt{agern} user to
 \texttt{sudo} or \texttt{docker}. Details: \securitydoc{the README's section ``Security: read this

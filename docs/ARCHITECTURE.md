@@ -350,7 +350,7 @@ launcher can later be replaced by a container- or `sudo -u`-based one.
 
 Launch rules:
 - The environment is built **from scratch** (never inherited): `PATH`, `HOME`, `LANG`, `TERM`,
-  the owner's Claude credential variable, the MCP timeouts, and git auth. `HOME` is
+  the owner's Claude credential variable, the MCP timeouts, and the git author. `HOME` is
   `$FACTORY_DATA_DIR/homes/<username>` so Claude session files are per user.
 - MCP timeouts: `MCP_TOOL_TIMEOUT` (the CLI's wall-clock limit per tool call) and
   `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` (its limit for a call that sends no response or progress; default
@@ -360,10 +360,10 @@ Launch rules:
   bundled code of Claude Code 2.1.328 (the CLI may clamp the value to its own maximum). The CLI also has a
   per-request budget until an HTTP response starts (~60 s), which no variable raises: `POST /mcp` therefore
   starts a slow answer early as an event stream (§7).
-- Git over HTTPS authenticates with the owner's GitHub token through environment-only config
-  (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` with an `http.extraheader`, or
-  `GIT_ASKPASS`). The token is not written into `.git/config` or the remote URL. `GH_TOKEN` is set
-  too so `gh` works. The same config rewrites the host's SSH URLs to HTTPS (`url.<base>.insteadOf`, §5 "Submodules").
+- No agent gets a GitHub credential, chats included. Agern fetches and pushes for it (§7 "Branches of a chat", §9
+  "Repositories of the server"). The agent image has no `gh`, rewrites GitHub's SSH URLs to HTTPS, and answers a `git push`
+  or a fetch that needs a login with the name of the tool to use. On a development host without the runner the server's own
+  git authenticates through environment-only config (`GIT_CONFIG_*` with an `http.extraheader`), never the agents'.
 - Command line: `claude -p --output-format stream-json --verbose --model <model>
   --permission-mode bypassPermissions --strict-mcp-config --mcp-config <file> …`. The MCP config
   (which contains the per-process bearer token) is written to a `0600` file under the owner's
@@ -1088,9 +1088,8 @@ command containers + its services, of both sandboxes); the admin overview shows 
 `inUse` counts slots.
 
 **Network and credentials.** Each run's containers share a private network; sidecars are reachable by
-service name only from that run's containers (and not published on the host). Outbound network access is
-Podman's default (needed for package registries); access to the host's LAN is not restricted in this
-step. Nothing of the owner's credentials is passed into a container — no GitHub token, no Claude
+service name only from that run's containers (and not published on the host). Outbound, they reach
+the public internet (needed for package registries), but no private address (§9 "Isolation"). Nothing of the owner's credentials is passed into a container — no GitHub token, no Claude
 credential, no git configuration — and git does not work inside the sandbox (the worktree's `.git` points
 outside the mount): agents commit in their own container. Builds that need private package registries are
 out of scope for this step.
@@ -2423,8 +2422,7 @@ it with the run's text. An issue with one member label is built in that member; 
 without one is built in the workspace repository. Taking issues out needs no routing. Starting a release of a
 workspace whose definition is invalid answers 409 `workspace_invalid`. The owner's token routes the issue again when
 its run starts; a label that changed after planning holds it ("Could not start a run: …"). The two refusal texts end
-with a hint an agent can act on: ``You can set it with `gh issue edit <n> --repo <org>/<workspace> --add-label
-"<label>"`.`` (missing) or the same with `--remove-label` (ambiguous); MCP tools return the message as their error.
+with the address of the issue's page, where a person sets the labels: agents have no tool for that. MCP tools return the message as their error.
 
 A **member release run** is an ordinary workspace run (above) with `base_branch = release/<name>`, whatever the
 member's own base branch: its target worktree starts at the tip of `release/<name>` in the member repository (the
@@ -4396,7 +4394,8 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
 
 Text an agent reads can tell it what to do, so tools with lasting effects only **ask**. `factory_approve_run` (also with
 `update`), `factory_approve_release`, `factory_deploy_exec`, `factory_deploy_copy`, and `factory_start_run` and
-`factory_assign_issues` for outsiders' issues (§6 "Text from outsiders") check the request as before and refuse what
+`factory_assign_issues` for outsiders' issues (§6 "Text from outsiders"), and `factory_push_branch` for protected files
+("Branches of a chat") check the request as before and refuse what
 could not be done; otherwise they store a row in `confirmations` (V48) and answer "Not done yet: …" with its id. This
 holds for chat agents and personal tokens. `/factory` commands typed by the person act at once.
 
@@ -4416,8 +4415,27 @@ holds for chat agents and personal tokens. `/factory` commands typed by the pers
   after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
   `too_many_confirmations`).
 - `factory_confirmation_status { id }` reads the outcome, for the chat or token that asked.
-- Agents that run commands have the owner's GitHub token in their environment, which these requests do not limit. Protect
-  the target branches on GitHub when agents must not be able to merge or push there themselves.
+- Agents have no GitHub credential, so there is no way around these requests from inside a container.
+
+### Branches of a chat
+
+What an agent needs of GitHub beyond issues goes through five tools (`agent/AgentGit.kt`). The repository always follows
+from the session: the project's, or a workspace member's by its `directory`. No tool makes releases, starts workflows or
+touches secrets and repository settings.
+
+- `factory_fetch { branch?, pullNumber?, directory? }` (chats and stage agents) updates `origin/<branch>` (default: the base
+  branch) or `refs/agern/pull/<n>` in the agent's repository. Branch and files of the agent do not change.
+- `factory_list_pulls { state?, base?, directory? }` and `factory_get_pull { number, directory? }` (everybody, personal
+  tokens too) read pull requests with checks and conversation. Outsiders' text is treated as for issues (§6).
+- `factory_push_branch { directory? }` (chats only) pushes the branch that is checked out, under its name: only commits, never
+  forced. Refused are the default and base branch, `release/…` and `factory/…`, a branch GitHub's rules demand reviews or
+  checks for, and any branch that is on GitHub already unless a chat of the same user made it (`chat_branches`, V55; all
+  chats of a user in a project share one checkout). The project file guard (§6) applies. When the branch changes
+  protected files (§6), compared with the base branch on GitHub, a person first confirms that commit (`push_branch`);
+  another commit, branch or protected file by then makes the request `lapsed`.
+- `factory_open_pull { title, body, directory? }` (chats only) opens a pull request from such a branch into the base branch.
+
+A run's branch is pushed by the pipeline alone. Not offered: reading review comments on lines of code.
 
 ### Transport
 
@@ -4438,7 +4456,7 @@ streams, no sessions, no resumption).
 Tools: `factory_list_issues`, `factory_get_issue`, `factory_create_issue`, `factory_start_run`,
 `factory_start_review_run`, `factory_list_runs`, `factory_get_run`, `factory_approve_run`, `factory_cancel_run`,
 `factory_send_to_agent`, `factory_request_software`, `factory_list_releases`, `factory_create_release`,
-`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`, `factory_confirmation_status`. The tools
+`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`, `factory_confirmation_status`, and those of "Branches of a chat" above. The tools
 that merge or deploy only ask; the answers described below are what the confirmed request reports ("Confirmations"
 above). Personal tokens get these
 (`PERSONAL_TOOLS`, see above). `factory_approve_run` ("Merge a run that waits in needs_human. Only the run's owner may
@@ -4465,7 +4483,7 @@ any (§6, "Other active runs"). Both start the run on the project's base branch 
 `base_branch_not_found`, shown as the tool error or reply, when it no longer exists); there is no per-run override. No tool and no argument merges despite the checks (§6 "Checks before a merge"); "Update
 from base branch" has no tool or chat command (web and HTTP API only). `factory_approve_run` and `factory_approve_release` are both refused (tool error with the
 `merge_on_github` message) for a project that merges on GitHub (§6 "Merge policy"). Pipeline-stage agents get only `factory_get_issue`,
-`factory_request_software` and `factory_list_project_files`; with sandboxes switched on (`FACTORY_SANDBOX` not `off`) the builder also
+`factory_list_pulls`, `factory_get_pull`, `factory_fetch`, `factory_request_software` and `factory_list_project_files`; with sandboxes switched on (`FACTORY_SANDBOX` not `off`) the builder also
 gets `factory_sandbox_info`, `factory_sandbox_exec` and `factory_sandbox_wait`, the spec-writer `factory_sandbox_info`
 only, and the `ux` and `ui-design` reviewers of pipeline review rounds of an approved run the three sandbox tools for
 the review sandbox; the builder of a run with an approved sandbox VM also gets the four `factory_sandbox_vm_*` tools
@@ -4610,7 +4628,7 @@ non-empty, and the refusals of the HTTP endpoint are tool errors with its texts.
 pull items and the external pull requests (below). `factory_list_issues` appends ` [release <name>]` to assigned issues,
 and for a workspace project ` [member <directory>]`, ` [no member label]` or ` [several member labels]` to every
 issue (§6 "Workspace runs"); `factory_start_run`, `/factory run`, `factory_assign_issues` and `/factory release add`
-report the routing refusals as their message, including the `gh issue edit … --add-label` hint.
+report the routing refusals as their message, including where a person sets the label.
 `factory_approve_release { release }` (a name or id; chat agents only, refused for run-bound tokens) approves a
 `ready` release as the chat's owner, with the same checks and refusals as the HTTP endpoint (§6 "Releasing") as tool
 errors, and answers `Release "<name>" is released: pull request <url> merged into <default>, N issue(s) closed.`, or
@@ -5709,9 +5727,9 @@ runner also closes the directories in it. The server cannot use Podman.
 *The runner* (`agern-runner.service`, package `dk.egernet.factory.runner`, the same jar with another main class) listens
 on `/run/agern-runner/runner.sock`, created by `agern-runner.socket` as `agern:agern 0600`; it also checks the peer's user
 (`SO_PEERCRED`). One connection carries one operation: a request frame, a reply frame, and for operations with streams,
-stdin/stdout/stderr/exit frames (`Protocol.kt`, version 1). Requests are strictly decoded (an unknown field is an error)
+stdin/stdout/stderr/exit frames (`Protocol.kt`, version 2). Requests are strictly decoded (an unknown field is an error)
 and name things: a work tree (`<owner>/<repo>/main`, `…/runs/<uuid>`, `…/reviews/<uuid>`, `…/exports/<uuid>`,
-`~scratch/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
+`~scratch/<uuid>`), a repository of the server's (`<owner>/<repo>/git`, `~git/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
 builds every command line itself (`PodmanArgs.kt`). It never connects to the server. The protocol needs a byte stream and
 nothing else, so the runner can later live on another machine.
 
@@ -5719,7 +5737,7 @@ nothing else, so the runner can later live on another machine.
 that touches the tree maps its user to the slot's owner, and nothing else on the host has those ids. In containers the
 tree is at `/agern/workspaces/<work>`. The server uses the same paths as names; the directory does not exist on the host,
 so server code that opened such a path directly would find nothing. `WorkTrees` is the one interface for it: git commands
-and file operations are run by the runner in a short-lived container that sees only that tree. Hooks, filters and
+and file operations are run by the runner in a short-lived container that sees only that tree. No GitHub credential is ever given to such a container, and git has no network there. Hooks, filters and
 settings an agent wrote into a repository therefore run, if at all, with what the agent had anyway. What comes back
 is the agent's word: it is parsed as untrusted output.
 
@@ -5734,10 +5752,16 @@ resumed conversation gets the same one, every other session an empty one; anothe
 not exist (the runner starts the `podman` command itself), and the runner's socket is not mounted.
 
 *Network.* Each agent container has its own network namespace (slirp4netns) without access to the host's loopback. The
-unit's root step loads an nftables rule that rejects connections from `agern-runner` to any address of the host itself
-(DNS excepted), so the runner does not start without it. The one way to the server is a Unix socket the server listens
+unit's root step (`runner-firewall`) loads nftables rules for everything the user `agern-runner` or one of its subordinate
+ids sends from the host, which is all traffic of all its containers and image builds: rejected are the host's own addresses,
+broadcast and multicast, every private or special IPv4 range (RFC 1918, 100.64/10, link-local with the metadata address,
+loopback, documentation, reserved), and of IPv6 all but `2000::/3`, less the ranges that embed IPv4. The address is looked at
+when the packet leaves, so a public name that resolves to a private address leads nowhere either. Open are port 53 of the
+resolvers in `/etc/resolv.conf`, watched for changes by `agern-runner-firewall.path`, and what the owner lists in
+`AGERN_RUNNER_ALLOW` (address or CIDR with a TCP port; `agern doctor` shows it). The runner does not start without the
+rules. Containers of one run talk to each other inside a network namespace, which the rules do not see. The one way to the server is a Unix socket the server listens
 on, `/run/agern-mcp/mcp/mcp.sock`, mounted into agent containers: it answers `/mcp` and nothing else, and the image's
-entry point offers it as `127.0.0.1:<port>`. Other private networks are not filtered yet.
+entry point offers it as `127.0.0.1:<port>`.
 
 *Fail closed.* Without a reachable runner, an agent image and the limits, a session ends with the reason. There is no
 fallback. `FACTORY_DEV_HOST_AGENTS=true` runs agents as child processes of the server for development; the server refuses
@@ -5746,8 +5770,9 @@ to start with it when it runs from an installed package.
 *Disk.* Rootless overlay storage has no quotas. The runner measures work trees while agents run and stops the container
 of one that exceeds its limit, and starts nothing when free space is low. That is a watchdog, not a hard limit.
 
-*Firewall and seccomp.* Before each agent or sandbox the runner checks that the nftables rule is in place, by connecting to
-a port of its own, and refuses to start anything when that works. Agent and tool containers run with the distribution's
+*Firewall and seccomp.* Before each agent or sandbox the runner checks that the nftables rules are in place, by connecting to
+a port of its own and to an address of a documentation range, and refuses to start anything unless both are refused at once.
+It checks again while containers run and stops them when the rules are gone. Agent and tool containers run with the distribution's
 seccomp profile minus everything that makes namespaces or mounts (`Seccomp.kt`): a nested user namespace would hand a
 process capabilities the container has dropped. Chromium's own sandbox needs those calls, so the image starts it without.
 
@@ -5755,10 +5780,27 @@ process capabilities the container has dropped. Chromium's own sandbox needs tho
 the set an agent or sandbox may see. *Caches* of a sandbox belong to one work tree. Shared between runs they would carry
 files from one run's agent into another's build.
 
-*Git.* The server's git commands run where the repository is, with hooks and `fsmonitor` off. Before a push the remote's
-address is set again from what the server knows. The rest of the repository's configuration is still the agent's, and
-what git prints there is untrusted; a repository of the server's own is a later step, like removing the GitHub token from
-the agent's environment, filtering private networks and keeping the Claude credential out of the container.
+*Repositories of the server.* Git that needs the GitHub token (clone, fetch, push, submodules) runs only in bare
+repositories of the server's own, one per user and GitHub repository (`<owner>/<repo>/git`). They are kept by the runner in
+slots with ids of their own, not in the server's directory, so that a flaw in git met by data from outside reaches neither the
+master key nor the database. The container of such a command mounts that repository and nothing else. The token
+is in its environment (an env file the runner deletes afterwards) as a header for that one repository's address: no redirect
+is followed, no other protocol is allowed, no credential helper is asked. The repository's configuration is written
+anew before every command; there are no hooks, filters, alternates, replace refs or grafts, and system and user settings
+are ignored (`BrokerScripts.kt`). The runner refuses an environment with a GitHub credential for any other container.
+
+Code moves as git bundles the runner pipes between two containers, neither of which sees the other's files. *Out of* an
+agent's tree (`broker.take`) comes one commit, named by its id: the bundle may hold that commit as `HEAD` and nothing else, is
+checked (`fsckObjects`) and limited in size (`AGERN_RUNNER_PUSH_MAX_MB`, 1 GB). What is compared, guarded and pushed
+is that commit in the server's repository. *Into* a tree (`broker.give`) go the refs of GitHub. Which address a tree belongs to
+is the server's own record (`git-origins.json`), never the tree's configuration.
+
+*Submodules* are fetched into repositories of the same kind, with the token only when the same path and address stand in
+`.gitmodules` of the default or base branch on GitHub and the address is one of the organisation on the configured host;
+anything else is fetched without a credential. A private submodule that only a run's branch adds therefore fails with that
+reason until it is merged. A repository that was renamed on GitHub fails with a message to use its new address.
+*git-lfs* is not supported: files under LFS stay pointer files in agents' trees, and a push sends pointers without their
+objects, which GitHub refuses when they are missing there.
 
 *The unit* (`agern-runner.service`). Rootless Podman sets up user namespaces with `newuidmap`/`newgidmap`, which cannot
 work under `NoNewPrivileges` or an empty capability bounding set; the unit therefore has neither, adds no capability and
@@ -5774,7 +5816,7 @@ use. `OOMScoreAdjust` and the weights make the kernel sacrifice agents and sandb
 *Subordinate ids.* `runner-setup` (postinst) gives `agern-runner` 67108864 ids: 1024 slots of 65536, the first free block
 from 2000000000 on that overlaps no range in `/etc/subuid`/`/etc/subgid` and no uid or gid the name service lists.
 
-*The agent image* (`packaging/agent-image/Containerfile`): Debian by digest; Node, `git`, `gh`, Python, ripgrep and
+*The agent image* (`packaging/agent-image/Containerfile`): Debian by digest; Node, `git`, Python, ripgrep and
 Chromium from the distribution, Claude Code and Codex in fixed versions. `agern agent-image build` builds it as
 `agern-runner` and unpacks it into a directory that all agent containers share read-only (`--rootfs`), which avoids a copy
 per id range. The package builds it after an installation or an upgrade with another Containerfile
@@ -5805,8 +5847,10 @@ where they are, unused, for the administrator to delete.
 
 *Verified* by `packaging/deb/runner-host-test.sh`, which CI runs on a GitHub-hosted Ubuntu 24.04 VM (job `sandbox`) and which
 is run by hand on Debian VMs. It includes `isolation-test.sh` (a hostile program in place of `claude`, whose every attempt
-must fail in the container and succeed outside) and `isolation-e2e.sh` (chat, a run with a fix round, reviewers and
-sandboxes with the fake CLI). `isolation-git.sh` runs the server's git code against a real remote on a second machine.
+must fail in the container and succeed outside), `isolation-net.sh` (a made-up machine at private, special and public
+addresses, reached from agents, sandboxes and image builds with and without the rules) and `isolation-e2e.sh` (chat, a run with a fix round, reviewers and
+sandboxes with the fake CLI). `isolation-git.sh` runs the server's git code against a real remote on a second
+machine, while an agent looks for the token.
 
 **CI.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`: the frontend
 (typecheck, lint, build), the server (`./gradlew build`, embedded PostgreSQL), the web end-to-end suite,

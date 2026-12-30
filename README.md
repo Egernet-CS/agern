@@ -137,7 +137,7 @@ network.
   allows, not only what Agern's pipeline does. Issue text, comments and repository content are input
   to agents, so anyone who can write them can influence an agent.
 - Credentials are stored encrypted (AES-256-GCM under `FACTORY_MASTER_KEY`) and never returned by the API. An
-  agent gets its own owner's Claude credential and GitHub token, and nothing of other users or of the server.
+  agent gets its own owner's Claude credential, and nothing of other users or of the server.
 
 **What runs where.**
 
@@ -155,14 +155,16 @@ network.
   project's toolchain and sidecar services from the host: only the run's worktree is mounted, no
   credentials are passed in, CPU and memory are limited, the definition must be approved by an admin,
   and the containers are never root or privileged.
-- The network is not restricted: agents and sandboxes can reach the internet and the host's LAN, though not the
-  host itself.
+- Agents, sandboxes and image builds reach the public internet, but not the host and no private address (your LAN, a
+  cloud's metadata service), except what the owner lists in `/etc/agern/runner.env`.
+- No agent has the GitHub token. Agern's own git uses it in repositories no agent can write to; agents ask through
+  tools for a fetch, and chats for a push of their own branch and a pull request.
 
 **GitHub token.** A classic token needs `repo`, plus `workflow` when runs change files under
-`.github/workflows/`, and `read:org` (recommended: the `gh` CLI that agents use expects it). A
+`.github/workflows/`. A
 fine-grained token works too: resource owner the organization, limited to the repositories Agern
 should work on; the organization may have to approve it. Limiting it to selected repositories is the
-way to narrow what Agern and its agents can touch. What each feature needs (runs, checks before a
+way to narrow what Agern can touch. What each feature needs (runs, checks before a
 merge, re-running checks, releases, new projects), for both kinds of token, and what happens when a
 permission is missing: [docs/GITHUB-TOKEN.md](docs/GITHUB-TOKEN.md), also shown in Agern at
 `/help/github-token` (linked from Settings › GitHub).

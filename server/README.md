@@ -236,7 +236,7 @@ src/test/resources/fake-claude            the CLI stub described above
 ## Security notes
 
 * Agent processes get an environment built from scratch (`PATH`, `HOME`, `LANG`, `TERM`, the
-  owner's Claude credential, git auth via `GIT_CONFIG_*`, `GH_TOKEN`, git author). Nothing else
+  owner's Claude credential, git author). No GitHub credential, and nothing else
   from the server environment is inherited.
 * Only the owner of a session or run can drive it (input, interrupt, approve, messages to a running
   spec-writer or builder); admins can stop and cancel. Everyone else who can read the repository on GitHub may observe. The MCP endpoint applies

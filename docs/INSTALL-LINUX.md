@@ -15,7 +15,7 @@ is described in the [README](../README.md#production-install); do not mix the tw
 - [2. PostgreSQL](#2-postgresql)
 - [3. Install the package](#3-install-the-package)
 - [4. Database and configuration](#4-database-and-configuration)
-- [5. Claude CLI and gh for the agern user](#5-claude-cli-and-gh-for-the-agern-user)
+- [5. The agent image](#5-the-agent-image)
 - [6. Start](#6-start)
 - [7. Network: firewall and TLS](#7-network-firewall-and-tls)
 - [8. Upgrades, rollback and automatic upgrades](#8-upgrades-rollback-and-automatic-upgrades)
@@ -192,12 +192,27 @@ updates. Running agents keep the image they started from, and when the build fai
 free. `agern doctor` shows the image's age and warns after 21 days;
 `sudo systemctl disable --now agern-agent-image-refresh.timer` turns it off.
 
-It holds Claude Code and Codex in fixed versions, `git`, `gh`, Node, Python, ripgrep and Chromium (for the
+It holds Claude Code and Codex in fixed versions, `git`, Node, Python, ripgrep and Chromium (for the
 reviewers' screenshots). Tools a project needs on top belong in its sandbox (section 13). What is installed on the
 host, including a `claude` in `/var/lib/agern/.local/bin` from an earlier version, is not used.
 
 Nobody logs in to `claude` or `gh` on the machine: each person registers their own Claude credential and GitHub token in
-Agern's Settings, and agents run with the credentials of the person who started them.
+Agern's Settings. Agents get the Claude credential of the person who started them. The GitHub token stays with Agern, which
+fetches, pushes and opens pull requests; agents have no `gh`, and `git push` in one says which tool to use.
+
+**Network of the agents.** Agents, sandboxes and image builds reach the public internet, but neither this machine nor any
+private or special address: your LAN, 100.64.0.0/10, link-local addresses with a cloud's metadata service, IPv6 ULA and
+the forms of IPv6 that carry an IPv4 address (so NAT64 does not work for them). Two exceptions:
+
+- the resolvers in `/etc/resolv.conf`, port 53. Names of your LAN can be looked up there, if the resolver knows them.
+  When the file changes, `agern-runner-firewall.path` sets the rules again.
+- `AGERN_RUNNER_ALLOW` in `/etc/agern/runner.env`, empty by default, for what builds need from your network, e.g. a package
+  mirror, a registry or an HTTP proxy: `AGERN_RUNNER_ALLOW="10.0.0.5:443 [fd00:1::5]:3128"`, TCP, each with its port, also
+  `10.0.0.0/24:443`. Every agent of every project can then reach it. An address of this machine stays closed. After a
+  change `sudo systemctl restart agern-runner`; `sudo agern doctor` shows what is open.
+
+A GitHub Enterprise server or a container registry with a private address needs an entry too. Deploys (docs/DEPLOY.md)
+and sandbox VMs are reached by the server, not by a container, and need none.
 
 The limits of an agent's container (4 GB memory, 2 CPUs, 1024 processes, 20 GB work tree) are in `/etc/agern/runner.env`;
 after a change `sudo systemctl restart agern-runner`, which stops running agents. A machine for four agents at a time
@@ -493,10 +508,11 @@ Agents run with Claude Code's permission prompts bypassed: treat an agent as hos
 - **`agern-runner` runs the containers** and owns work trees and images (`/var/lib/agern-runner`). It cannot read anything
   of `agern`'s. The server asks it for named operations over `/run/agern-runner/runner.sock`, which only `agern` can open.
 - **An agent sees its container:** its own work tree, a home of its own, the tools of the agent image; no capabilities, a
-  read-only system, limits. It cannot open connections to this machine (an nftables rule the runner depends on), only to
-  Agern's tools through a socket that offers nothing else.
-- **What an agent still has:** its owner's GitHub token and Claude credential, the internet, and your **local network**.
-  Keep the machine in a network segment where that is acceptable (section 7).
+  read-only system, limits. It cannot open connections to this machine or to private addresses (nftables rules the runner
+  depends on, section 5), only to Agern's tools through a socket that offers nothing else.
+- **The GitHub token** is only ever given to a container that runs one git command in a repository of the server's, which
+  no agent's container mounts.
+- **What an agent still has:** its owner's Claude credential, the public internet, and what the resolver answers.
 
 The design also keeps root out of reach of both users:
 
@@ -656,8 +672,9 @@ journalctl -u agern-runner -n 100
   `kernel.unprivileged_userns_clone` 1. On Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=1` (the default) needs the
   AppArmor profiles that come with Ubuntu's Podman and crun packages.
 - *Limits*: they need cgroups v2, the default on all supported releases, and the unit's `Delegate=yes`.
-- *The firewall rule is missing*: `sudo systemctl restart agern-runner` sets it again. A firewall of yours that flushes the
-  whole ruleset (`flush ruleset` in `/etc/nftables.conf`) removes it; the runner then starts nothing.
+- *The firewall rules are missing*: `sudo systemctl restart agern-runner` sets them again. A firewall of yours that flushes the
+  whole ruleset (`flush ruleset` in `/etc/nftables.conf`) removes them; the runner then stops what runs and starts nothing.
+- *"Connection refused" from an agent or a build to a machine on your network*: private addresses are closed (section 5).
 - *An image cannot be pulled*: the registry must be in `FACTORY_SANDBOX_REGISTRIES` and reachable
   from the machine; Docker Hub limits anonymous pulls per address.
 
