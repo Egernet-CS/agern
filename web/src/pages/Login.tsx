@@ -7,6 +7,7 @@ import { RecoveryCodes } from '../components/ui/RecoveryCodes';
 import { Art, CopyButton, Logo } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useAuth } from '../lib/auth';
+import { localPath } from '../lib/localPath';
 
 type Step =
   | { k: 'password' }
@@ -30,7 +31,7 @@ const clock = (iso: string | null) =>
 export function LoginPage() {
   const { me, setMe } = useAuth();
   const [params] = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = localPath(params.get('next'));
   const nav = useNavigate();
   const providers = useAsync(() => api.providers(), []);
   const [step, setStep] = useState<Step>({ k: 'password' });

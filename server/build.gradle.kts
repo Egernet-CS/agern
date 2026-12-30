@@ -30,7 +30,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
 
-    implementation("org.postgresql:postgresql:42.7.5")
+    implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.zaxxer:HikariCP:6.3.0")
     implementation("org.flywaydb:flyway-core:11.8.2")
     implementation("org.flywaydb:flyway-database-postgresql:11.8.2")
@@ -40,7 +40,7 @@ dependencies {
     // libpam4j depends on an old JNA without arm64 (Apple silicon) binaries
     implementation("net.java.dev.jna:jna:5.17.0")
 
-    implementation("ch.qos.logback:logback-classic:1.5.18")
+    implementation("ch.qos.logback:logback-classic:1.5.38")
 
     // YAML for `.agern/sandbox.yml` (Apache-2.0; pulls in snakeyaml-engine-kmp and okio, both Apache-2.0)
     implementation("com.charleskorn.kaml:kaml:0.67.0")
@@ -49,6 +49,11 @@ dependencies {
     // (MIT-style Bouncy Castle licence) is the provider MINA SSHD uses for ed25519 keys.
     implementation("org.apache.sshd:sshd-core:2.20.1")
     implementation("org.bouncycastle:bcprov-jdk18on:1.86")
+
+    // Newer than what Ktor (Netty) and Flyway (Jackson) ask for, for their security fixes. Drop a line once the library
+    // above asks for the same or a newer version.
+    implementation(platform("io.netty:netty-bom:4.1.142.Final"))
+    implementation(platform("com.fasterxml.jackson:jackson-bom:2.18.13"))
 
     testImplementation(kotlin("test"))
     testImplementation("io.ktor:ktor-server-test-host:$ktorVersion")
