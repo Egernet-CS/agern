@@ -1247,11 +1247,11 @@ class Orchestrator(
             val after = runs.get(runId) ?: return false
             if (!proceed(after)) return false
             withContext(Dispatchers.IO) { cleanupWorktree(runId, merged) }
+            runs.closeOpenStages(runId)
             finish()
         } finally {
             ending -= runId
         }
-        runs.closeOpenStages(runId)
         return true
     }
 
@@ -2484,9 +2484,10 @@ class Orchestrator(
         null
     }
 
+    /** The stages are closed first: whoever sees the run as ended finds no stage still open. */
     private fun fail(runId: UUID, reason: String) {
-        runs.setStatus(runId, RunStatus.FAILED, reason)
         runs.closeOpenStages(runId)
+        runs.setStatus(runId, RunStatus.FAILED, reason)
         publish(runId)
     }
 
@@ -3943,8 +3944,8 @@ class Orchestrator(
         }
         cleanupWorktree(run.id, merged = false)
         runs.setFailure(run.id, null, null)
-        runs.setStatus(run.id, status, error)
         runs.closeOpenStages(run.id)
+        runs.setStatus(run.id, status, error)
         publish(run.id)
     }
 
@@ -5003,15 +5004,16 @@ class Orchestrator(
         log.info("Run {}: the merge gate found pull request {} {} on GitHub", run.id, prRef(run, pr), if (info.merged) "merged" else "closed")
         if (info.merged) {
             cleanupWorktree(run.id, merged = true)
+            runs.closeOpenStages(run.id)
             runs.setMergedOnGitHub(run.id, by)
             runs.setFailure(run.id, null, null)
             runs.setStatus(run.id, RunStatus.MERGED, clearError = true)
         } else {
             cleanupWorktree(run.id, merged = false)
+            runs.closeOpenStages(run.id)
             runs.setFailure(run.id, null, null)
             runs.setStatus(run.id, RunStatus.CANCELLED, closedOutsideText(run, pr))
         }
-        runs.closeOpenStages(run.id)
         endedOutside(runs.get(run.id) ?: run, client, pr, info.merged, by)
         return MergeStep.Done
     }

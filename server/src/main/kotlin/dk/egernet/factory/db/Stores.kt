@@ -1495,6 +1495,7 @@ class RunStore(
             it.uuid("id") to it.getString("kind")
         }
         for ((id, kind) in ids) {
+            closeOpenStages(id)
             // setStatus ends a network wait too: a waiting run is interrupted by a restart like any other.
             setStatus(
                 id, RunStatus.FAILED,
@@ -1503,7 +1504,6 @@ class RunStore(
                 else "Server restarted while the run was in progress; retry it to continue or start over.",
             )
             setFailure(id, dk.egernet.factory.FailureKind.RESTART, null)
-            closeOpenStages(id)
         }
         // An update round is not resumed after a restart: its run failed above, and its row ends with it.
         db.update(
