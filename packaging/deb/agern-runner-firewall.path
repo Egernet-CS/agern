@@ -1,0 +1,8 @@
+# Watches the host's resolvers while the runner runs: containers may ask only those (agern-runner-firewall.service).
+[Unit]
+Description=Agern runner - watches the resolvers in /etc/resolv.conf
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+PartOf=agern-runner.service
+
+[Path]
+PathChanged=/etc/resolv.conf

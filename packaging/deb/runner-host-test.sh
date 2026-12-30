@@ -6,7 +6,7 @@
 #   sudo bash packaging/deb/runner-host-test.sh build/release/agern_<version>_all.deb
 #
 # What it proves, under the packaged units: the .deb installs with everything the runner needs; 'agern agent-image build';
-# 'agern doctor' has no problem with the runner; a hostile agent gets nowhere (isolation-test.sh); chats, a run with a fix
+# 'agern doctor' has no problem with the runner; a hostile agent gets nowhere (isolation-test.sh); containers reach no private address (isolation-net.sh); chats, a run with a fix
 # round, reviewers and sandboxes work through 'agern https setup' with the server under the hardened agern.service
 # (isolation-e2e.sh, with the fake CLI and a fake GitHub); the image build's retries, their limit and the weekly rebuild; 'agern sandbox enable', prune and disable; 'agern auto-upgrade on' enables agern-upgrade.path, a
 # request file written by the agern user starts agern-upgrade.service (pointed at a local release directory, so it finds
@@ -107,6 +107,10 @@ cat "$WORK/doctor.log"
 section "a hostile agent (isolation-test.sh)"
 if timeout 600 bash "$HERE/isolation-test.sh" >"$WORK/isolation.log" 2>&1; then pass "isolation-test.sh"; else fail "isolation-test.sh"; diagnostics; fi
 cat "$WORK/isolation.log"
+
+section "what containers reach on the network (isolation-net.sh)"
+if timeout 600 bash "$HERE/isolation-net.sh" "${AGERN_SANDBOX_TEST_IMAGE:-docker.io/library/busybox:1.36.1}" >"$WORK/net.log" 2>&1; then pass "isolation-net.sh"; else fail "isolation-net.sh"; diagnostics; fi
+cat "$WORK/net.log"
 
 section "agern sandbox enable"
 if agern sandbox enable >"$WORK/enable.log" 2>&1; then pass "agern sandbox enable"; else fail "agern sandbox enable"; diagnostics; fi

@@ -193,7 +193,7 @@ jobs:
           shellcheck packaging/agern packaging/install.sh scripts/*.sh \
             packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm packaging/deb/smoke-test.sh \
             packaging/deb/runner-setup packaging/deb/runner-start packaging/deb/runner-firewall packaging/agent-image/agern-agent \
-            packaging/deb/runner-host-test.sh packaging/deb/isolation-test.sh packaging/deb/isolation-e2e.sh packaging/deb/isolation-git.sh \
+            packaging/deb/runner-host-test.sh packaging/deb/isolation-test.sh packaging/deb/isolation-e2e.sh packaging/deb/isolation-git.sh packaging/deb/isolation-net.sh \
             server/src/main/resources/sandbox/prepare-user.sh
       - name: Retries of the agent image's downloads (tests)
         run: scripts/agent-image-test.sh

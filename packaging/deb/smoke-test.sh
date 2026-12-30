@@ -156,6 +156,7 @@ check "agern.service at /usr/lib/systemd/system" test -f /usr/lib/systemd/system
 check "agern-upgrade.timer at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.timer
 check "agern-upgrade.path at /usr/lib/systemd/system" test -f /usr/lib/systemd/system/agern-upgrade.path
 for u in agern-runner.socket agern-runner.service agern-agent-image.service agern-runner-prune.service agern-runner-prune.timer \
+    agern-runner-firewall.service agern-runner-firewall.path \
     agern-agent-image-refresh.service agern-agent-image-refresh.timer; do
     check "$u at /usr/lib/systemd/system" test -f "/usr/lib/systemd/system/$u"
 done

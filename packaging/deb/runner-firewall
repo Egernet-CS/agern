@@ -1,21 +1,68 @@
 #!/bin/sh
-# ExecStartPre (as root) of agern-runner.service; installed as /usr/lib/agern/runner-firewall.
+# ExecStartPre (as root) of agern-runner.service, and run again by agern-runner-firewall.path when the host's resolvers
+# change; installed as /usr/lib/agern/runner-firewall.
 #
-# The traffic of a rootless container leaves the host as traffic of the user agern-runner. This rule refuses that user
-# every connection to an address of this host (loopback, LAN, any other), so an agent reaches the server only through
-# the MCP socket in its container, and no other service here at all. DNS stays allowed: the host's resolver may be local.
-# It does not limit where else on the network an agent can connect.
+# The traffic of a rootless container leaves the host as traffic of the user agern-runner (or of one of its subordinate
+# ids). These rules let that user reach the public internet and nothing else: no address of this host, so an agent
+# reaches the server only through the MCP socket in its container, and no private or special address, so no machine
+# on the networks around the host, whatever name led there. The rules look at the address a packet goes to, on the host,
+# where no container can change them. Exceptions:
+#   - port 53 of the resolvers in /etc/resolv.conf;
+#   - AGERN_RUNNER_ALLOW in /etc/agern/runner.env: ADDRESS[/PREFIX]:PORT (TCP), [IPV6[/PREFIX]]:PORT, separated by
+#     spaces. An address of this host stays closed even then.
+# What containers of one run say to each other stays in a network namespace of that user's and never gets here.
+# "print" as the argument shows the rules instead of setting them.
 set -eu
 uid=$(id -u agern-runner)
-nft -f - <<EOF
-table inet agern_runner
+who=$uid
+range=$(awk -F: -v n=agern-runner -v u="$uid" '($1 == n || $1 == u) && $2 > 0 && $3 > 0 { print $2 "-" ($2 + $3 - 1); exit }' /etc/subuid 2>/dev/null || true)
+[ -z "$range" ] || who="{ $uid, $range }"
+nl='
+'
+family() { case $1 in *:*) echo ip6 ;; *) echo ip ;; esac; }
+
+dns=
+# shellcheck disable=SC2013 # addresses have no spaces
+for a in $(awk '$1 == "nameserver" { sub(/%.*/, "", $2); print $2 }' "${AGERN_RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null | sort -u); do
+    case $a in *[!0-9a-fA-F:.]*) echo "runner-firewall: the resolver '$a' is not an address; left out" >&2; continue ;; esac
+    dns="$dns        $(family "$a") daddr $a meta l4proto { tcp, udp } th dport 53 accept$nl"
+done
+
+allow=
+set -f
+for e in ${AGERN_RUNNER_ALLOW:-}; do
+    port=${e##*:} a=${e%:*}
+    case $a in "["*"]") a=${a#"["} a=${a%"]"} ;; *:*) a=! ;; esac
+    case $a in '' | *[!0-9a-fA-F:./]*) a=! ;; esac
+    case $port in '' | *[!0-9]* | ??????*) a=! ;; esac
+    [ "$a" != ! ] || { echo "runner-firewall: AGERN_RUNNER_ALLOW: '$e' is not ADDRESS[/PREFIX]:PORT or [IPV6[/PREFIX]]:PORT; nothing was changed" >&2; exit 1; }
+    allow="$allow        $(family "$a") daddr $a tcp dport $port accept comment \"allowed: $e\"$nl"
+done
+set +f
+
+rules="table inet agern_runner
 delete table inet agern_runner
 table inet agern_runner {
+    set special4 {
+        type ipv4_addr; flags interval
+        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24,
+            192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 }
+    }
+    # Of IPv6 only 2000::/3 is public: outside are loopback, ULA, link-local, multicast and IPv4 in mapped and NAT64 form.
+    # Inside, these embed IPv4 addresses (Teredo, 6to4) or are set aside for protocols and documentation.
+    set special6 {
+        type ipv6_addr; flags interval
+        elements = { 2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20 }
+    }
     chain output {
         type filter hook output priority filter; policy accept;
-        meta skuid $uid fib daddr type local udp dport 53 accept
-        meta skuid $uid fib daddr type local tcp dport 53 accept
-        meta skuid $uid fib daddr type local reject
+        meta skuid $who jump runner
     }
-}
-EOF
+    chain runner {
+$dns        fib daddr type != unicast reject
+$allow        ip daddr @special4 reject
+        ip6 daddr != 2000::/3 reject
+        ip6 daddr @special6 reject
+    }
+}"
+if [ "${1:-}" = print ]; then printf '%s\n' "$rules"; else printf '%s\n' "$rules" | nft -f -; fi

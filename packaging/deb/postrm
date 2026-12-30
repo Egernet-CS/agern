@@ -23,7 +23,7 @@ reload() {
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl reset-failed agern.service agern-upgrade.service agern-upgrade.path agern-runner.service agern-runner.socket \
-            agern-runner-prune.service agern-agent-image.service agern-agent-image-refresh.service >/dev/null 2>&1 || true
+            agern-runner-prune.service agern-runner-firewall.service agern-runner-firewall.path agern-agent-image.service agern-agent-image-refresh.service >/dev/null 2>&1 || true
     fi
 }
 

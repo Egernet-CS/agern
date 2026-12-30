@@ -1642,6 +1642,7 @@ RUNNER_USER=agern-runner
 RUNNER_HOME=/var/lib/agern-runner
 RUNNER_SOCKET_UNIT=agern-runner.socket
 RUNNER_UNIT=agern-runner.service
+RUNNER_ENV_FILE=/etc/agern/runner.env
 RUNNER_PRUNE_TIMER=agern-runner-prune.timer
 AGENT_IMAGE_DIR="${SHARE_DIR:-/usr/share/agern}/agent-image"
 # Debian 12's crun (1.8) cannot start a container of another id range below the runner's closed directory.
@@ -2110,6 +2111,19 @@ cmd_sandbox() {
     esac
 }
 
+# doctor: what containers can reach on the network, as the kernel has it (packaging/deb/runner-firewall).
+doctor_firewall() {
+    local rules live want
+    if ! rules=$(nft list table inet agern_runner 2>/dev/null); then
+        meh "the firewall rules for containers are not set; the runner sets them when it starts, and starts no agent without them"; return 0
+    fi
+    live=$(printf '%s\n' "$rules" | sed -n 's/.*comment "allowed: \(.*\)".*/\1/p' | tr '\n' ' ' | sed 's/ $//')
+    want=$(sed -n 's/^AGERN_RUNNER_ALLOW=//p' "$RUNNER_ENV_FILE" 2>/dev/null | tail -n 1 | tr -d "\"'" | xargs)
+    if [ -z "$live" ]; then ok "containers reach the public internet only: neither this host nor a private address"
+    else meh "containers reach the public internet and, by AGERN_RUNNER_ALLOW in $RUNNER_ENV_FILE: $live"; fi
+    [ "$live" = "$want" ] || meh "AGERN_RUNNER_ALLOW in $RUNNER_ENV_FILE is now '$want': sudo systemctl restart $RUNNER_UNIT"
+}
+
 # doctor: the runner (deb installs).
 doctor_runner() {
     say "agents and sandboxes (containers of $RUNNER_USER)"
@@ -2147,6 +2161,7 @@ doctor_runner() {
         say "          $(agent_image_retry)the whole output: $IMAGE_LOG; to build it now: sudo agern agent-image build"
     fi
     systemctl is-enabled --quiet "$IMAGE_TIMER" 2>/dev/null && ok "the image is built again every week ($IMAGE_TIMER)" || meh "$IMAGE_TIMER is off: the agent image gets no security updates by itself (sudo systemctl enable --now $IMAGE_TIMER)"
+    doctor_firewall
     if [ -n "$cur" ]; then
         if runner_check; then :; else DOCTOR_FAILS=$((DOCTOR_FAILS + 1)); runner_hints; fi
     fi

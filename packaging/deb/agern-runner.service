@@ -18,7 +18,7 @@ Description=Agern runner - agents and sandboxes in containers
 Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 Requires=agern-runner.socket
 After=agern-runner.socket network-online.target nftables.service
-Wants=network-online.target
+Wants=network-online.target agern-runner-firewall.path
 
 [Service]
 Type=exec
@@ -48,7 +48,7 @@ InaccessiblePaths=-/etc/agern -/var/lib/agern -/var/cache/agern -/run/postgresql
 ProtectHome=true
 PrivateTmp=true
 # '+': as root. Podman 4.3 needs /var/lib/cni to exist. runner-firewall keeps this user's processes, and
-# so the containers, from every port of this host; without that rule the runner does not start.
+# so the containers, from this host and every private address; without those rules the runner does not start.
 ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /var/lib/cni
 ExecStartPre=+/usr/lib/agern/runner-firewall
 ExecStart=/usr/lib/agern/runner-start
