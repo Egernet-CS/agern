@@ -25,6 +25,15 @@ class GitHubException(
     val status: Int, message: String, val requestId: String? = null, val details: List<String> = emptyList(),
 ) : RuntimeException(message)
 
+/**
+ * Whether GitHub refused to read rules because the plan of a private repository has none ("Upgrade to GitHub Pro or make
+ * this repository public to enable this feature."): GitHub enforces no rules there. Any other 403 is a real refusal.
+ */
+internal fun rulesNotInPlan(e: GitHubException): Boolean =
+    e.status == 403 && PLAN_WITHOUT_RULES.containsMatchIn(e.message ?: "")
+
+private val PLAN_WITHOUT_RULES = Regex("""Upgrade to GitHub \w+ or make this repository public to enable this feature""")
+
 /** The texts of the `errors` array of a GitHub error body (see [GitHubException.details]); empty when there is none. */
 fun githubErrorDetails(body: String?): List<String> = runCatching {
     val errors = (AppJson.parseToJsonElement(body ?: return emptyList()) as? JsonObject)?.get("errors")
@@ -641,7 +650,8 @@ interface GitHubClient {
     fun rememberCheckRunsRefused(org: String, repo: String) {}
     /**
      * The rules that apply to [branch] (`GET /repos/{o}/{r}/rules/branches/{branch}`); [GhBranchRules.NONE] when there
-     * are none (404 included). Other refusals surface as [GitHubException].
+     * are none (404 included, and a private repository whose plan has no rules, [rulesNotInPlan]). Other refusals surface
+     * as [GitHubException].
      */
     fun branchRules(org: String, repo: String, branch: String): GhBranchRules = GhBranchRules.NONE
     /**
@@ -1311,7 +1321,7 @@ class HttpGitHub(
         override fun branchRules(org: String, repo: String, branch: String): GhBranchRules = try {
             GhBranchRules.parse(paged("/repos/${enc(org)}/${enc(repo)}/rules/branches/${encBranch(branch)}?per_page=100", JsonObject.serializer()))
         } catch (e: GitHubException) {
-            if (e.status == 404) GhBranchRules.NONE else throw e
+            if (e.status == 404 || rulesNotInPlan(e)) GhBranchRules.NONE else throw e
         }
 
         override fun approvingReviews(org: String, repo: String, number: Int): Int {

@@ -152,6 +152,10 @@ class BranchRulesTest {
                 path == "/repos/acme/app/rules/branches/main" ->
                     200 to """[{"type":"required_status_checks","ruleset_id":7,"parameters":{"strict_required_status_checks_policy":false,"required_status_checks":[{"context":"Server"},{"context":"Packaging"}]}},{"type":"pull_request","parameters":{"required_approving_review_count":1}}]"""
                 path == "/repos/acme/app/rules/branches/release/1.0" -> 404 to """{"message":"Not Found"}"""
+                path == "/repos/acme/free/rules/branches/main" ->
+                    403 to """{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}"""
+                path == "/repos/acme/closed/rules/branches/main" ->
+                    403 to """{"message":"Resource not accessible by personal access token","status":"403"}"""
                 path == "/repos/acme/app/pulls/5/reviews" ->
                     200 to """[{"user":{"login":"ann"},"state":"APPROVED"},{"user":{"login":"bob"},"state":"COMMENTED"}]"""
                 path == "/repos/acme/app/pulls/5/merge" ->
@@ -176,6 +180,12 @@ class BranchRulesTest {
         assertNull(rules.allowedMergeMethods)
         assertEquals(GhBranchRules.NONE, client.branchRules("acme", "app", "release/1.0"))
         assertEquals(1, client.approvingReviews("acme", "app", 5))
+    }
+
+    @Test
+    fun `a private repository on a plan without rules has none, and any other 403 is a refusal`() {
+        assertEquals(GhBranchRules.NONE, client.branchRules("acme", "free", "main"))
+        assertEquals(403, assertFailsWith<GitHubException> { client.branchRules("acme", "closed", "main") }.status)
     }
 
     @Test
