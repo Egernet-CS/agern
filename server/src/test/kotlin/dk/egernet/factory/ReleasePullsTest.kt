@@ -108,7 +108,7 @@ class ReleasePullsTest {
         }
     }
 
-    private fun comments(n: Int) = gh.repos.getValue("demo-app").comments[n].orEmpty().mapNotNull { it.body }
+    private fun comments(n: Int) = gh.repos.getValue("demo-app").comments[n].orEmpty().toList().mapNotNull { it.body }
 
     // ------------------------------------------------------------ listing and refresh
 
