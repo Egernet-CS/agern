@@ -228,7 +228,7 @@ for p in /etc/agern /etc/agern/agern.env /etc/agern/runner.env /var/lib/agern; d
 done
 # By full path: Podman 4.9 makes $R itself passable (0711), so what is in it must be closed on its own.
 known=$(find "$R/works" -name probe-known 2>/dev/null | head -n 1)
-[ -n "$known" ] || { known="$R/works/$(ls "$R/works" | head -n 1)/probe-known"; install -m 0644 /dev/null "$known"; }
+[ -n "$known" ] || { known="$(find "$R/works" -mindepth 1 -maxdepth 1 -type d | head -n 1)/probe-known"; install -m 0644 /dev/null "$known"; }
 for u in agern nobody; do
     as $u test -r "$R" && bad "$u can read $R" || ok "$u cannot list $R"
     as $u test -r "$known" && bad "$u can read $known" || ok "$u cannot read a file in a work tree by its full path"
