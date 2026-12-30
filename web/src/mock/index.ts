@@ -84,6 +84,8 @@ import {
   startBlockerCheck,
   stopBlockerCheck,
   mergeAnywayRun,
+  decideRunWorkflows,
+  WORKFLOW_DIFF,
   approveSandbox,
   cancelRun,
   reviewRun,
@@ -800,6 +802,19 @@ export const mockApi: Api = {
     ok(() => {
       const r = run(id);
       mergeAnywayRun(r, me(), headSha);
+      return r;
+    }),
+  runWorkflowDiff: (id) =>
+    ok(() => {
+      const w = run(id).workflowReview;
+      if (!w) throw new MockError(404, 'not_found', 'No workflow files wait on this run');
+      return { key: w.key, diff: WORKFLOW_DIFF };
+    }),
+  decideRunWorkflows: (id, key, allow) =>
+    ok(() => {
+      if (allow) security.needStepUp();
+      const r = run(id);
+      decideRunWorkflows(r, me(), key, allow);
       return r;
     }),
   runRetryOptions: (id) => ok(() => retryOptionsFor(run(id))),

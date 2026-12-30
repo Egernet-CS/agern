@@ -187,6 +187,18 @@ export const PROJECT_ICON_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'ima
 
 export type IssueKind = 'feature' | 'bug' | 'task';
 
+/** Workflow files of a run's branch that wait for its owner (docs/ARCHITECTURE.md §6 "Workflow files"). */
+export type RunWorkflowReview = {
+  /** Names exactly this set of files and contents; sent with the decision. */
+  key: string;
+  base: string;
+  headSha: string;
+  /** Untrusted paths. `outdated`: the branch did not change it, but the base branch has another version now. */
+  files: { path: string; change: 'changed' | 'deleted' | 'outdated' }[];
+  /** False when the difference is too large to be shown; it cannot be allowed then. */
+  showable: boolean;
+};
+
 /** A pull request's commit and base branch as an approval covers them (docs/ARCHITECTURE.md §6 "What an approval covers"). */
 export type RunMergeTarget = {
   headSha: string;
@@ -814,6 +826,8 @@ export type RunStatus =
   | 'changes_requested';
 
 export type Run = {
+  /** Workflow files the owner must allow before Agern pushes the branch; null when none wait. */
+  workflowReview?: RunWorkflowReview | null;
   /** What approving the run would merge; null while it does not wait or that is not known. */
   mergeTarget?: RunMergeTarget | null;
   id: string;
@@ -1107,7 +1121,9 @@ export type FailureKind =
   | 'time_limit' | 'usage_limit' | 'restart' | 'api_unreachable' | 'credentials' | 'blocked' | 'step' | 'other'
   | 'submodule_commit_missing' | 'checks' | 'migration_conflict' | 'merge_conflict'
   /** The builder committed a project file (they are never committed or sent to GitHub). */
-  | 'project_file_committed';
+  | 'project_file_committed'
+  /** Nothing was pushed: the owner must allow the branch's workflow files first (`workflowReview`). */
+  | 'workflows_unapproved';
 export type FailedStep = 'push' | 'pull_request' | 'merge';
 
 /**

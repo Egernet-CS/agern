@@ -88,7 +88,8 @@ tests `FACTORY_2FA=off` is accepted when `dev` is the only provider.
     builder pick up the owner's messages after their current tool call, or as a further turn when they
     were finishing. `fake:screenshots` makes the ux and ui-design reviewers attach a screenshot;
     `fake:ui-change` makes the builder also commit `web/src/FakeBanner.tsx`, so without screenshots the
-    run shows the warning "UI change reviewed without screenshots"; `fake:pair` makes the ux reviewer attach a
+    run shows the warning "UI change reviewed without screenshots"; `fake:workflow` makes it also commit
+    `.github/workflows/fake.yml`, so the run waits for its owner before the push; `fake:pair` makes the ux reviewer attach a
     before/after pair (`fake-pair`; only the after in later rounds) and the spec-writer add a "Reproduce in the UI"
     section; `fake:norepro` makes the ux reviewer report that it could not reproduce the state.
 

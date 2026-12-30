@@ -2087,6 +2087,7 @@ export function approveRun(r: Run, by: User, closeIssue?: boolean) {
     throw new MockError(409, 'pull_request_merged', `Pull request #${r.prNumber} was already merged on GitHub${r.mergedBy ? ` by @${r.mergedBy}` : ''}; run ${r.id} is merged and nothing was merged again.`);
   }
   if (r.status !== 'needs_human') throw new MockError(409, 'conflict', 'Run is not waiting for a human.');
+  if (r.workflowReview) throw new MockError(409, 'workflow_review_pending', 'Decide about the workflow files of this run first.');
   if (closeIssue !== undefined) {
     if (!closeIssue && r.kind === 'review') throw new MockError(409, 'partial_not_supported', 'A review run belongs to no issue; partial delivery does not apply.');
     if (!closeIssue && (r.releaseId || r.kind === 'sync'))
@@ -2101,6 +2102,44 @@ export function approveRun(r: Run, by: User, closeIssue?: boolean) {
   if (adv) setStatus(adv, 'done', iso(Date.now()));
   r.error = null;
   setRunStatus(r, 'merged', iso(Date.now()));
+}
+
+/** The difference of the seeded run's workflow files; one line has a hidden character. */
+export const WORKFLOW_DIFF = `diff --git a/.github/workflows/nightly.yml b/.github/workflows/nightly.yml
+--- a/.github/workflows/nightly.yml
++++ b/.github/workflows/nightly.yml
+@@ -1,3 +1,3 @@
+ name: Nightly
+-on: workflow_dispatch
++on: push
+ jobs:
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -2,3 +2,4 @@
+ on:
++  pull_request:
+   push:
+-    branches: [main]
++    branches: [main, 'release/**'] # all\u200b
+`;
+
+/** The owner allows or rejects a run's workflow files (docs/ARCHITECTURE.md §6 "Workflow files"). */
+export function decideRunWorkflows(r: Run, by: User, key: string, allow: boolean) {
+  if (r.owner.username !== by.username) throw new MockError(403, 'forbidden', 'Only the owner of this run can decide about its workflow files');
+  if (r.status !== 'needs_human' || !r.workflowReview) throw new MockError(409, 'run_not_waiting', 'No workflow files wait on this run');
+  if (r.workflowReview.key !== key) throw new MockError(409, 'workflow_review_changed', 'The workflow files changed since you looked. Look at them again.');
+  r.workflowReview = null;
+  r.failureKind = null;
+  if (allow) {
+    r.error = null;
+    r.prNumber = 183;
+    r.prUrl = `https://github.com/${ORG}/${r.repo}/pull/183`;
+    setRunStatus(r, 'merged', iso(Date.now()));
+    return;
+  }
+  r.error = `@${by.username} did not allow the branch's workflow files. Nothing was pushed.`;
+  setRunStatus(r, 'failed', iso(Date.now()));
 }
 
 /** "Merge anyway" (docs/ARCHITECTURE.md §6 "Checks before a merge"): owner only, bound to the checks' head commit. */
@@ -3452,6 +3491,8 @@ function seed() {
     issue('web-shop', 80, 'feature', 'Print-friendly order confirmation', 'alice', 1),
     issue('web-shop', 81, 'bug', 'Discount code field ignores lower case', 'alice', 2),
     issue('web-shop', 82, 'task', 'Lazy-load the product gallery', 'alice', 2),
+    // Its run waits for its workflow files to be allowed.
+    issue('web-shop', 83, 'task', 'Run the unit tests on pull requests', 'alice', 1),
     // Its run needs a human: checks failed, one named with parentheses (the reason escapes them as Markdown).
     issue('web-shop', 76, 'bug', 'Invoice PDF cuts off long product names', 'carl', 2),
   ];
@@ -3747,6 +3788,22 @@ function seed() {
       watchUntil: iso(watch82),
     },
     checkReruns: [],
+  });
+  // Workflow files that wait for the owner before the first push (docs/ARCHITECTURE.md §6 "Workflow files").
+  const workflowRun = startRun('web-shop', 83, alice, null, { changes: {}, liveFrom: never }, Date.now() - 65 * 60_000);
+  keepActive(workflowRun, {
+    status: 'needs_human',
+    prNumber: null,
+    prUrl: null,
+    mergeTarget: null,
+    failureKind: 'workflows_unapproved',
+    error:
+      "Not pushed: GitHub runs the workflows of a commit as soon as it is pushed, so the run's owner must allow them first. " +
+      'The branch changes `.github/workflows/test.yml`. The branch did not change `.github/workflows/nightly.yml`, but the version in it is not the current one of `main`.',
+    workflowReview: {
+      key: '4b1f'.repeat(16), base: 'main', headSha: '7c2e9a41d05b8f3e6a1c4d7b0e9f2a5c8d1b4e70', showable: true,
+      files: [{ path: '.github/workflows/nightly.yml', change: 'outdated' }, { path: '.github/workflows/test.yml', change: 'changed' }],
+    },
   });
   // Approved, but checks failed: the reason is built like the server's (check names escaped as Markdown text, as links).
   const checksRun = startRun('web-shop', 76, alice, null, { changes: {}, liveFrom: never }, Date.now() - 35 * 60_000);

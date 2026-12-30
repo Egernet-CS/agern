@@ -394,6 +394,13 @@ export interface Api {
    * merge"). 409 `run_not_overridable` / `checks_changed` / `review_required` / `review_in_progress` / `agent_busy`.
    */
   mergeAnywayRun(id: string, headSha: string): Promise<Run>;
+  /** What the waiting workflow files change against the base branch; `diff` null = too large. 404 when none wait. */
+  runWorkflowDiff(id: string): Promise<{ key: string; diff: string | null }>;
+  /**
+   * Owner only: allows exactly the files `key` names, so Agern pushes and the run goes on, or rejects them, which ends the
+   * run. 409 `workflow_review_changed` / `workflow_diff_too_large` / `run_not_waiting` / `agent_busy`.
+   */
+  decideRunWorkflows(id: string, key: string, allow: boolean): Promise<Run>;
   cancelRun(id: string): Promise<Run>;
   /** "Retry now" for a run waiting for the network. Owner or admin (403); 409 `run_not_waiting_for_network`. */
   retryRunNow(id: string): Promise<Run>;

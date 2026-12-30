@@ -127,6 +127,8 @@ Behaviour
     - "fake:review-sandbox" makes the ux and ui-design reviewers, before answering, call factory_sandbox_info and
         factory_sandbox_exec (command "echo reviewed in the sandbox && ls") in the run's read-only review sandbox and
         append "Review sandbox exec: <answer>" (or the tool's error text) to their summary; other roles ignore it
+    - "fake:workflow" makes the builder also write and commit .github/workflows/fake.yml (with a hidden character), so the run
+      waits for its owner before the push.
     - "fake:ui-change" makes the builder also write and commit web/src/FakeBanner.tsx, so the run's diff touches a UI
         file (without "fake:screenshots" Agern then warns "UI change reviewed without screenshots")
     - "fake:image" (optionally "fake:image=<n>") in a chat message calls the MCP tool factory_generate_image with the
@@ -1057,6 +1059,11 @@ def run_stage(prompt, checkpoint=lambda: None, received=()):
                 with open(os.path.join(d, "web", "src", "FakeBanner.tsx"), "a") as f:
                     f.write("export const FakeBanner = () => <p>fake build at %s</p>;\n" % time.strftime("%Y-%m-%dT%H:%M:%S"))
                 subprocess.run(["git", "add", os.path.join("web", "src", "FakeBanner.tsx")], check=False, cwd=d)
+            if "fake:workflow" in prompt:
+                os.makedirs(os.path.join(d, ".github", "workflows"), exist_ok=True)
+                with open(os.path.join(d, ".github", "workflows", "fake.yml"), "w") as f:
+                    f.write("name: Fake\non: push # all\u200b\njobs: {}\n")
+                subprocess.run(["git", "add", os.path.join(".github", "workflows", "fake.yml")], check=False, cwd=d)
             if os.path.isfile(os.path.join(d, "assets", "fake-icon.png")):
                 subprocess.run(["git", "add", os.path.join("assets", "fake-icon.png")], check=False, cwd=d)
             subprocess.run(["git", "commit", "-q", "-m", "Fake build commit"], check=False, cwd=d)

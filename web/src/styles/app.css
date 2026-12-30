@@ -4997,6 +4997,16 @@ html.app-locked #root {
   padding-left: 18px;
   overflow-wrap: anywhere;
 }
+.workflow-review h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.workflow-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .confirmation-code--result {
   max-height: 320px;
   overflow: auto;
