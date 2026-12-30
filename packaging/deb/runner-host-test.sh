@@ -80,7 +80,8 @@ check "agern-runner.socket enabled and listening" bash -c 'systemctl is-enabled 
 eq "socket owner and mode" "agern:agern 600" "$(stat -c '%U:%G %a' /run/agern-runner/runner.sock)"
 
 section "agent image"
-systemctl stop agern-agent-image.service || true # started by the install; here in the foreground, for its output
+eq "the install started the build in the background" activating "$(systemctl show -p ActiveState --value agern-agent-image.service)"
+systemctl stop agern-agent-image.service || true # here in the foreground, for its output
 if timeout 1800 agern agent-image build >"$WORK/image.log" 2>&1; then pass "agern agent-image build"; else
     fail "agern agent-image build"; tail -n 60 "$WORK/image.log"; diagnostics; finish " (stopped: no agent image)"; exit 1
 fi

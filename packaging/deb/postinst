@@ -145,7 +145,11 @@ case "$1" in
                     [ -z "$2" ] || invoke stop agern.service >/dev/null 2>&1 || true
                     invoke restart agern-runner.service || say "warning: agern-runner.service did not restart (journalctl -u agern-runner)"
                 fi
-                invoke --no-block start agern-agent-image.service >/dev/null 2>&1 || systemctl start --no-block agern-agent-image.service >/dev/null 2>&1 || true
+                # restart: a build that was running ended with the runner above. Not through deb-systemd-invoke, which skips
+                # units without [Install]; policy-rc.d is asked here instead.
+                if [ ! -x /usr/sbin/policy-rc.d ] || /usr/sbin/policy-rc.d agern-agent-image restart >/dev/null 2>&1; then
+                    systemctl restart --no-block agern-agent-image.service || say "warning: the agent image is not being built (sudo agern agent-image build)"
+                fi
             fi
             # Automatic upgrades on: the server may ask for an upgrade between the issues of a release
             # through agern-upgrade.path (new in 0.1.2), so hosts that turned them on earlier get it too.
