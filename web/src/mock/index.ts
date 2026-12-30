@@ -150,6 +150,7 @@ function finish(u: User) {
   db.loggedIn = true;
   db.me = u;
   security.signedIn(u.username);
+  security.registerDevice(u.username);
 }
 function recoveryCodes() {
   const a = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -478,6 +479,13 @@ export const mockApi: Api = {
       secondFactor(me(), code, true);
       security.steppedUp(me().username);
     }),
+  registerDevice: (code) =>
+    ok(() => {
+      secondFactor(me(), code, true);
+      security.registerDevice(me().username);
+    }),
+  knownDevices: () => ok(() => (me(), security.knownDevices())),
+  removeDevice: (id) => ok(() => security.removeDevice(me().username, id)),
   webSessions: () => ok(() => (me(), security.sessions())),
   endWebSession: (id) =>
     ok(() => {
@@ -485,6 +493,7 @@ export const mockApi: Api = {
     }),
   endAllWebSessions: () =>
     ok(() => {
+      security.forgetDevices();
       db.loggedIn = false;
     }),
   replaceTwoFactor: () =>
@@ -756,6 +765,7 @@ export const mockApi: Api = {
   createMemberLabels: (repo) => ok(() => (project(repo), { created: [], missing: [] })),
   startRun: (repo, n) =>
     ok(() => {
+      security.needKnownDevice();
       project(repo);
       needClaude();
       const r = startRun(repo, n, me());
@@ -846,6 +856,7 @@ export const mockApi: Api = {
     ok(() => (project(repo), [...db.sessions.values()].filter((s) => s.repo === repo && (!kind || s.kind === kind)).sort(byNewest))),
   createChat: (repo) =>
     ok(() => {
+      security.needKnownDevice();
       project(repo);
       needClaude();
       return createChat(repo, me());
@@ -856,6 +867,7 @@ export const mockApi: Api = {
   events: (id, after = 0, limit = 1000) => ok(() => (db.events.get(session(id).id) ?? []).filter((e) => e.seq > after).slice(0, limit)),
   sendInput: (id, text, attachmentIds = []) =>
     ok(() => {
+      security.needKnownDevice();
       const s = session(id);
       if (s.owner.username !== me().username) throw new MockError(403, 'forbidden', 'Only the owner can send input.');
       if (s.kind !== 'chat') {

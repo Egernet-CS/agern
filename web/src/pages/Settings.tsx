@@ -649,6 +649,7 @@ function SecuritySection() {
       </div>
       {err && !open && !fresh && <p className="form-error" role="alert">{err}</p>}
       <WebSessions />
+      <KnownComputers />
       <Dialog open={!!fresh} onClose={close} title={codes ? 'Your new recovery codes' : 'Set up your new authenticator'}>
         {fresh && !codes && (
           <form className="form" onSubmit={(e) => (e.preventDefault(), code.length === 6 && void confirmNew(code))}>
@@ -753,8 +754,61 @@ function WebSessions() {
       {err && <p className="form-error" role="alert">{err}</p>}
       <div className="row">
         <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void end(() => api.endAllWebSessions(), true)}>Sign out everywhere</button>
-        <span className="muted small">This browser too. Personal MCP tokens keep working; revoke them above.</span>
+        <span className="muted small">This browser too, and every known computer is forgotten. Personal MCP tokens keep working; revoke them above.</span>
       </div>
+    </>
+  );
+}
+
+/** Which computers may change something in the caller's name (docs/ARCHITECTURE.md §4 "Known computers"). */
+function KnownComputers() {
+  const q = useAsync(() => api.knownDevices(), []);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const remove = async (id: string) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.removeDevice(id);
+      q.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3 className="sd-h">Known computers</h3>
+      <p className="muted small">Only these browsers can start, write or change anything as you. Any other one is asked for a code from your authenticator app first, even when it is signed in.</p>
+      {q.loading && !q.data && <Loading />}
+      {q.error && <ErrorBox error={q.error} retry={q.reload} />}
+      {q.data?.length === 0 && <p className="muted">None. The next change asks for a code.</p>}
+      {!!q.data?.length && (
+        <div className="table-wrap">
+          <table className="table web-sessions-table" aria-label="Known computers">
+            <thead>
+              <tr><th scope="col">browser</th><th scope="col">address</th><th scope="col">first used</th><th scope="col">last used</th><th scope="col"><span className="sr-only">actions</span></th></tr>
+            </thead>
+            <tbody>
+              {q.data.map((d) => (
+                <tr key={d.id}>
+                  <td data-label="browser" title={d.userAgent ?? undefined}>{browserName(d.userAgent)} {d.current && <span className="tag">this one</span>}</td>
+                  <td data-label="address"><code>{d.remote ?? 'unknown'}</code></td>
+                  <td data-label="first used" title={dateTime(d.createdAt)}>{timeAgo(d.createdAt)}</td>
+                  <td data-label="last used" title={`${dateTime(d.lastUsedAt)}; forgotten ${dateTime(d.expiresAt)}`}>{timeAgo(d.lastUsedAt)}</td>
+                  <td>
+                    <button type="button" className="btn btn--sm btn--ghost" disabled={busy} onClick={() => void remove(d.id)} aria-label={`Forget ${browserName(d.userAgent)}, ${d.remote ?? 'unknown address'}`}>
+                      Forget
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {err && <p className="form-error" role="alert">{err}</p>}
     </>
   );
 }

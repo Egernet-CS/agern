@@ -1,11 +1,17 @@
 import { ApiError, type Api, type Channel, type ChannelHandlers } from './api';
 import { recentlyActive } from '../lib/activity';
+import { deviceKeyId, proven, publicKey } from '../lib/device';
 import type { FactoryEvent, FeedFrame } from './types';
 
-/** Real backend client. Cookie auth; every mutating request carries the CSRF header. */
+/** Real backend client. Cookie auth; every mutating request carries the CSRF header and a proof of this computer. */
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
+  return proven(method, path, text, (proof) => send<T>(method, path, text, proof));
+}
+
+async function send<T>(method: string, path: string, body: string | undefined, proof: Record<string, string>): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json', ...proof };
   if (method !== 'GET') headers['X-Factory-Request'] = '1';
   // Polling of a page nobody uses must not keep the session alive.
   if (!recentlyActive()) headers['X-Agern-Background'] = '1';
@@ -16,7 +22,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       method,
       headers,
       credentials: 'include',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body,
     });
   } catch {
     throw new ApiError(0, 'network', 'The factory server could not be reached.');
@@ -41,16 +47,17 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 const enc = encodeURIComponent;
 
 /** Raw-body upload with progress (fetch cannot report upload progress). [body]: a file or a slice of one. */
-function upload<T>(
-  path: string,
-  body: Blob,
-  opts?: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal; method?: 'POST' | 'PUT' },
-): Promise<T> {
+type UploadOptions = { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal; method?: 'POST' | 'PUT' };
+const upload = <T>(path: string, body: Blob, opts?: UploadOptions): Promise<T> =>
+  proven(opts?.method ?? 'POST', path, body, (proof) => sendUpload<T>(path, body, proof, opts));
+
+function sendUpload<T>(path: string, body: Blob, proof: Record<string, string>, opts?: UploadOptions): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(opts?.method ?? 'POST', path);
     xhr.withCredentials = true;
     xhr.setRequestHeader('X-Factory-Request', '1');
+    for (const [name, value] of Object.entries(proof)) xhr.setRequestHeader(name, value);
     xhr.setRequestHeader('Accept', 'application/json');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (e) => opts?.onProgress?.(e.loaded, e.lengthComputable ? e.total : body.size);
@@ -114,8 +121,8 @@ export const httpApi: Api = {
   githubStatus: (opts) => get('/api/github/status' + (opts?.brief ? '?brief=1' : '')),
   providers: () => get('/api/auth/providers'),
   login: (username, password) => post('/api/auth/login', { username, password }),
-  totp: (code) => post('/api/auth/totp', { code }),
-  totpEnroll: (code) => post('/api/auth/totp/enroll', { code }),
+  totp: async (code) => post('/api/auth/totp', { code, deviceKey: await publicKey() }),
+  totpEnroll: async (code) => post('/api/auth/totp/enroll', { code, deviceKey: await publicKey() }),
   regenerateRecoveryCodes: (code) => post('/api/me/recovery-codes', { code }),
   resetTwoFactor: (id) => post(`/api/admin/users/${enc(id)}/reset-2fa`),
   mcpTokens: () => get('/api/me/mcp-tokens'),
@@ -125,6 +132,13 @@ export const httpApi: Api = {
   adminRevokeMcpToken: (id) => del(`/api/admin/mcp-tokens/${enc(id)}`),
   logout: () => post('/api/auth/logout'),
   stepUp: (code) => post('/api/auth/step-up', { code }),
+  registerDevice: async (code) => {
+    const deviceKey = await publicKey();
+    if (!deviceKey) throw new ApiError(0, 'no_device_key', 'This browser cannot make a key for this computer. Use another browser.');
+    await post('/api/auth/device', { code, deviceKey });
+  },
+  knownDevices: async () => get(`/api/me/devices?key=${await deviceKeyId()}`),
+  removeDevice: (id) => del(`/api/me/devices/${enc(id)}`),
   webSessions: () => get('/api/me/sessions'),
   endWebSession: (id) => del(`/api/me/sessions/${enc(id)}`),
   endAllWebSessions: () => del('/api/me/sessions'),

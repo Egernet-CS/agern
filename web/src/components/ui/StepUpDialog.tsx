@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api';
-import { onStepUp } from '../../lib/stepUp';
+import { onStepUp, type AskReason } from '../../lib/stepUp';
 import { CodeInput } from './CodeInput';
 import { Dialog } from './ui';
 
-/** Asks for the second factor when a request needs a fresh one (lib/stepUp.ts). Rendered once, above every page. */
+/** Asks for the second factor when a request needs a fresh one, or comes from an unknown computer (lib/stepUp.ts). Rendered once, above every page. */
 export function StepUpDialog() {
   const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState<AskReason>('step_up_required');
   const [recovery, setRecovery] = useState(false);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -15,9 +16,10 @@ export function StepUpDialog() {
 
   useEffect(() => {
     onStepUp(
-      () =>
+      (why) =>
         new Promise<boolean>((resolve) => {
           answer.current = resolve;
+          setReason(why);
           setCode('');
           setErr(null);
           setRecovery(false);
@@ -27,6 +29,7 @@ export function StepUpDialog() {
     return () => onStepUp(null);
   }, []);
 
+  const unknown = reason === 'unknown_device';
   const done = (ok: boolean) => {
     setOpen(false);
     answer.current?.(ok);
@@ -37,7 +40,7 @@ export function StepUpDialog() {
     setBusy(true);
     setErr(null);
     try {
-      await api.stepUp(c.trim());
+      await (unknown ? api.registerDevice(c.trim()) : api.stepUp(c.trim()));
       done(true);
     } catch (e) {
       setCode('');
@@ -48,9 +51,15 @@ export function StepUpDialog() {
   };
   const ready = recovery ? code.trim().length >= 8 : code.length === 6;
   return (
-    <Dialog open={open} onClose={() => done(false)} title="Confirm it is you" locked={busy}>
+    <Dialog open={open} onClose={() => done(false)} title={unknown ? 'Agern does not know this computer' : 'Confirm it is you'} locked={busy}>
       <form className="form" onSubmit={(e) => (e.preventDefault(), ready && void submit(code))} aria-label="Confirm with your second factor">
-        <p className="muted">This needs a {recovery ? 'recovery code' : 'code from your authenticator app'}. You will not be asked again for ten minutes.</p>
+        {unknown ? (
+          <p className="muted">
+            Type {recovery ? 'a recovery code' : 'the 6-digit code from your authenticator app'} to go on. This browser is then remembered until you have not used it for 30 days, 90 at most.
+          </p>
+        ) : (
+          <p className="muted">This needs a {recovery ? 'recovery code' : 'code from your authenticator app'}. You will not be asked again for ten minutes.</p>
+        )}
         {recovery ? (
           <div className="field">
             <label htmlFor="step-up-recovery">Recovery code</label>

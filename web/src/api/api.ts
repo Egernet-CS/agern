@@ -2,6 +2,7 @@ import type {
   AdminProjectFiles,
   AuditEntry,
   BlockedRepository,
+  KnownDevice,
   WebSession,
   AgentMessage,
   AgentSession,
@@ -87,9 +88,13 @@ export interface Api {
   logout(): Promise<void>;
   /** Proves the second factor again; sensitive requests answer 403 `step_up_required` without a fresh one (see lib/stepUp.ts). */
   stepUp(code: string): Promise<void>;
+  /** Makes this computer known; changes from an unknown one answer 403 `unknown_device` (see lib/device.ts). */
+  registerDevice(code: string): Promise<void>;
+  knownDevices(): Promise<KnownDevice[]>;
+  removeDevice(id: string): Promise<void>;
   webSessions(): Promise<WebSession[]>;
   endWebSession(id: string): Promise<void>;
-  /** Signs out everywhere, here too. */
+  /** Signs out everywhere, here too, and forgets every known computer. */
   endAllWebSessions(): Promise<void>;
   /** A secret for a new authenticator app; the old one works until [confirmTwoFactor]. */
   replaceTwoFactor(): Promise<{ secret: string; otpauthUri: string }>;

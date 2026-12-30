@@ -1,7 +1,7 @@
-import type { AuditEntry, BlockedRepository, WebSession } from '../api';
+import type { AuditEntry, BlockedRepository, KnownDevice, WebSession } from '../api';
 import { MockError } from './engine';
 
-/** Mock data of the sign-in security: web sessions, the step-up, the audit log and replaced repositories. */
+/** Mock data of the sign-in security: web sessions, known computers, the step-up, the audit log and replaced repositories. */
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
@@ -14,6 +14,10 @@ let list: WebSession[] = [
     id: 'ws-2', createdAt: ago(2900), lastUsedAt: ago(340), expiresAt: inDays(5), remote: '192.0.2.44', current: false,
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
   },
+];
+let devices: KnownDevice[] = [
+  { id: 'dev-1', createdAt: ago(30_000), lastUsedAt: ago(0), expiresAt: inDays(30), remote: '192.0.2.10', userAgent: navigator.userAgent, current: true },
+  { id: 'dev-2', createdAt: ago(90_000), lastUsedAt: ago(9000), expiresAt: inDays(23), remote: '192.0.2.44', userAgent: list[1].userAgent, current: false },
 ];
 let auditId = 3;
 const log: AuditEntry[] = [
@@ -42,6 +46,25 @@ export function signedIn(username: string) {
   steppedUpAt = Date.now();
   audit(username, 'login');
 }
+/** The mock checks this where work starts or a message is sent; the server does for every change. */
+export function needKnownDevice() {
+  if (!devices.some((d) => d.current)) throw new MockError(403, 'unknown_device', 'Agern does not know this computer. Type the 6-digit code from your authenticator app.');
+}
+export function registerDevice(username: string) {
+  steppedUpAt = Date.now();
+  if (devices.some((d) => d.current)) return;
+  devices = [{ id: `dev-${Date.now()}`, createdAt: ago(0), lastUsedAt: ago(0), expiresAt: inDays(30), remote: '192.0.2.10', userAgent: navigator.userAgent, current: true }, ...devices];
+  audit(username, 'device_added');
+}
+export const knownDevices = () => devices;
+export function removeDevice(username: string, id: string) {
+  if (!devices.some((d) => d.id === id)) throw new MockError(404, 'not_found', 'Computer not found');
+  devices = devices.filter((d) => d.id !== id);
+  audit(username, 'device_removed');
+}
+export function forgetDevices(others = false) {
+  devices = others ? devices.filter((d) => d.current) : [];
+}
 export const sessions = () => list;
 /** Whether it was the current one. */
 export function endSession(id: string): boolean {
@@ -51,6 +74,7 @@ export function endSession(id: string): boolean {
   return s.current;
 }
 export function endOthers() {
+  forgetDevices(true);
   list = list.filter((x) => x.current);
 }
 export const auditLog = (q: { before?: number; user?: string; event?: string }) =>

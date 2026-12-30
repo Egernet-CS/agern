@@ -27,6 +27,24 @@ test('a cancelled step-up leaves the request undone', async () => {
   assert.equal(calls, 1);
 });
 
+test('an unknown computer asks for its code and the request is repeated', async () => {
+  const reasons: string[] = [];
+  let known = false;
+  onStepUp((reason) => {
+    reasons.push(reason);
+    return Promise.resolve((known = true));
+  });
+  const unknown = () => Promise.reject(new ApiError(403, 'unknown_device', 'x'));
+  const api = guarded({ sendInput: (text: string) => (known ? Promise.resolve(text) : unknown()), registerDevice: unknown });
+  assert.equal(await api.sendInput('typed text'), 'typed text');
+  assert.deepEqual(reasons, ['unknown_device']);
+  await assert.rejects(api.registerDevice(), /x/);
+  assert.equal(reasons.length, 1, 'the dialog does not ask itself');
+  known = false;
+  onStepUp(() => Promise.resolve(false));
+  await assert.rejects(api.sendInput('typed text'), /Not done: Agern does not know this computer/);
+});
+
 test('other errors pass, and a 401 reports the ended session except while signing in', async () => {
   let out = 0;
   onSignedOut(() => out++);

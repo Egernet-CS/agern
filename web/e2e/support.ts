@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -140,6 +140,7 @@ export async function enrol(page: Page, user: string): Promise<string[]> {
  * an earlier failed enrolment cannot send it down the wrong path.
  */
 export async function login(page: Page, user: string) {
+  await actAsComputerOf(page, user);
   const saved = (readState().cookies as Record<string, Cookie[]> | undefined)?.[user];
   if (saved) {
     await page.context().addCookies(saved);
@@ -175,6 +176,65 @@ async function keepFresh(page: Page, user: string) {
   const r = await page.request.post(`${BASE()}/api/auth/step-up`, { headers: mutate, data: { code: await freshCode(user) } });
   expect(r.status()).toBe(204);
   provedNow(user);
+}
+
+// ------------------------------------------------------------------ the known computer (web/src/lib/device.ts)
+
+/** One key per user for the whole suite, so that a session can be used from one test's browser context to the next. */
+function computerKey(user: string): JsonWebKey {
+  const keys = (readState().computerKeys as Record<string, JsonWebKey> | undefined) ?? {};
+  if (!keys[user]) {
+    keys[user] = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
+    writeState({ computerKeys: keys });
+  }
+  return keys[user];
+}
+
+const signing = new WeakMap<APIRequestContext, string>();
+
+/**
+ * Makes the page's browser context the computer of [user]: the key its pages "generate" is the user's, and requests the
+ * tests send themselves through `page.request` are signed with it like the frontend's.
+ */
+async function actAsComputerOf(page: Page, user: string) {
+  const request = page.request;
+  const signed = signing.has(request);
+  if (signing.get(request) === user) return;
+  signing.set(request, user);
+  await page.context().addInitScript((jwk) => {
+    crypto.subtle.generateKey = (async (algorithm: EcKeyGenParams) => {
+      const pub = { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
+      return {
+        privateKey: await crypto.subtle.importKey('jwk', jwk, algorithm, false, ['sign']),
+        publicKey: await crypto.subtle.importKey('jwk', pub, algorithm, true, ['verify']),
+      };
+    }) as unknown as typeof crypto.subtle.generateKey;
+  }, computerKey(user));
+  if (signed) return;
+  for (const method of ['post', 'put', 'patch', 'delete'] as const) {
+    const send = request[method].bind(request);
+    request[method] = async (url, options = {}) => {
+      const { data } = options;
+      const body = data === undefined ? Buffer.alloc(0) : Buffer.isBuffer(data) ? data : Buffer.from(typeof data === 'string' ? data : JSON.stringify(data));
+      const type: Record<string, string> = data === undefined || Buffer.isBuffer(data) ? {} : { 'Content-Type': 'application/json' };
+      const proof = await proofFor(request, signing.get(request)!, method.toUpperCase(), url, body);
+      return send(url, { ...options, ...(data === undefined ? {} : { data: body }), headers: { ...type, ...options.headers, ...proof } });
+    };
+  }
+}
+
+async function proofFor(request: APIRequestContext, user: string, method: string, url: string, body: Buffer): Promise<Record<string, string>> {
+  const state = await request.get(`${BASE()}/api/auth/device`);
+  if (!state.ok()) return {};
+  const { session, time } = (await state.json()) as { session: string; time: number };
+  const key = createPrivateKey({ key: computerKey(user), format: 'jwk' });
+  const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+  const id = sha256(createPublicKey(key).export({ type: 'spki', format: 'der' }));
+  const { pathname, search } = new URL(url);
+  const nonce = randomBytes(16).toString('base64url');
+  const text = ['agern-request-v1', method, pathname + search, sha256(body), time, nonce, session].join('\n');
+  const signature = sign('sha256', Buffer.from(text), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return { 'X-Agern-Proof': [id, time, nonce, sha256(body), signature].join('.') };
 }
 
 type Cookie = Awaited<ReturnType<BrowserContext['cookies']>>[number];

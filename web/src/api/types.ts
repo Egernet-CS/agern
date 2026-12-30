@@ -38,6 +38,17 @@ export type WebSession = {
   current: boolean;
 };
 
+/** A computer that may change things in the caller's name (docs/ARCHITECTURE.md §4 "Known computers"); `current`: this browser. */
+export type KnownDevice = {
+  id: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  remote: string | null;
+  userAgent: string | null;
+  current: boolean;
+};
+
 /** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"), newest first. `detail` and `username` are untrusted text. */
 export type AuditEntry = {
   id: number;
