@@ -203,8 +203,8 @@ value is stored. `Strict` breaks no flow: the page a link opens needs no cookie,
 
 **Step-up.** These need a second factor proved in the same session within the last ten minutes (a login counts):
 confirming what an agent asked for (§7 "Confirmations"); approving a run or release that changes protected files, or
-whose files are not known, and "Update and merge" of one; "Merge anyway"; approving despite checks; `/factory` commands
-that merge; sandbox, deploy and sandbox VM approvals; deploy keys; project settings; creating MCP tokens; changing the
+whose files are not known, and "Update and merge" of one; "Merge anyway"; approving despite checks; allowing a
+run's workflow files (§6 "Workflow files"); `/factory` commands that merge; sandbox, deploy and sandbox VM approvals; deploy keys; project settings; creating MCP tokens; changing the
 GitHub token or Claude credential; replacing the authenticator app; and the Admin actions on accounts and repositories.
 Without it the answer is 403 `step_up_required`; the web UI asks for a code (`POST /api/auth/step-up`) and repeats the
 request. Taking something back (revoke, decline, sign out) never needs it.
@@ -2108,7 +2108,8 @@ commits and nothing uncommitted), `step` (with `failedStep`), `other`; and, on a
 `merge`: the checks failed, did not finish in time or could not be read, §6 "Checks before a merge"),
 `migration_conflict` (no `failedStep`) and `merge_conflict` (with `failedStep` `merge`), the two that make "Update and
 merge" available (`FailureKind.UPDATABLE`); and `project_file_committed` (no `failedStep`) on a `needs_human` run whose
-push was stopped because the branch contains a project file (§6 "Project file guard"). `FailureKind.INTERRUPTED` holds the four kinds of the recommendation rule.
+push was stopped because the branch contains a project file (§6 "Project file guard"), and `workflows_unapproved` (no
+`failedStep`) on one whose push waits for its owner to allow workflow files (§6 "Workflow files"). `FailureKind.INTERRUPTED` holds the four kinds of the recommendation rule.
 A run fails with `api_unreachable` only after it waited for the network and gave up, reached the limit, or when
 waiting is switched off (§6 "Transient failures").
 
@@ -2472,7 +2473,7 @@ Some files decide what runs automatically or what agents are told: `.github/work
 `pipeline/ProtectedPaths.kt`; letter case is ignored). A pull request or release that adds, changes, deletes or
 renames one, from or to, always needs a person's approval of that commit, whatever the merge policy. The approval is
 stored with the paths shown. When the list of changed files cannot be read completely (an error, or 300 files and more,
-GitHub's limit) the same holds.
+GitHub's limit) the same holds. Workflow files wait already before a run's push ("Workflow files").
 
 ### Text from outsiders
 
@@ -3041,6 +3042,40 @@ offered).
 advisor's for a follow-up review) gets one `warn` event, "Large new file(s) in this branch: `<path>` (<size>), … . If one
 is a vendor or licensed file, it belongs in the project's Files, not in git." (largest first, at most 10 named). Each
 blob is reported once per run (remembered in memory, so a restart may repeat it).
+
+### Workflow files
+
+GitHub runs the workflows of a commit as soon as it is pushed, long before anyone approves a merge. So the server never
+pushes a commit of a run whose files in `.github/workflows` or `.github/actions` differ from the base branch's current ones
+until the run's owner has allowed exactly those files, whatever the merge policy (`Orchestrator.workflowGate`,
+`pipeline/WorkflowGate.kt`). The check is part of every push of a run's branch (the run's push, fix rounds, update rounds,
+follow-up reviews; also in a workspace member's repository), after the project file guard and on the very commit that is
+pushed. The base branch is fetched each time; a run without such files costs that one fetch and nothing else.
+
+- **Which files.** Changed or deleted by the branch, and *outdated*: not changed by it, but with another version on the base
+  branch now, as when the branch starts from an old commit. Files that only the base branch has do not count: they cannot
+  run from this commit.
+- **Waiting.** Nothing is pushed. The run goes to `needs_human` with `failureKind` `workflows_unapproved`, and
+  `Run.workflowReview` lists the files. An update round or a follow-up review that meets the check fails through its own
+  failure path, and the files wait on the run in the same way. A server restart does not change any of this.
+- **What the owner sees.** The files, why each is listed, and the whole difference from the base branch's current version,
+  with hidden characters written out. A difference of more than 300,000 characters or 200 files is not shown and cannot be
+  allowed.
+- **Allowing** (`run_workflow_reviews`) holds for this run and this set of files: path, mode and content (blob id) of each.
+  Later commits that leave them alone are pushed without asking; any other content, one file more or less, or a base branch
+  that moved so that the set is another, asks again. A new run asks again too. The run goes on at the step that waited, the
+  build is not repeated, and the check before the push decides again. It does **not** cover scripts and other code of the
+  branch that the workflows run.
+- **Rejecting** ends the run as `failed` with the reason. "Continue from the commits" gives that reason to a new builder.
+- **Who.** Only the run's owner, on the run page, with a fresh second factor to allow (§4 "Step-up"). There is no MCP tool or
+  chat command for it. Approving the merge is refused while files wait (409 `workflow_review_pending`), and the protected
+  files are still checked at the merge.
+- **The conversation** can take the changes back: after a new commit the run goes on by itself, and the check decides again.
+- **Sync runs** have no such question. A merge into a release branch may only carry workflow files as one of the two merged
+  branches has them; otherwise the sync run fails and nothing is pushed.
+- **Review runs** never push.
+
+When the check cannot be made, nothing is pushed and the run fails at the push, which can be retried.
 
 ### Conversation at needs human
 
@@ -4951,7 +4986,8 @@ type Run = { id: string; repo: string; issueNumber: number; issueTitle: string; 
   continuesRunId: string | null;   // the failed run this one continues from its commits (§6 "Retrying a run")
   continuedByRunId: string | null; // the newest run that continues this one
   failureKind: 'time_limit' | 'usage_limit' | 'restart' | 'api_unreachable' | 'credentials' | 'blocked' | 'step' | 'other' | 'submodule_commit_missing' | 'checks'
-    | 'migration_conflict' | 'merge_conflict' | 'project_file_committed' | null;
+    | 'migration_conflict' | 'merge_conflict' | 'project_file_committed' | 'workflows_unapproved' | null;
+  workflowReview: { key, base, headSha, files: { path, change: 'changed' | 'deleted' | 'outdated' }[], showable } | null;  // workflow files that wait for the owner before the push (§6 "Workflow files"); paths are untrusted
   failedStep: 'push' | 'pull_request' | 'merge' | null;  // the step after the builder that failed
   mergePolicy: MergePolicy;        // the project's policy when the run started; never changes
   mergedOnGitHub: boolean;         // merged on GitHub outside Agern (§6 "Pull requests merged or closed on GitHub")
@@ -5443,6 +5479,9 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean, headSha?: string, base?: string }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
 | `POST /api/runs/{id}/update` | → `Run` | "Update from base branch" (§6 "Keeping runs up to date"): owner only (403 for everyone else, admins included; 404 when not visible); 422 `claude_credential_required`; 409 `review_run` for a review run; 409 `update_unavailable` (not `needs_human`, or `ready` under policy `github`; a release or sync run; limit reached; switched off; no pull request), `base_not_moved` (no round used), `review_in_progress`, `agent_busy`, `run_worktree_missing`, `active_run_exists` and `pull_request_closed` (a `ready` run); answers the same run, now `building` |
 | `POST /api/runs/{id}/merge-anyway` | `{ headSha }` → `Run` | owner only (403); 409 `merge_on_github` for a run of merge policy `github`; merges although the checks on `headSha` have not passed, bound to that commit; 409 `run_not_overridable` (not `needs_human`/`waiting_for_checks`, no pull request, or checks not blocking), `checks_changed` (`headSha` is not the recorded checks' commit), and from `needs_human` `review_required` / `review_in_progress` / `agent_busy`; 409 `pull_request_merged` / `pull_request_closed` after an outside merge or close; web only, no MCP tool or chat command (§6 "Checks before a merge") |
+| `GET /api/runs/{id}/workflow-review` | → `{ key, diff: string \| null }` | the difference of the workflow files that wait (§6 "Workflow files"), untrusted text; `null` = too large to be shown; 404 when none wait |
+| `POST /api/runs/{id}/workflow-review/approve` | `{ key }` → `Run` | owner only (403), needs a fresh second factor (§4 "Step-up"); allows exactly the files `key` names and lets the run go on; 409 `run_not_waiting`, `workflow_review_changed`, `workflow_diff_too_large`, `agent_busy`, `review_in_progress` |
+| `POST /api/runs/{id}/workflow-review/reject` | `{ key }` → `Run` | owner only (403); the run ends as `failed`; the same 409s |
 | `PUT /api/runs/{id}/partial` | `{ partial: boolean }` → `Run` | owner only (404 not visible, 403 `forbidden` for everyone else, admins too); 409 `partial_not_supported` (release, sync or review run), 409 `run_not_waiting` (not `needs_human`); rewrites the pull request's first line `Closes #N` ↔ `Part of #N` first, 502 `github_error` when GitHub fails (nothing changes); same value: no-op (§6 "Partial delivery") |
 | `PUT /api/runs/{id}/blockers/{n}` | `{ state: 'resolved' \| 'open', note?: string }` → `Run` | owner only; refusals in order: 404 not visible, 403 `forbidden` (admins too), 409 `run_not_waiting`, 404 `blocker_not_found`, then 400 (unknown state, note over 2000 characters), 422 `decision_required` (a decision blocker without a note); `resolved` → `resolved` or `confirmed` (decision), `open` reopens and clears the note (§6 "Escalation blockers") |
 | `POST /api/runs/{id}/blockers/{n}/check` | → 202 `Run` (the check `running`) | "Run in sandbox", owner only; the common refusals, then 409 `blocker_has_no_commands`, `review_in_progress`, `agent_busy`, `check_running`, `sandbox_unavailable`, `run_worktree_missing`; runs the blocker's stored commands in a sandbox created for the check and removed afterwards (§6 "Escalation blockers") |
@@ -5455,7 +5494,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/runs/{id}/network/retry` | → `Run` | owner or admin; a run waiting for the network tries again now (§6 "Transient failures"); 409 `run_not_waiting_for_network` |
 | `POST /api/runs/{id}/network/give-up` | → `Run` | owner or admin; the waiting run fails now and is returned once failed; 409 `run_not_waiting_for_network` |
 | `GET /api/runs/{id}/retry` | → `RetryOptions` | anyone who can see the run; how it can be retried and what is recommended (§6 "Retrying a run"); for a sync run every option is unavailable with the reason "A run that brings a release up to date is not retried; …" |
-| `POST /api/runs/{id}/retry` | `{ mode?: 'update' \| 'step' \| 'continue' \| 'start_over' \| 'recommended' }` (body optional) → `Run` | owner only (admins included: 403), single runs that are `failed` or `cancelled` (409 `run_not_retryable`; a release run: 409 `release_run`; a sync run: 409 `sync_run`; a review run: 409 `review_run`), or `needs_human` with `update` (the same run, now `building`; 409 `run_not_retryable` for another mode) — except a `needs_human` run with `failureKind` `project_file_committed`, which accepts `continue`, `start_over` or `recommended` (it ends as `failed` and a new run starts; 409 `retry_mode_unavailable` for `update` or `step`); no mode = `start_over`; 409 `retry_mode_unavailable`, `active_run_exists`; 400 unknown mode; 422 `claude_credential_required`. Answers the run now at work: the same run for `step` and `update`, a new one otherwise |
+| `POST /api/runs/{id}/retry` | `{ mode?: 'update' \| 'step' \| 'continue' \| 'start_over' \| 'recommended' }` (body optional) → `Run` | owner only (admins included: 403), single runs that are `failed` or `cancelled` (409 `run_not_retryable`; a release run: 409 `release_run`; a sync run: 409 `sync_run`; a review run: 409 `review_run`), or `needs_human` with `update` (the same run, now `building`; 409 `run_not_retryable` for another mode) — except a `needs_human` run with `failureKind` `project_file_committed` or `workflows_unapproved`, which accepts `continue`, `start_over` or `recommended` (it ends as `failed` and a new run starts; 409 `retry_mode_unavailable` for `update` or `step`); no mode = `start_over`; 409 `retry_mode_unavailable`, `active_run_exists`; 400 unknown mode; 422 `claude_credential_required`. Answers the run now at work: the same run for `step` and `update`, a new one otherwise |
 | `GET /api/projects/{repo}/sessions?kind=chat` | → `AgentSession[]` | |
 | `POST /api/projects/{repo}/sessions` | `{ model? }` → `AgentSession` | new chat; needs Claude credential; without `model` the owner's effective `chatModel` |
 | `GET /api/agents?active=true` | → `AgentSession[]` | all kinds, across visible repos. `active=true`: `live` (a process exists, e.g. a chat idling between turns) or `starting`/`running` |
