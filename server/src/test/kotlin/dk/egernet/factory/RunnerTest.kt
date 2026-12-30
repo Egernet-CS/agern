@@ -184,6 +184,7 @@ class RunnerTest {
             ""
         }
         val s = store()
+        for (d in listOf("works", "state", "files", "drops", "trash")) assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(root.resolve(d))), d)
         assertEquals(0, s.create("alice/x/runs/$id"))
         assertEquals(2, s.create("alice/x/main"))
         assertEquals(0, s.create("alice/x/runs/$id"), "the same again")

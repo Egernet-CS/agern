@@ -5508,7 +5508,8 @@ rejected when their `Origin` does not match `FACTORY_PUBLIC_URL`.
 **Isolation.** Two system users share the work. `agern` runs the server and holds the secrets (master key, database,
 GitHub tokens). `agern-runner` runs rootless Podman and owns every container, image and work tree. Neither is in the
 other's group, and neither can read the other's directory (`/var/lib/agern` and `/var/lib/agern-runner`, both closed
-to others; `/etc/agern/agern.env` is `root:agern 0640`). The server cannot use Podman.
+to others; `/etc/agern/agern.env` is `root:agern 0640`). Podman 4.9 makes the runner's directory passable (`0711`), so the
+runner also closes the directories in it. The server cannot use Podman.
 
 *The runner* (`agern-runner.service`, package `dk.egernet.factory.runner`, the same jar with another main class) listens
 on `/run/agern-runner/runner.sock`, created by `agern-runner.socket` as `agern:agern 0600`; it also checks the peer's user

@@ -31,6 +31,9 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
 
     init {
         for (d in listOf(cfg.root, works, state, trash, drops, files, images)) dir(d)
+        // Some versions of Podman (4.9) open the way to an image for the container's user: they add x for everybody to the
+        // directories above it, the root included. What is private is therefore closed one level down.
+        for (d in listOf(works, state, trash, drops, files)) Files.setPosixFilePermissions(d, PosixFilePermissions.fromString("rwx------"))
         Files.list(state).use { s -> s.toList() }.forEach { f ->
             val slot = f.fileName.toString().removeSuffix(".work").toIntOrNull() ?: return@forEach
             val name = runCatching { Names.work(Files.readString(f)) }.getOrNull()

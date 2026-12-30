@@ -226,10 +226,23 @@ echo "users and files"
 for p in /etc/agern /etc/agern/agern.env /etc/agern/runner.env /var/lib/agern; do
     as agern-runner test -r "$p" && bad "agern-runner can read $p" || ok "agern-runner cannot read $p"
 done
-as agern test -r "$R" && bad "agern can read $R" || ok "agern cannot read $R"
+# By full path: Podman 4.9 makes $R itself passable (0711), so what is in it must be closed on its own.
+known=$(find "$R/works" -name probe-known 2>/dev/null | head -n 1)
+[ -n "$known" ] || { known="$R/works/$(ls "$R/works" | head -n 1)/probe-known"; install -m 0644 /dev/null "$known"; }
+for u in agern nobody; do
+    as $u test -r "$R" && bad "$u can read $R" || ok "$u cannot list $R"
+    as $u test -r "$known" && bad "$u can read $known" || ok "$u cannot read a file in a work tree by its full path"
+    for d in works state files drops trash; do as $u test -x "$R/$d" && bad "$u can enter $R/$d"; done
+done
+rm -f "$known"
 [ "$(id -nG agern-runner)" = agern-runner ] && ok "agern-runner is in no other group" || bad "groups: $(id -nG agern-runner)"
 grep -q '^agern:' /etc/subuid && bad "agern has subordinate ids" || ok "agern has no subordinate ids"
-[ -z "$(find /run -name 'podman*.sock' 2>/dev/null)" ] && ok "there is no Podman socket" || bad "$(find /run -name 'podman*.sock')"
+# Ubuntu's podman package switches on a socket of its own, root's alone.
+n=0
+while IFS= read -r p; do
+    for u in agern agern-runner nobody; do if as $u test -w "$p"; then bad "$u may open $p"; n=1; fi; done
+done < <(find /run -name 'podman*.sock' 2>/dev/null)
+[ $n = 0 ] && ok "neither user has a Podman socket"
 
 echo "a lost connection ends the agent"
 S=$(uuid)
