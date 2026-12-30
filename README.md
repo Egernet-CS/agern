@@ -475,6 +475,20 @@ can also run locally; `--deb` needs `dpkg-deb`) and creates a **draft** GitHub R
 `main` also publishes a `.deb` and the manual as the rolling pre-release `main-latest`: unsigned, for
 testing only, never installed by `agern upgrade`.
 
+## Dependencies
+
+Everything the build downloads is pinned by checksum: Gradle and its wrapper, plugins and libraries
+(`gradle/verification-metadata.xml`), npm packages (`web/package-lock.json`; their install scripts do not
+run, `web/.npmrc`).
+
+After a change to a Gradle dependency the build fails with "Dependency verification failed" until the new checksums are
+added. An empty Gradle home, because Gradle does not list what it already knows:
+
+```sh
+GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 build shadowJar installDist -x test
+git diff gradle/verification-metadata.xml     # only what you meant to change? Remove the versions no longer used
+```
+
 ## Repository
 
 ```
