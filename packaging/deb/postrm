@@ -56,6 +56,11 @@ case "$1" in
         for storage in /var/lib/agern-runner "$DATA_DIR/containers"; do
             if [ -L "$storage" ]; then
                 rm -f "$storage"
+            elif [ -d "$storage" ] && mountpoint -q "$storage" 2>/dev/null; then
+                # A file system of its own (docs/INSTALL-LINUX.md, section 5): emptied, but still mounted.
+                echo "agern: emptying $storage"
+                find "$storage" -xdev -mindepth 1 -delete || echo "agern: warning: could not remove all of $storage"
+                chown root:root "$storage" && chmod 0755 "$storage"
             elif [ -d "$storage" ]; then
                 echo "agern: removing $storage"
                 rm -rf --one-file-system "$storage" || echo "agern: warning: could not remove all of $storage"
