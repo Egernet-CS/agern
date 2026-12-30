@@ -138,8 +138,8 @@ login). There is no switch to turn it off in production.
 
 **`os` login and the `shadow` group.** With `FACTORY_AUTH=os`, PAM's `pam_unix` checks passwords
 against `/etc/shadow`, which the `agern` user can only read as a member of the `shadow` group.
-The package does **not** add it, because every agent runs as `agern` too and could then read all
-password hashes on the machine. Your choices:
+The package does **not** add it, because the server could then read all password hashes on the
+machine (agents cannot: they run as `agern-runner`, in containers). Your choices:
 
 - Use LDAP (`FACTORY_AUTH=ldap`) — no shadow access needed. Preferred when you have a directory.
 - Accept it on a machine that has no accounts worth protecting except the Agern users:

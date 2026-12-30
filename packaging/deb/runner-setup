@@ -16,7 +16,8 @@ if ! getent passwd "$RUNNER" >/dev/null 2>&1; then
     useradd --system --gid "$RUNNER" --home-dir "$HOME_DIR" --no-create-home --shell "$nologin" --comment "Agern runner" "$RUNNER"
     say "created system user $RUNNER"
 fi
-if [ ! -d "$HOME_DIR" ]; then
+# A new file system mounted here before the installation (docs/INSTALL-LINUX.md, section 5) is empty and belongs to root.
+if [ ! -d "$HOME_DIR" ] || { [ "$(stat -c %u "$HOME_DIR")" = 0 ] && [ -z "$(find "$HOME_DIR" -mindepth 1 ! -path "$HOME_DIR/lost+found" -print -quit)" ]; }; then
     install -d -m 0700 -o "$RUNNER" -g "$RUNNER" "$HOME_DIR"
 elif [ "$(stat -c %U "$HOME_DIR")" != "$RUNNER" ]; then
     say "warning: $HOME_DIR exists but belongs to $(stat -c %U "$HOME_DIR"), not $RUNNER; remove it (its files have the ids of a former user)"
