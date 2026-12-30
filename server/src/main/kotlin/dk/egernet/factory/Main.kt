@@ -54,10 +54,15 @@ fun main() {
     Thread.currentThread().join()
 }
 
-/** Refuses every path but `/mcp` on the listener [port]: a container must not reach the web interface or host-only endpoints. */
+/**
+ * Refuses every path but `/mcp` on the listener [port]: a container must not reach the web interface or host-only endpoints.
+ * What it sends in forwarded headers has no effect ([dk.egernet.factory.api.FromContainer]).
+ */
 fun Application.onlyMcpOn(port: Int) {
     intercept(ApplicationCallPipeline.Setup) {
-        if (call.request.local.localPort == port && call.request.path() != "/mcp") {
+        if (call.request.local.localPort != port) return@intercept
+        call.attributes.put(dk.egernet.factory.api.FromContainer, Unit)
+        if (call.request.path() != "/mcp") {
             call.respondText("Not found", status = HttpStatusCode.NotFound)
             finish()
         }

@@ -8,6 +8,7 @@ import dk.egernet.factory.sandbox.LocalImage
 import dk.egernet.factory.sandbox.PodmanRuntime
 import dk.egernet.factory.sandbox.SandboxMount
 import dk.egernet.factory.sandbox.SandboxRuntimeException
+import dk.egernet.factory.security.Redactor
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
@@ -134,11 +135,18 @@ class Runner(private val cfg: RunnerConfig) {
     private fun <T> json(s: kotlinx.serialization.KSerializer<T>, v: T): JsonElement = RunnerJson.encodeToJsonElement(s, v)
 
     private fun handle(r: Request, c: Conn) {
+        // Credentials that pass through here never reach this process's log; what people see is redacted by the server.
+        Redactor.forLogs?.let { secretsIn(r).forEach(it::register) }
         when (r) {
             Hello -> c.ok(json(HelloInfo.serializer(), HelloInfo(RUNNER_PROTOCOL, BuildInfo.version, rootfs()?.fileName?.toString(), problem())))
 
             is WorkCreate -> { space(); store.create(r.work); c.ok() }
             is WorkRemove -> { stopWork(r.work); store.remove(r.work); c.ok() }
+            is WorkRename -> {
+                val slot = store.slot(r.from)
+                if (active.values.any { it.slot == slot } || slot in boxes.values) throw RunnerException("busy", "The work tree is still in use")
+                store.rename(r.from, r.to); c.ok()
+            }
             WorkList -> c.ok(json(ListSerializer(WorkInfo.serializer()), store.list()))
             is WorkTransfer -> { transfer(r); c.ok() }
             is WorkExport -> { export(r); c.ok() }
@@ -623,4 +631,19 @@ class Runner(private val cfg: RunnerConfig) {
     private fun dir700(p: Path) {
         if (!Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(p, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
     }
+}
+
+private val SECRET_KEY = Regex("TOKEN|SECRET|PASSWORD|KEY$|GIT_CONFIG_VALUE")
+
+/** The credentials in [r]: secret variables (of `AUTHORIZATION: basic <value>` the value) and the texts in a login file. */
+internal fun secretsIn(r: Request): List<String> {
+    val env = when (r) { is AgentStart -> r.env; is GitRun -> r.env; is SbStart -> r.env; is SbExec -> r.env; else -> return emptyList() }
+    fun strings(e: JsonElement): List<String> = when (e) {
+        is kotlinx.serialization.json.JsonObject -> e.values.flatMap(::strings)
+        is kotlinx.serialization.json.JsonArray -> e.flatMap(::strings)
+        is JsonPrimitive -> if (e.isString) listOf(e.content) else emptyList()
+    }
+    // The MCP token in the other home file is recognised by its form.
+    val files = (r as? AgentStart)?.homeFiles.orEmpty().values.flatMap { t -> runCatching { strings(RunnerJson.parseToJsonElement(t)) }.getOrDefault(emptyList()) }
+    return env.filterKeys(SECRET_KEY::containsMatchIn).values.map { it.substringAfterLast(' ') } + files.filter { it.length >= 20 }
 }

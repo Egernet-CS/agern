@@ -735,7 +735,11 @@ internal val WAITABLE_STATUSES = setOf(RunStatus.QUEUED, RunStatus.SPEC, RunStat
 internal fun RunWait.toDto() = dk.egernet.factory.RunWaitDto(reason, since.iso(), nextAt.iso(), attempts, detail.ifBlank { "The network could not be reached" })
 
 /** [clock]: the time source of the checks watch shown on a run ([RunRecord.checksWatched]); tests use a controllable one. */
-class RunStore(private val db: Db, private val clock: java.time.Clock = java.time.Clock.systemUTC()) {
+class RunStore(
+    private val db: Db, private val clock: java.time.Clock = java.time.Clock.systemUTC(),
+    /** Applied to every error text before it is stored: it may quote the output of git or of an agent's container. */
+    private val redact: (String) -> String = { it },
+) {
     companion object {
         /** The error of a sync run a restart interrupted. */
         const val SYNC_RESTART_ERROR = "Server restarted while the release branch was being brought up to date; use \"Bring up to date\" again."
@@ -1038,7 +1042,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
 
     /** A `running` update becomes [status] (`resolved`, `failed` or `cancelled`); false when it was not running any more. */
     fun finishUpdate(id: UUID, status: String, error: String? = null): Boolean = db.update(
-        "UPDATE run_updates SET status = ?, error = ?, ended_at = now() WHERE id = ? AND status = 'running'", status, error?.take(4000), id,
+        "UPDATE run_updates SET status = ?, error = ?, ended_at = now() WHERE id = ? AND status = 'running'", status, error?.let(redact)?.take(4000), id,
     ) == 1
 
     fun update(id: UUID): RunUpdateRecord? =
@@ -1136,7 +1140,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         val n = db.update(
             """UPDATE runs SET status = ?, error = CASE WHEN ? THEN NULL ELSE COALESCE(?, error) END, updated_at = now(),
                ended_at = CASE WHEN ? THEN now() ELSE ended_at END WHERE id = ?""",
-            status, clearError, error, status in RunStatus.TERMINAL, id,
+            status, clearError, error?.let(redact), status in RunStatus.TERMINAL, id,
         )
         if (status !in WAITABLE_STATUSES) clearWait(id)
         return n
@@ -1146,7 +1150,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     fun setWait(id: UUID, since: Instant, nextAt: Instant, attempts: Int, detail: String) = db.update(
         """UPDATE runs SET wait_reason = 'network', wait_since = ?, wait_next_at = ?, wait_attempts = ?, wait_detail = ?, updated_at = now()
            WHERE id = ?""",
-        since, nextAt, attempts, detail.take(500), id,
+        since, nextAt, attempts, redact(detail).take(500), id,
     )
 
     fun clearWait(id: UUID) = db.update(
@@ -1177,7 +1181,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     /** A `ready` run whose pull request was closed on GitHub becomes `cancelled` with [error]; `ended_at` stays. */
     fun readyToCancelled(id: UUID, error: String): Boolean = db.update(
         "UPDATE runs SET status = 'cancelled', error = ?, updated_at = now() WHERE id = ? AND status = 'ready'",
-        error, id,
+        redact(error), id,
     ) == 1
 
     /**
@@ -1380,7 +1384,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         "UPDATE runs SET round = ?, follow_up_from = COALESCE(follow_up_from, ?), updated_at = now() WHERE id = ?", round, round, id,
     )
 
-    fun setError(id: UUID, error: String) = db.update("UPDATE runs SET error = ?, updated_at = now() WHERE id = ?", error, id)
+    fun setError(id: UUID, error: String) = db.update("UPDATE runs SET error = ?, updated_at = now() WHERE id = ?", redact(error), id)
 
     fun createStage(runId: UUID, role: String, round: Int, model: String): StageRecord {
         val id = UUID.randomUUID()

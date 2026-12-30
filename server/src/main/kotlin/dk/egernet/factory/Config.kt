@@ -41,6 +41,11 @@ data class Config(
      * §4 "HTTPS"); one on this host always is.
      */
     val trustedProxies: List<dk.egernet.factory.api.AddressRange> = emptyList(),
+    /**
+     * FACTORY_PROXY_SECRET: what a reverse proxy must send in `X-Agern-Proxy` before its forwarded headers are believed.
+     * Without it every process on this host can claim to be the proxy.
+     */
+    val proxySecret: String? = null,
     /** FACTORY_SESSION_IDLE_MINUTES: a web session ends after this long without use. */
     val sessionIdleMinutes: Long = 12 * 60,
     /** FACTORY_SESSION_MAX_HOURS: a web session ends this long after the login, used or not. */
@@ -157,7 +162,7 @@ data class Config(
 
     override fun toString(): String =
         "Config(host=$host, port=$port, dbUrl=$dbUrl, dbUser=$dbUser, githubOrg=$githubOrg, auth=$authProviders, " +
-            "admins=$admins, trustedProxies=$trustedProxies, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
+            "admins=$admins, trustedProxies=$trustedProxies, proxySecret=${if (proxySecret == null) "unset" else "set"}, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
             "maxAgentsPerUser=$maxAgentsPerUser, chatIdleMinutes=$chatIdleMinutes, stageTimeoutMs=$stageTimeoutMs, networkRetryMaxMs=$networkRetryMaxMs, maxUpdateRounds=$maxUpdateRounds, fakeGithub=$fakeGithub, " +
             "githubStatusUrl=${githubStatusUrl ?: "off"}, " +
             "attachments=${attachmentMaxCount}x${attachmentMaxBytes shr 20}MB/${attachmentMaxMessageBytes shr 20}MB, " +
@@ -220,7 +225,7 @@ data class Config(
 
             return Config(
                 port = get("FACTORY_PORT")?.toInt() ?: 8080,
-                host = get("FACTORY_HOST") ?: "0.0.0.0",
+                host = get("FACTORY_HOST") ?: "127.0.0.1",
                 dbUrl = get("FACTORY_DB_URL") ?: "jdbc:postgresql://localhost:5432/factory",
                 dbUser = get("FACTORY_DB_USER") ?: "factory",
                 dbPassword = get("FACTORY_DB_PASSWORD") ?: "factory",
@@ -258,6 +263,9 @@ data class Config(
                     } catch (e: IllegalArgumentException) {
                         throw IllegalArgumentException("FACTORY_TRUSTED_PROXIES: ${e.message}")
                     }
+                },
+                proxySecret = get("FACTORY_PROXY_SECRET")?.also {
+                    require(Regex("[A-Za-z0-9_-]{32,200}").matches(it)) { "FACTORY_PROXY_SECRET must be 32 to 200 letters, digits, - or _" }
                 },
                 sessionIdleMinutes = intIn(get("FACTORY_SESSION_IDLE_MINUTES"), "FACTORY_SESSION_IDLE_MINUTES", 12 * 60, 5..12 * 60).toLong(),
                 sessionMaxHours = intIn(get("FACTORY_SESSION_MAX_HOURS"), "FACTORY_SESSION_MAX_HOURS", 7 * 24, 1..7 * 24).toLong(),

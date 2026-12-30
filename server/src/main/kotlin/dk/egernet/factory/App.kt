@@ -122,7 +122,7 @@ class Services(
     val deviceCookies = dk.egernet.factory.auth.DeviceCookies(cfg.masterKey) { clock.instant() }
     val sessions = SessionStore(db)
     val events = EventStore(db)
-    val runs = RunStore(db, clock)
+    val runs = RunStore(db, clock) { redactor.redact(it) }
     val settings = SettingsStore(db)
     val softwareRequests = SoftwareRequestStore(db)
     val auditLog = dk.egernet.factory.auth.AuditLog(db, redactor::redact)
@@ -286,6 +286,7 @@ class Services(
     fun accountEnded(userId: java.util.UUID) {
         webSessions.endAll(userId)
         agents.stopAllOf(userId)
+        codexLogins?.cancel(userId)
     }
 
     /**
@@ -306,6 +307,7 @@ class Services(
             val archived = "${r.name.take(70)}.replaced-${clock.instant().epochSecond}"
             // Directories first: a failure leaves the name blocked, never the new repository with an old clone.
             val moved = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
+            val renamed = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
             try {
                 for (dir in workspaces.dirsOf(r.name) + projectFiles.root.resolve(r.name)) {
                     if (!java.nio.file.Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
@@ -313,8 +315,10 @@ class Services(
                     java.nio.file.Files.move(dir, to)
                     moved += dir to to
                 }
+                for (t in workspaces.treesOf(r.name, archived)) { trees.rename(t.first, t.second); renamed += t }
                 repositories.separate(r.name, archived, githubId)
             } catch (e: Exception) {
+                for ((from, to) in renamed.asReversed()) runCatching { trees.rename(to, from) }
                 for ((from, to) in moved.asReversed()) runCatching { java.nio.file.Files.move(to, from) }
                 throw e
             }

@@ -71,10 +71,7 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
         discard(slotDir(slot))
         dir(slotDir(slot)); dir(slotDir(slot).resolve("homes")); dir(slotDir(slot).resolve("cache"))
         owned(slot, tree(slot)); owned(slot, out(slot))
-        val f = state.resolve("$slot.work")
-        val tmp = state.resolve(".$slot.tmp")
-        Files.writeString(tmp, work)
-        Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        record(slot, work)
         slots[work] = slot
         return slot
     }
@@ -86,6 +83,22 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
         discard(slotDir(slot))
         Files.deleteIfExists(state.resolve("$slot.work"))
         slots -= work
+    }
+
+    /** The same slot under another name. */
+    @Synchronized
+    fun rename(from: String, to: String) {
+        val slot = slot(from)
+        if (Names.work(to) in slots) throw RunnerException("exists", "The work tree $to exists already")
+        record(slot, to)
+        slots -= from
+        slots[to] = slot
+    }
+
+    private fun record(slot: Int, work: String) {
+        val tmp = state.resolve(".$slot.tmp")
+        Files.writeString(tmp, work)
+        Files.move(tmp, state.resolve("$slot.work"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
 
     /** Creates [p] (whose parent is the runner's) as an empty directory of [slot]'s owner, mode 0700. */

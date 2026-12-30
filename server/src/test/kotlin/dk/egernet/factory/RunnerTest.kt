@@ -194,6 +194,12 @@ class RunnerTest {
         assertFailsWith<dk.egernet.factory.runner.RunnerException> { s.homeFor(0, id, "code") }
         Files.writeString(s.tree(0).resolve("secret"), "x")
         assertEquals(0, store().find("alice/x/runs/$id"), "known after a restart")
+        s.rename("alice/x/runs/$id", "alice/old/runs/$id")
+        assertNull(s.find("alice/x/runs/$id"))
+        assertEquals(0, store().find("alice/old/runs/$id"), "the new name is known after a restart")
+        assertTrue(Files.exists(s.tree(0).resolve("secret")))
+        assertFailsWith<dk.egernet.factory.runner.RunnerException> { s.rename("alice/old/runs/$id", "alice/x/main") }
+        s.rename("alice/old/runs/$id", "alice/x/runs/$id")
         s.remove("alice/x/runs/$id")
         assertNull(s.find("alice/x/runs/$id"))
         assertEquals(0, s.create("bob/y/runs/$id"))

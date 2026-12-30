@@ -18,6 +18,7 @@ object RunnerMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        dk.egernet.factory.security.Redactor.forLogs = dk.egernet.factory.security.Redactor()
         val cfg = try {
             RunnerConfig.fromEnv()
         } catch (e: Exception) {

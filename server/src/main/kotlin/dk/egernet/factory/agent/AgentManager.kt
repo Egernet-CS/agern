@@ -692,6 +692,7 @@ class AgentManager(
             l.context = launch?.context
             l.resumedFrom = s.claudeSessionId
             live[sessionId] = l
+            if (!access.isActive(owner.id)) stopAllOf(owner.id)
             scope.launch { pump(l); finishChat(l, slot) }
             return l
         } catch (e: Throwable) {
@@ -1120,6 +1121,7 @@ class AgentManager(
                 }
             }
             live[s.id] = lv
+            if (!access.isActive(req.owner.id)) stopAllOf(req.owner.id)
             setStatus(s.id, SessionStatus.RUNNING)
             // A steerable agent is told shortly before the time limit, so it can commit and leave a hand-over note.
             val warning = if (steerable) scope.launch {
@@ -1207,9 +1209,11 @@ class AgentManager(
     }
 
     private fun finishStage(
-        s: SessionRecord, l: Live?, error: String?, usageLimit: UsageLimit? = null, credentialRejected: Boolean = false,
+        s: SessionRecord, l: Live?, message: String?, usageLimit: UsageLimit? = null, credentialRejected: Boolean = false,
         timedOut: Boolean = false,
     ): StageAgentResult {
+        // It goes into the run's error too, and may quote the runner.
+        val error = message?.let(redactor::redact)
         closeSteering(l)
         if (error != null) systemEvent(s.id, "error", error)
         val status = if (l?.stopReason == "stopped") SessionStatus.STOPPED else if (error == null) SessionStatus.DONE else SessionStatus.FAILED

@@ -9,6 +9,7 @@ import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.response.header
 import io.ktor.util.AttributeKey
 import java.net.InetAddress
+import java.security.MessageDigest
 
 /** An address range: one IP address or CIDR (`10.0.0.0/24`). Never resolves host names. */
 class AddressRange private constructor(private val network: ByteArray, private val bits: Int, private val text: String) {
@@ -51,9 +52,15 @@ class Connection(val address: String, val secure: Boolean)
 
 private val ConnectionKey = AttributeKey<Connection>("agern.connection")
 
+/** Set on requests that came through the listener for agent containers ([dk.egernet.factory.onlyMcpOn]). */
+internal val FromContainer = AttributeKey<Unit>("agern.fromContainer")
+
+/** The header a reverse proxy proves itself with when FACTORY_PROXY_SECRET is set. */
+internal const val PROXY_SECRET_HEADER = "X-Agern-Proxy"
+
 /** Headers a reverse proxy adds: a request carrying one came from elsewhere, even when the proxy connects over loopback. */
 private val PROXY_HEADERS = listOf(
-    HttpHeaders.Forwarded, HttpHeaders.XForwardedFor, HttpHeaders.XForwardedHost, HttpHeaders.XForwardedProto, "X-Real-IP", HttpHeaders.Via,
+    HttpHeaders.Forwarded, HttpHeaders.XForwardedFor, HttpHeaders.XForwardedHost, HttpHeaders.XForwardedProto, "X-Real-IP", HttpHeaders.Via, PROXY_SECRET_HEADER,
 )
 
 /** True for a loopback IP literal (127.0.0.0/8, ::1, ::ffff:127.x). Never resolves host names. */
@@ -67,16 +74,18 @@ internal fun isLoopbackAddress(address: String): Boolean {
  * and no proxy header is present. Used for host-local operations endpoints (the upgrade timer).
  */
 internal fun ApplicationCall.isDirectLocalCaller(): Boolean =
-    isLoopbackAddress(request.local.remoteAddress) && PROXY_HEADERS.none { request.headers[it] != null }
+    FromContainer !in attributes && isLoopbackAddress(request.local.remoteAddress) && PROXY_HEADERS.none { request.headers[it] != null }
 
 /**
  * The connection this request came over. Forwarded headers count only when the TCP peer is a trusted proxy: one on this
- * host, or an address in FACTORY_TRUSTED_PROXIES. With an `https://` public URL a request is secure when such a proxy says
+ * host, or an address in FACTORY_TRUSTED_PROXIES, and with FACTORY_PROXY_SECRET only when it also sends that secret: every
+ * local user can connect over loopback. Nothing an agent container says about itself counts. With an `https://` public URL a request is secure when such a proxy says
  * the client used HTTPS. With an `http://` one it is secure only on this very machine (development).
  */
 internal fun ApplicationCall.connection(cfg: Config): Connection = attributes.computeIfAbsent(ConnectionKey) {
+    if (FromContainer in attributes) return@computeIfAbsent Connection("agent-container", secure = false)
     val peer = request.local.remoteAddress
-    val fromProxy = isLoopbackAddress(peer) || cfg.trustedProxies.any { it.contains(peer) }
+    val fromProxy = (isLoopbackAddress(peer) || cfg.trustedProxies.any { it.contains(peer) }) && provesProxy(cfg)
     val secure = if (cfg.secureCookies) {
         fromProxy && request.headers.getAll(HttpHeaders.XForwardedProto).orEmpty().flatMap { it.split(',') }.map { it.trim().lowercase() }
             .let { p -> p.isNotEmpty() && p.all { it == "https" } }
@@ -85,6 +94,12 @@ internal fun ApplicationCall.connection(cfg: Config): Connection = attributes.co
         cfg.localOnly && isDirectLocalCaller() && request.headers[HttpHeaders.Host].let { it == null || Config.isLoopbackName(it) }
     }
     Connection(if (fromProxy) forwardedFor(cfg) ?: peer else peer, secure)
+}
+
+private fun ApplicationCall.provesProxy(cfg: Config): Boolean {
+    val secret = cfg.proxySecret ?: return true
+    val sent = request.headers.getAll(PROXY_SECRET_HEADER)?.singleOrNull() ?: return false
+    return MessageDigest.isEqual(sent.toByteArray(), secret.toByteArray())
 }
 
 /** The rightmost address in `X-Forwarded-For` that is not a trusted proxy itself: what the client claims before it is ignored. */

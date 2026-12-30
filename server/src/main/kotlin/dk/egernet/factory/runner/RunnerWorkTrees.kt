@@ -178,6 +178,14 @@ class RunnerWorkTrees(private val client: RunnerClient) : WorkTrees {
         }
     }
 
+    override fun rename(from: Path, to: Path) { client.call(WorkRename(WorkPaths.work(from), WorkPaths.work(to))) }
+
+    /** Every tree of [repo], whoever owns it, with what it is called when the repository is [other]. */
+    fun ofRepo(repo: String, other: String): List<Pair<Path, Path>> =
+        client.call(WorkList, ListSerializer(WorkInfo.serializer())).orEmpty().map { it.work.split('/') }
+            .filter { it.size >= 3 && it[1].equals(repo, ignoreCase = true) }
+            .map { n -> WorkPaths.ROOT.resolve(n.joinToString("/")) to WorkPaths.ROOT.resolve((listOf(n[0], other) + n.drop(2)).joinToString("/")) }
+
     override fun transfer(from: Path, to: Path, branch: String?) {
         val (f, fd) = WorkPaths.split(from)
         val (t, td) = WorkPaths.split(to)

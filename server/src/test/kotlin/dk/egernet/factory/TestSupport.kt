@@ -505,6 +505,8 @@ class TestWorld(
     gitOps: GitOps? = null,
     /** The project file store's free-space probe (null: the real file system's). */
     projectFilesFreeSpace: ((Path) -> Long)? = null,
+    /** Agents and work trees at this runner. */
+    runner: dk.egernet.factory.runner.RunnerClient? = null,
 ) {
     val dataDir: Path = Files.createTempDirectory("agern-test")
     val cfg = tweak(testConfig(dataDir, twoFactor).let { if (sandbox) it.copy(sandbox = it.sandbox.copy(mode = "podman")) else it })
@@ -523,7 +525,7 @@ class TestWorld(
     /** Exceptions that escaped a background coroutine of [services]; [close] fails the test when there are any. */
     val backgroundFailures = CopyOnWriteArrayList<Throwable>()
     val services = Services(
-        cfg, TestDb.fresh(), github, gitOps ?: realGitOps ?: git, launcher ?: this.launcher, loginThrottle = loginThrottle, clock = clock,
+        cfg, TestDb.fresh(), github, gitOps ?: realGitOps ?: git, launcher ?: runner?.let { dk.egernet.factory.runner.RunnerLauncher(it, dk.egernet.factory.runner.RunnerFiles(it, dataDir)) } ?: this.launcher, runner, loginThrottle = loginThrottle, clock = clock,
         releaseStarter = releaseStarter, sandboxRuntime = if (sandbox) sandboxRuntime else null, imageProviders = imageProviders,
         deployTransport = if (cfg.deploy.enabled) deployTransport else null,
         sandboxVmTransport = if (cfg.sandboxVm.enabled) vmTransport else null,

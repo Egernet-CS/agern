@@ -47,7 +47,8 @@ class RunnerStream(private val conn: RunnerConnection, private val reader: Frame
         var o = off
         while (o < off + len) { val n = minOf(Frame.CHUNK, off + len - o); writer.write(Frame.STDIN, data, o, n); o += n }
     }
-    fun endStdin() = writer.write(Frame.STDIN_END)
+    /** An operation that needs no input may be over already and its connection closed; [pump] tells how it ended. */
+    fun endStdin() { try { writer.write(Frame.STDIN_END) } catch (_: IOException) { } }
     fun kill() = writer.write(Frame.KILL)
 
     /** Delivers output until the operation ends. */

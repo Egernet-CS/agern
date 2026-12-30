@@ -126,6 +126,8 @@ sealed interface Request
 
 @Serializable @SerialName("work.create") data class WorkCreate(val work: String) : Request
 @Serializable @SerialName("work.remove") data class WorkRemove(val work: String) : Request
+/** Gives the work [from], in which nothing may be running, the unused name [to]. */
+@Serializable @SerialName("work.rename") data class WorkRename(val from: String, val to: String) : Request
 @Serializable @SerialName("work.list") data object WorkList : Request
 
 /**

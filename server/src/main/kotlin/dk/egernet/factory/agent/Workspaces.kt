@@ -93,7 +93,11 @@ class Workspaces(
     /** The server's own records of a clone: always in its data directory. */
     private fun recordsDir(username: String, repo: String): Path =
         cfg.dataDir.resolve("workspaces").resolve(requireSafeSegment(username, "username")).resolve(requireSafeSegment(repo, "repository"))
-    /** Every user's directory for [repo], also those of accounts that are closed. */
+    /** The trees at the runner for [repo], as from and to when it is renamed to [archived]; none when trees are on this host. */
+    fun treesOf(repo: String, archived: String): List<Pair<Path, Path>> =
+        (trees as? dk.egernet.factory.runner.RunnerWorkTrees)?.ofRepo(repo, requireSafeSegment(archived, "repository")).orEmpty()
+
+    /** Every user's directory for [repo] on this host (with isolated trees: the server's records), also those of accounts that are closed. */
     fun dirsOf(repo: String): List<Path> {
         requireSafeSegment(repo, "repository")
         val root = cfg.dataDir.resolve("workspaces")

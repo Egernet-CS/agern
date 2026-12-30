@@ -36,6 +36,8 @@ class Access(
     val org get() = cfg.githubOrg
 
     /** Null also for a closed account, whatever still runs in its name (docs/ARCHITECTURE.md §4 "Removed users"). */
+    /** Whether the account is open now; it may have been closed while something was starting in its name. */
+    fun isActive(userId: java.util.UUID): Boolean = users.isActive(userId)
     fun githubToken(u: UserRecord): String? = u.githubTokenEnc?.takeIf { users.isActive(u.id) }?.let { box.decrypt(it, u.username) }
 
     fun claudeCredential(u: UserRecord): ClaudeCredential? {

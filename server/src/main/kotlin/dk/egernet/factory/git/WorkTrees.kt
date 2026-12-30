@@ -47,6 +47,8 @@ interface WorkTrees {
     /** Deletes [p] with everything in it; links are deleted, never followed. */
     fun delete(p: Path)
 
+    /** Isolated only: gives the whole tree [from] the name [to]; refused while something runs in it. */
+    fun rename(from: Path, to: Path): Unit = throw UnsupportedOperationException()
     /** Isolated only: fills the repository at [to] (created when missing) with [from]'s refs, or with its [branch] alone. */
     fun transfer(from: Path, to: Path, branch: String? = null): Unit = throw UnsupportedOperationException()
     /** Isolated only: the files of [commit] of the repository at [from] in the new tree [to]. */
