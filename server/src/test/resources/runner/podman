@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Stands in for Podman in tests of the runner on any host: a container is a process whose /agern/workspaces/<work> is a
+link to the slot's tree. It isolates nothing; what it keeps is the runner's own code, scripts and streams. Every container
+is written to the log beside it: its mounts, its environment and whether it has a network."""
+import json, os, shutil, subprocess, sys
+
+a = sys.argv[1:]
+root = os.path.dirname(os.path.abspath(__file__))
+if a[0] == "unshare":
+    a = a[1:]
+    if a[0] == "install":
+        os.makedirs(a[-1], mode=0o700, exist_ok=True)
+    elif a[0] == "rm":
+        shutil.rmtree(a[-1], ignore_errors=True)
+    elif a[0] == "du":
+        print("1\tx")
+    sys.exit(0)
+if a[0] != "run":
+    sys.exit(0)
+env, binds, workdir, network, i = {"PATH": f"{root}/bin:" + os.environ["PATH"], "HOME": f"{root}/home"}, [], None, "none", 1
+flags = {"--rm", "--interactive", "--read-only"}
+while a[i].startswith("-"):
+    if a[i] in flags:
+        i += 1
+        continue
+    o, v = a[i], a[i + 1]
+    if o == "--volume":
+        s, t, _ = v.split(":")
+        binds.append((s, t))
+    elif o == "--workdir":
+        workdir = v
+    elif o == "--network":
+        network = v
+    elif o == "--env-file":
+        env.update(l.rstrip("\n").split("=", 1) for l in open(v))
+    i += 2
+    if o == "--rootfs":
+        break
+command = a[i:]
+with open(f"{root}/log", "a") as f:
+    f.write(json.dumps({"mounts": [t for _, t in binds], "env": env, "network": network != "none", "command": command}) + "\n")
+for s, t in binds:
+    if workdir == t or workdir.startswith(t + "/"):
+        workdir = s + workdir[len(t):]
+if network == "none":
+    # No network: git finds no transport for http.
+    env["GIT_ALLOW_PROTOCOL"] = env.get("GIT_ALLOW_PROTOCOL", "file")
+sys.exit(subprocess.run(command, cwd=workdir, env=env).returncode)

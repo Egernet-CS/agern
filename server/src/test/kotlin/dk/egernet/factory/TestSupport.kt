@@ -611,6 +611,16 @@ class FailingPushGit(private val inner: GitOps) : GitOps by inner {
         pushes += branch
         inner.push(id, worktree, branch, home)
     }
+    override fun pushCommit(id: AgentIdentity, worktree: Path, branch: String, sha: String, home: Path) {
+        failPush?.let { throw dk.egernet.factory.git.GitException(it) }
+        pushes += branch
+        inner.pushCommit(id, worktree, branch, sha, home)
+    }
+    override fun pushFastForwardCommit(id: AgentIdentity, worktree: Path, branch: String, sha: String, home: Path) {
+        failPush?.let { throw dk.egernet.factory.git.GitException(it) }
+        inner.pushFastForwardCommit(id, worktree, branch, sha, home)
+        pushes += "ff $branch"
+    }
     override fun pushFastForward(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
         failPush?.let { throw dk.egernet.factory.git.GitException(it) }
         inner.pushFastForward(id, worktree, branch, home)

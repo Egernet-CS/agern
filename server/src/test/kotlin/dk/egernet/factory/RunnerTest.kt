@@ -79,10 +79,10 @@ class RunnerTest {
 
     @Test
     fun `requests are strict`() {
-        val text = RunnerJson.encodeToString(Envelope.serializer(), Envelope(1, Hello))
-        assertEquals("""{"v":1,"request":{"op":"hello"}}""", text)
-        assertFailsWith<SerializationException> { RunnerJson.decodeFromString(Envelope.serializer(), """{"v":1,"request":{"op":"podman","args":["ps"]}}""") }
-        assertFailsWith<SerializationException> { RunnerJson.decodeFromString(Envelope.serializer(), """{"v":1,"request":{"op":"work.create","work":"a/b/main","mount":"/"}}""") }
+        val text = RunnerJson.encodeToString(Envelope.serializer(), Envelope(2, Hello))
+        assertEquals("""{"v":2,"request":{"op":"hello"}}""", text)
+        assertFailsWith<SerializationException> { RunnerJson.decodeFromString(Envelope.serializer(), """{"v":2,"request":{"op":"podman","args":["ps"]}}""") }
+        assertFailsWith<SerializationException> { RunnerJson.decodeFromString(Envelope.serializer(), """{"v":2,"request":{"op":"work.create","work":"a/b/main","mount":"/"}}""") }
         assertFailsWith<ProtocolException> { FrameReader(ByteArrayInputStream(byteArrayOf('H'.code.toByte(), 0x7f, 0, 0, 0))).next() }
         assertNull(FrameReader(ByteArrayInputStream(ByteArray(0))).next())
         val out = ByteArrayOutputStream()

@@ -36,7 +36,7 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
         for (d in listOf(works, state, trash, drops, files)) Files.setPosixFilePermissions(d, PosixFilePermissions.fromString("rwx------"))
         Files.list(state).use { s -> s.toList() }.forEach { f ->
             val slot = f.fileName.toString().removeSuffix(".work").toIntOrNull() ?: return@forEach
-            val name = runCatching { Names.work(Files.readString(f)) }.getOrNull()
+            val name = runCatching { Names.place(Files.readString(f)) }.getOrNull()
             if (name == null || slot !in 0 until cfg.slots) log.warn("Ignoring {}", f) else slots[name] = slot
         }
     }
@@ -47,8 +47,12 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
     }
 
     @Synchronized fun list(): List<WorkInfo> = slots.map { (w, s) -> WorkInfo(w, s) }
-    @Synchronized fun find(work: String): Int? = slots[Names.work(work)]
-    fun slot(work: String): Int = find(work) ?: throw RunnerException("no_work", "There is no work tree $work")
+    @Synchronized fun find(work: String): Int? = slots[Names.place(work)]
+    private fun known(place: String): Int = find(place) ?: throw RunnerException("no_work", "There is no work tree $place")
+    /** The slot of the tree [work]; never one of the server's repositories. */
+    fun slot(work: String): Int = known(Names.work(work))
+    /** The slot of the server's repository [repo]; never a tree an agent can write to. */
+    fun brokerSlot(repo: String): Int = known(Names.broker(repo))
 
     /** The work of run [runId], e.g. for a service container that mounts nothing. */
     @Synchronized fun ofRun(runId: String): String? = slots.keys.firstOrNull { it.endsWith("/runs/$runId") }
@@ -62,11 +66,15 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
      * Creates [work] in the lowest free slot (nothing when it exists). Runs take low slots and long-lived trees high ones,
      * so that few slots ever need a copy of a sandbox image with their ids.
      */
+    fun create(work: String): Int = make(Names.work(work))
+    /** As [create], for a repository of the server's. */
+    fun createBroker(repo: String): Int = make(Names.broker(repo))
+
     @Synchronized
-    fun create(work: String): Int {
-        slots[Names.work(work)]?.let { return it }
+    private fun make(work: String): Int {
+        slots[work]?.let { return it }
         val used = slots.values.toSet()
-        val candidates = if (work.endsWith("/main")) (cfg.slots - 1 downTo 0) else (0 until cfg.slots)
+        val candidates = if (work.endsWith("/main") || work.endsWith("/git")) (cfg.slots - 1 downTo 0) else (0 until cfg.slots)
         val slot = candidates.firstOrNull { it !in used } ?: throw RunnerException("no_slot", "All ${cfg.slots} work trees are in use")
         discard(slotDir(slot))
         dir(slotDir(slot)); dir(slotDir(slot).resolve("homes")); dir(slotDir(slot).resolve("cache"))
@@ -78,7 +86,7 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
 
     @Synchronized
     fun remove(work: String) {
-        val slot = slots[Names.work(work)] ?: return
+        val slot = slots[Names.place(work)] ?: return
         // The directory goes first: a slot is free again only when nothing of the old tree is left in it.
         discard(slotDir(slot))
         Files.deleteIfExists(state.resolve("$slot.work"))
@@ -88,8 +96,10 @@ class RunnerStore(private val cfg: RunnerConfig, private val unshare: Unshare) {
     /** The same slot under another name. */
     @Synchronized
     fun rename(from: String, to: String) {
-        val slot = slot(from)
-        if (Names.work(to) in slots) throw RunnerException("exists", "The work tree $to exists already")
+        val slot = known(from)
+        // A repository of the server's never becomes a tree, nor the other way round.
+        if (from.endsWith("/git") != to.endsWith("/git")) throw ProtocolException("invalid name")
+        if (Names.place(to) in slots) throw RunnerException("exists", "The work tree $to exists already")
         record(slot, to)
         slots -= from
         slots[to] = slot

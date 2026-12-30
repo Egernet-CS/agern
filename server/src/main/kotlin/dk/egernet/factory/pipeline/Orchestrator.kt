@@ -1666,8 +1666,8 @@ class Orchestrator(
             publishBranch(
                 runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
                 noteSession = { builderSession },
-                guard = {
-                    withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, ctx.worktree, ctx.baseRef, home, builderSession) }
+                guard = { sha ->
+                    withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, ctx.worktree, sha, ctx.baseRef, home, builderSession) }
                 },
                 onConflict = { r ->
                     val resume = builderClaude
@@ -2165,7 +2165,7 @@ class Orchestrator(
             publishBranch(
                 runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
                 noteSession = { advisor },
-                guard = { withContext(Dispatchers.IO) { projectFileGuard(start, ctx.worktree, ctx.baseRef, home, advisor) } },
+                guard = { sha -> withContext(Dispatchers.IO) { projectFileGuard(start, ctx.worktree, sha, ctx.baseRef, home, advisor) } },
                 onConflict = null,
                 fail = { why ->
                     IllegalStateException(
@@ -2756,9 +2756,9 @@ class Orchestrator(
             val blocked = publishBranch(
                 run.id, owner, run.repo, id, worktree, branch, home,
                 noteSession = { builderSessionId ?: lastBuilderSession(run.id) },
-                guard = {
+                guard = { sha ->
                     withContext(Dispatchers.IO) {
-                        projectFileGuard(runs.get(run.id)!!, worktree, baseRef, home, builderSessionId ?: lastBuilderSession(run.id))
+                        projectFileGuard(runs.get(run.id)!!, worktree, sha, baseRef, home, builderSessionId ?: lastBuilderSession(run.id))
                     }
                 },
                 onConflict = { r ->
@@ -3648,7 +3648,7 @@ class Orchestrator(
         runId: UUID, id: AgentIdentity, root: Path, home: Path, releaseBranch: String, target: String, head: String, lastPushed: String?,
         baseRef: String, warnSession: UUID?, start: String,
     ) {
-        val blocked = withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, root, baseRef, home, warnSession) }
+        val blocked = withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, root, head, baseRef, home, warnSession) }
         if (blocked != null) {
             warnSession?.let { sid -> bestEffort { agents.systemEvent(sid, "error", blocked) } }
             throw StageFailed(syncFailure(releaseBranch, target, blocked, lastPushed, null))
@@ -3656,7 +3656,7 @@ class Orchestrator(
         withContext(Dispatchers.IO) {
             withNetworkRetry(runId) {
                 try {
-                    workspaces.git.pushFastForward(id, root, releaseBranch, home)
+                    workspaces.git.pushFastForwardCommit(id, root, releaseBranch, head, home)
                 } catch (e: dk.egernet.factory.git.PushRejectedException) {
                     throw StageFailed(
                         "Pushing to `$releaseBranch` was refused because the branch changed meanwhile: ${e.output.take(500)}. " +
@@ -5694,7 +5694,7 @@ class Orchestrator(
      */
     private suspend fun publishBranch(
         runId: UUID, owner: UserRecord, repo: String, id: AgentIdentity, worktree: Path, branch: String, home: Path,
-        noteSession: () -> UUID?, guard: suspend () -> String?,
+        noteSession: () -> UUID?, guard: suspend (sha: String) -> String?,
         onConflict: (suspend (dk.egernet.factory.git.RemoteIntegration) -> Boolean)?,
         fail: (String) -> Exception, networkRetry: Boolean = true,
     ): String? {
@@ -5716,12 +5716,14 @@ class Orchestrator(
                 }
             }
             if (r.count > 0) noteSession()?.let { sid -> bestEffort { agents.systemEvent(sid, "info", includedNote(r)) } }
-            guard()?.let { return it }
+            // The commit that is checked is the commit that is pushed, whatever happens in the worktree meanwhile.
+            val sha = withContext(Dispatchers.IO) { workspaces.git.head(worktree, home) }
+            guard(sha)?.let { return it }
             try {
                 net {
                     withContext(Dispatchers.IO) {
                         try {
-                            workspaces.git.push(id, worktree, branch, home)
+                            workspaces.git.pushCommit(id, worktree, branch, sha, home)
                         } catch (e: dk.egernet.factory.git.PushRejectedException) {
                             throw e
                         } catch (e: Exception) {
@@ -6295,24 +6297,20 @@ class Orchestrator(
     private val warnedBlobs = ConcurrentHashMap<UUID, MutableSet<String>>()
 
     /**
-     * The check before a push of [run]'s branch in [worktree] (docs/ARCHITECTURE.md §6 "Project file guard"): the text
+     * The check before a push of [sha], HEAD of [run]'s [worktree], (docs/ARCHITECTURE.md §6 "Project file guard"): the text
      * why it must not be pushed when a new blob is one of the project files (the current ones or the run's snapshot), else
      * null. Large new files that are no project file get a `warn` event in [warnSession]. A failing check fails closed:
      * [StageFailed] for the push step. Blocking.
      */
-    private fun projectFileGuard(run: RunRecord, worktree: Path, baseRef: String, home: Path, warnSession: UUID?): String? {
+    private fun projectFileGuard(run: RunRecord, worktree: Path, sha: String, baseRef: String, home: Path, warnSession: UUID?): String? {
         val pf = projectFiles ?: return null
         val repo = filesRepo(run)
         try {
-            val blobs = workspaces.git.newBlobs(worktree, baseRef, home)
+            val blobs = workspaces.git.newBlobsOf(worktree, sha, baseRef, home)
             if (blobs.isEmpty()) return null
             val snapshot = pf.snapshotDir(repo, run.id)
-            val candidates = (
-                pf.files(repo).map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, pf.blobFile(repo, it.sha256)) } +
-                    run.projectFiles?.files.orEmpty().map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, snapshot.resolve(it.name)) }
-                ).filter { java.nio.file.Files.isRegularFile(it.file, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
-            val ids = ProjectFileGuard.toHash(blobs, candidates).associate { it.sha256 to workspaces.git.blobId(worktree, it.file, home) }
-            val matches = ProjectFileGuard.matches(blobs, candidates, ids)
+            val matches = projectFilesIn(blobs, worktree, home, current(repo) +
+                run.projectFiles?.files.orEmpty().map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, snapshot.resolve(it.name)) })
             if (matches.isNotEmpty()) {
                 log.warn("Run {}: not pushed, the branch contains {} project file(s)", run.id, matches.size)
                 return ProjectFileGuard.blockedText(matches)
@@ -6328,6 +6326,23 @@ class Orchestrator(
             log.warn("Run {}: the project file check before the push failed: {}", run.id, e.message)
             throw StageFailed(ProjectFileGuard.failedText(e.message), kind = FailureKind.STEP, step = FailedStep.PUSH, cause = e)
         }
+    }
+
+    /** The project's files as they are now, to compare with. */
+    private fun current(repo: String): List<ProjectFileGuard.Candidate> =
+        projectFiles?.let { pf -> pf.files(repo).map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, pf.blobFile(repo, it.sha256)) } }.orEmpty()
+
+    private fun projectFilesIn(blobs: List<dk.egernet.factory.git.NewBlob>, worktree: Path, home: Path, all: List<ProjectFileGuard.Candidate>): List<ProjectFileGuard.Match> {
+        val candidates = all.filter { java.nio.file.Files.isRegularFile(it.file, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+        val ids = ProjectFileGuard.toHash(blobs, candidates).associate { it.sha256 to workspaces.git.blobId(worktree, it.file, home) }
+        return ProjectFileGuard.matches(blobs, candidates, ids)
+    }
+
+    /** As [projectFileGuard], for the branch of a chat: why [sha] must not be pushed; a check that fails throws. Blocking. */
+    fun chatFileGuard(repo: String, worktree: Path, sha: String, baseRef: String, home: Path): String? {
+        val files = current(repo).ifEmpty { return null }
+        val matches = projectFilesIn(workspaces.git.newBlobsOf(worktree, sha, baseRef, home), worktree, home, files)
+        return if (matches.isEmpty()) null else ProjectFileGuard.blockedText(matches).substringBefore(", then use Retry") + ", then ask again."
     }
 
     /**

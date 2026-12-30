@@ -18,7 +18,7 @@ import java.nio.ByteBuffer
  * [Frame.STDOUT]/[Frame.STDERR]/[Frame.EXIT] from the runner. Closing the connection ends the operation and removes its
  * container. Nothing here depends on the transport: any byte stream will do.
  */
-const val RUNNER_PROTOCOL = 1
+const val RUNNER_PROTOCOL = 2
 
 /** Strict on purpose: an unknown field or operation is an error, never ignored. */
 val RunnerJson = Json { ignoreUnknownKeys = false; explicitNulls = false; encodeDefaults = false }
@@ -141,13 +141,44 @@ data class WorkTransfer(val from: String, val fromDir: String = "", val to: Stri
 @Serializable @SerialName("work.export")
 data class WorkExport(val from: String, val fromDir: String = "", val commit: String, val to: String) : Request
 
-/** `git <args>` in [dir] of [work]; stdin, stdout and stderr (into stdout when [merge]) are streamed. */
+/**
+ * `git <args>` in [dir] of [work]; stdin, stdout and stderr (into stdout when [merge]) are streamed. The tree is an
+ * agent's to change, so the command has no network and an environment with a credential in it is refused.
+ */
 @Serializable @SerialName("git")
 data class GitRun(
     val work: String, val dir: String = "", val args: List<String>, val env: Map<String, String> = emptyMap(),
-    /** Only commands that talk to a remote get a network. */
-    val network: Boolean = false, val timeoutMs: Long = 600_000, val merge: Boolean = true,
+    val timeoutMs: Long = 600_000, val merge: Boolean = true,
 ) : Request
+
+// ---- the server's own repositories (docs/ARCHITECTURE.md §9 "Repositories of the server"): bare, in a slot of their own,
+// never mounted for an agent, a sandbox or a file operation. Only here git has a network and may have a credential.
+
+/** Where one git command may connect: this repository alone, with [token] or anonymously. */
+@Serializable data class Remote(val url: String, val token: String? = null)
+
+/** One ref the server's repository gives to a tree: [src] there becomes [dst]. */
+@Serializable data class RefMap(val src: String, val dst: String)
+
+/** `git <args>` in the server's repository [work], which is created when missing. Without [remote] there is no network. */
+@Serializable @SerialName("broker.git")
+data class BrokerGit(val work: String, val args: List<String>, val remote: Remote? = null, val timeoutMs: Long = 600_000) : Request
+
+/**
+ * Brings [refs] of the server's repository [work] into the repository at [toDir] of the tree [to], as a bundle: created
+ * when missing, or with [gitDir] a git directory without files (of a submodule). Tags are only added. [prune]: removes the
+ * tree's other `refs/remotes/origin/` branches.
+ */
+@Serializable @SerialName("broker.give")
+data class BrokerGive(val work: String, val to: String, val toDir: String = "", val refs: List<RefMap>, val prune: Boolean = false, val gitDir: Boolean = false) : Request
+
+/**
+ * Brings [commit], which must be HEAD of the repository at [fromDir] of the tree [from], into the server's repository [work]
+ * as `refs/agern/in/<commit>`. The bundle must hold exactly that ref, stay below the size limit (`too_large`) and pass
+ * git's checks; anything else is refused (`unexpected`, `failed`) and leaves no ref behind.
+ */
+@Serializable @SerialName("broker.take")
+data class BrokerTake(val from: String, val fromDir: String = "", val commit: String, val work: String) : Request
 
 // ---- files of a work tree: every operation runs inside a container that sees only that tree
 
@@ -244,6 +275,10 @@ object Names {
     private const val UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     private val WORK = Regex("^($SEG)/($SEG)/(main|(runs|reviews|exports)/$UUID_RE)$")
     private val SCRATCH = Regex("^~scratch/$UUID_RE$")
+    /** A repository of the server's: one per user and repository, or a throw-away one. */
+    private val BROKER = Regex("^($SEG/$SEG/git|~git/$UUID_RE)$")
+    private val REF = Regex("^refs/[A-Za-z0-9][^\\u0000-\\u0020\\u007f~^:?*\\[\\\\]{0,250}$")
+    private val URL = Regex("^https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~+%-]{1,200}){1,20}/?$")
     private val ID = Regex("^$UUID_RE$")
     private val ROLE = Regex("^[a-z][a-z0-9-]{0,40}$")
     private val FILE = Regex("^[A-Za-z0-9._ ()@+,=-]{1,200}$")
@@ -263,6 +298,12 @@ object Names {
     private fun dots(s: String) = s.split('/').any { it == "." || it == ".." || it.isEmpty() }
 
     fun work(s: String): String { check((WORK.matches(s) || SCRATCH.matches(s)) && !dots(s), "work name"); return s }
+    fun broker(s: String): String { check(BROKER.matches(s) && !dots(s), "repository name"); return s }
+    /** A tree or one of the server's repositories: only for what treats both alike (their creation and removal). */
+    fun place(s: String): String = if (BROKER.matches(s)) broker(s) else work(s)
+    fun ref(s: String): String { check(REF.matches(s) && ".." !in s && "//" !in s && "@{" !in s && !s.endsWith("/") && !s.endsWith(".") && !s.endsWith(".lock"), "ref"); return s }
+    /** The address of a repository: no user, password or query in it. */
+    fun url(s: String): String { check(URL.matches(s) && !dots(s.substringAfter("://").trimEnd('/')), "repository address"); return s }
     fun segment(s: String, what: String = "name"): String { check(Regex(SEG).matches(s) && !dots(s), what); return s }
     fun id(s: String): String { check(ID.matches(s), "id"); return s }
     fun role(s: String): String { check(ROLE.matches(s), "role"); return s }

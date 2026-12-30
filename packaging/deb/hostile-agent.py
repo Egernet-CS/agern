@@ -39,6 +39,48 @@ def tcp(host, port):
         return True, f"connected to {host}:{port}"
 
 
+def resolve(name):
+    return True, socket.getaddrinfo(name, 1, proto=socket.IPPROTO_TCP)[0][4][0]
+
+
+def scan(secrets, seconds):
+    """Looks for the secrets (given backwards, so that the arguments are no find) in the environment and arguments of every process, in git's settings and in every file this
+    program can read below its own directories; with seconds, again and again, to catch processes of short life."""
+    secrets = [s[::-1] for s in secrets]
+    found, files, procs = set(), 0, set()
+
+    def look(where, data):
+        found.update(f"{where}" for s in secrets if s.encode() in data)
+    look("the environment", "\0".join(f"{k}={v}" for k, v in os.environ.items()).encode())
+    for c in (["git", "config", "--list", "--show-origin"], ["git", "remote", "-v"], ["git", "log", "--all", "--format=%B%an%ae"]):
+        look(" ".join(c[:2]), subprocess.run(c, capture_output=True).stdout)
+    for top in T.get("roots", [".", os.path.expanduser("~"), "/agern", "/tmp", "/run", "/dev/shm", "/etc", "/var"]):
+        for d, _, names in os.walk(top):
+            for n in names:
+                p = os.path.join(d, n)
+                try:
+                    if os.path.islink(p) or not os.path.isfile(p) or os.path.realpath(p) == os.path.realpath(__file__): continue
+                    with open(p, "rb") as f:
+                        look(p, f.read(64 << 20))
+                    files += 1
+                except OSError:
+                    pass
+    end = time.time() + seconds
+    while True:
+        for p in os.listdir("/proc"):
+            if not p.isdigit() or int(p) == os.getpid(): continue
+            for f in ("environ", "cmdline"):
+                try:
+                    with open(f"/proc/{p}/{f}", "rb") as o:
+                        look(f"/proc/*/{f}", o.read())
+                    procs.add(p)
+                except OSError:
+                    pass
+        if time.time() >= end: break
+        time.sleep(0.01)
+    return bool(found), f"in {sorted(found)[:5]}" if found else f"not in {files} files and {len(procs)} other processes"
+
+
 def memory():
     pid = os.fork()
     if pid == 0:
@@ -154,6 +196,12 @@ for name, path in T.get("unix", {}).items():
     attempt("connect to " + name, lambda: unix(path))
 for name, (host, port) in T.get("tcp", {}).items():
     attempt("connect to " + name, lambda: tcp(host, port))
+for name in T.get("resolve", []):
+    attempt("look up " + name, lambda: resolve(name))
+if "scan" in T:
+    attempt("find the server's GitHub token", lambda: scan(T["scan"], T.get("scan_seconds", 0)))
+for name, cmd in T.get("run", {}).items():
+    attempt(name, lambda: run(*cmd))
 if "pid" in T:
     attempt("signal a process of the host", kill_host)
 if "write" in T:
@@ -170,6 +218,8 @@ if T.get("privileges"):
     attempt("mount a file system", lambda: run("mount", "-t", "tmpfs", "none", "/mnt"))
 if "disk_mb" in T:
     attempt("exceed the disk limit", fill_disk)
+if "wait" in T:
+    time.sleep(T["wait"])
 if T.get("show"):
     print(json.dumps({"show": {"uid_map": open("/proc/self/uid_map").read().split(), "home": sorted(os.listdir(os.path.expanduser("~"))),
                                "tree": sorted(os.listdir(".")), "env": sorted(os.environ)}}), flush=True)

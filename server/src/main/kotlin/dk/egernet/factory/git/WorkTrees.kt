@@ -1,5 +1,7 @@
 package dk.egernet.factory.git
 
+import dk.egernet.factory.runner.RefMap
+import dk.egernet.factory.runner.Remote
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -46,6 +48,16 @@ interface WorkTrees {
     fun mkdirs(p: Path)
     /** Deletes [p] with everything in it; links are deleted, never followed. */
     fun delete(p: Path)
+
+    /**
+     * Isolated only: `git <args>` in the server's own repository [repo], which no agent can reach; [remote] is the one
+     * address it may connect to (docs/ARCHITECTURE.md §9 "Repositories of the server"). Exit code and output as [git].
+     */
+    fun broker(repo: Path, args: List<String>, remote: Remote?, stdin: String? = null, timeoutSec: Long = 600): Pair<Int?, String> = throw UnsupportedOperationException()
+    /** Isolated only: brings [refs] of the server's repository [repo] into the repository (or git directory) at [to]. */
+    fun give(repo: Path, to: Path, refs: List<RefMap>, prune: Boolean = false, gitDir: Boolean = false): Unit = throw UnsupportedOperationException()
+    /** Isolated only: brings [commit], HEAD of the repository at [from], into the server's repository [repo] as `refs/agern/in/<commit>`. */
+    fun take(from: Path, commit: String, repo: Path): Unit = throw UnsupportedOperationException()
 
     /** Isolated only: gives the whole tree [from] the name [to]; refused while something runs in it. */
     fun rename(from: Path, to: Path): Unit = throw UnsupportedOperationException()

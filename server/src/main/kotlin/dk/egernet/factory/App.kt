@@ -442,7 +442,8 @@ class Services(
             // No fallback: without the runner nothing an agent could touch is started or opened.
             val runner = dk.egernet.factory.runner.RunnerClient(dk.egernet.factory.runner.UnixRunnerTransport(cfg.runnerSocket))
             runner.problem()?.let { LoggerFactory.getLogger("dk.egernet.factory").error("Agents cannot start: {}", it) }
-            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health, trees = dk.egernet.factory.runner.RunnerWorkTrees(runner), org = cfg.githubOrg)
+            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health, trees = dk.egernet.factory.runner.RunnerWorkTrees(runner), org = cfg.githubOrg,
+                originsFile = cfg.dataDir.resolve("git-origins.json"))
             val launcher = dk.egernet.factory.runner.RunnerLauncher(runner, dk.egernet.factory.runner.RunnerFiles(runner, cfg.dataDir))
             return Services(cfg, db, github, git, launcher, runner, githubHealth = health)
         }

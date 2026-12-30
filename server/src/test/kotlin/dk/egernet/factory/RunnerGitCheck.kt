@@ -32,8 +32,10 @@ object RunnerGitCheck {
     @JvmStatic
     fun main(args: Array<String>) {
         val host = args[0]
-        val trees = RunnerWorkTrees(RunnerClient(UnixRunnerTransport(Path.of("/run/agern-runner/runner.sock"))))
-        val git = CliGitOps("/usr/bin:/bin", host, trees = trees)
+        val client = RunnerClient(UnixRunnerTransport(Path.of("/run/agern-runner/runner.sock")))
+        val trees = RunnerWorkTrees(client)
+        val origins = Files.createTempDirectory("origins").resolve("o.json")
+        val git = CliGitOps("/usr/bin:/bin", host, trees = trees, org = "org", originsFile = origins)
         val home = Files.createTempDirectory("home")
         fun user(n: String, token: String = "token-x") = AgentIdentity(n, n, n, token, ClaudeCredential("oauth_token", "x"))
         val alice = user("alice"); val bob = user("bob")
@@ -94,10 +96,46 @@ object RunnerGitCheck {
             trees.write(a.resolve("a3.txt"), "a\n".toByteArray())
             check(git.isDirty(a, home) && git.commitAll(a, "Third", home) != null && !trees.exists(a.resolve("hook-ran")), "hooks and fsmonitor of the repository do not run")
             // As after a restart of the server: the address is not remembered.
-            CliGitOps("/usr/bin:/bin", host, trees = trees, org = "org").push(alice, a, "factory/one", home)
+            CliGitOps("/usr/bin:/bin", host, trees = trees, org = "org", originsFile = origins).push(alice, a, "factory/one", home)
             check(git.integrateRemote(bob, b, "factory/one", home).remoteSha == git.head(a, home), "a push goes to the run's repository whatever its config says")
             trees.write(a.resolve("a4.txt"), "a\n".toByteArray()); git.commitAll(a, "Fourth", home)
 
+            // The program that runs as `claude` here looks for the token, while the server's git uses it over and over.
+            val basic = dk.egernet.factory.runner.BrokerScripts.basic("token-x")
+            fun scan(seconds: Int, vararg env: Pair<String, String>): String {
+                val id = UUID.randomUUID().toString()
+                val r = client.run(dk.egernet.factory.runner.AgentStart(id, "builder", WorkPaths.work(a), home = id, tool = "claude",
+                    args = listOf("""{"scan": ["${"token-x".reversed()}", "${basic.reversed()}"], "scan_seconds": $seconds}"""), env = env.toMap(), timeoutMs = 120_000))
+                return String(r.out).lines().firstOrNull { "GitHub token" in it } ?: "exit ${r.exit}"
+            }
+            trees.write(a.resolve("hostile.py"), Files.readAllBytes(Path.of(args[1])))
+            var seen = ""
+            val agent = kotlin.concurrent.thread { seen = scan(15) }
+            var rounds = 0
+            while (agent.isAlive) {
+                git.fetchInto(alice, a, "main", home)
+                trees.write(a.resolve("round.txt"), "${rounds++}\n".toByteArray()); git.commitAll(a, "Round", home); git.push(alice, a, "factory/one", home)
+            }
+            check("\"ok\": false" in seen && rounds > 1, "an agent finds no token in its container during $rounds fetches and pushes", seen)
+            println("        $seen")
+            // Counter-tests: it would find one in its environment, in a file, and in another process.
+            check("the environment" in scan(0, "X" to basic), "the same search finds a token in the environment")
+            trees.write(a.resolve("note"), "x token-x\n".toByteArray())
+            check("note" in scan(0), "and in a file"); trees.delete(a.resolve("note"))
+            for (e in listOf(mapOf("GH_TOKEN" to "x"), mapOf("GITHUB_TOKEN" to "x")))
+                check(runCatching { client.run(dk.egernet.factory.runner.AgentStart(UUID.randomUUID().toString(), "builder", WorkPaths.work(a), home = "${UUID.randomUUID()}", tool = "claude", args = emptyList(), env = e)) }.isFailure, "the runner starts no agent with ${e.keys}")
+            // What git and gh say to an agent that tries it itself.
+            fun tries(vararg cmd: String): String {
+                val id = UUID.randomUUID().toString()
+                val r = client.run(dk.egernet.factory.runner.AgentStart(id, "builder", WorkPaths.work(a), home = id, tool = "claude", timeoutMs = 60_000,
+                    args = listOf("""{"run": {"try": [${cmd.joinToString { "\"$it\"" }}]}}""")))
+                return String(r.out)
+            }
+            trees.write(a.resolve(".git/config"), "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = $url\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n".toByteArray())
+            tries("git", "push", "origin", "HEAD:refs/heads/main").let { check("factory_push_branch" in it && "\"ok\": false" in it, "git push fails and names the tool", it); println("        $it") }
+            tries("gh", "pr", "create").let { check("factory_open_pull" in it && "\"ok\": false" in it, "gh too", it) }
+
+            trees.write(a.resolve("a5.txt"), "a\n".toByteArray()); git.commitAll(a, "Fifth", home)
             val unpushed = git.head(a, home)
             git.removeWorktree(main("alice"), a, home, keepUnpushed = true)
             check(!trees.exists(a), "a removed run is gone")

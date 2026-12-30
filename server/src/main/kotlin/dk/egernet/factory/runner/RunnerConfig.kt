@@ -24,12 +24,14 @@ data class RunnerConfig(
     val tmpBytes: Long = 1L shl 30,
     /** The most a work tree (tree, homes and caches together) may take before its containers are stopped. */
     val workMaxBytes: Long = 20L shl 30,
+    /** The most new commits may take on their way from a work tree to the server's repository. */
+    val pushMaxBytes: Long = 1L shl 30,
     /** Nothing starts, and writers are stopped, when the file system has less free space than this. */
     val minFreeBytes: Long = 2L shl 30,
     val diskCheckSeconds: Long = 15,
     /** Work trees that can exist at the same time; needs `slots * 65536` subordinate ids. */
     val slots: Int = 1024,
-    /** Start nothing while this user can connect to ports of this host (packaging/deb/runner-firewall). */
+    /** Start nothing while this user can connect to this host or to private addresses (packaging/deb/runner-firewall). */
     val checkFirewall: Boolean = true,
 ) {
     companion object {
@@ -52,6 +54,7 @@ data class RunnerConfig(
                 agentPids = long("AGENT_PIDS", 32)?.toInt() ?: d.agentPids,
                 tmpBytes = long("TMP_MB", 16)?.let { it shl 20 } ?: d.tmpBytes,
                 workMaxBytes = long("WORK_MAX_MB", 16)?.let { it shl 20 } ?: d.workMaxBytes,
+                pushMaxBytes = long("PUSH_MAX_MB", 1)?.let { it shl 20 } ?: d.pushMaxBytes,
                 minFreeBytes = long("MIN_FREE_MB", 0)?.let { it shl 20 } ?: d.minFreeBytes,
                 diskCheckSeconds = long("DISK_CHECK_SECONDS", 1) ?: d.diskCheckSeconds,
                 slots = long("SLOTS", 1)?.toInt() ?: d.slots,

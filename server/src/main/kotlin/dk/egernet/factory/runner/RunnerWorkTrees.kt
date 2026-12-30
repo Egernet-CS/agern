@@ -21,6 +21,11 @@ object WorkPaths {
     val ROOT: Path = Path.of("/agern/workspaces")
     /** Not a possible user name. */
     const val SCRATCH = "~scratch"
+    /** Throw-away repositories of the server; not a possible user name either. */
+    const val GIT = "~git"
+    /** The server's repository of [repo] for [user] (docs/ARCHITECTURE.md §9 "Repositories of the server"). */
+    fun broker(user: String, repo: String): Path = ROOT.resolve(user).resolve(repo).resolve("git")
+    fun isBroker(p: Path): Boolean = p.startsWith(ROOT) && ROOT.relativize(p).let { (it.nameCount == 3 && it.endsWith("git")) || (it.nameCount == 2 && it.startsWith(GIT)) }
     const val DROPS = "/agern/drops"
     const val FILES = "/agern/files"
 
@@ -29,8 +34,8 @@ object WorkPaths {
         val rel = p.normalize().let { if (it.startsWith(ROOT)) ROOT.relativize(it) else throw GitException("Not a work tree: $p") }
         val names = rel.map { it.toString() }
         val n = when {
-            names.size >= 2 && names[0] == SCRATCH -> 2
-            names.size >= 3 && names[2] == "main" -> 3
+            names.size >= 2 && (names[0] == SCRATCH || names[0] == GIT) -> 2
+            names.size >= 3 && (names[2] == "main" || names[2] == "git") -> 3
             names.size >= 4 -> 4
             else -> throw GitException("Not a work tree: $p")
         }
@@ -57,27 +62,19 @@ class RunnerWorkTrees(private val client: RunnerClient) : WorkTrees {
     companion object {
         /** Where the review output of a run is seen in its work tree. */
         const val OUT_DIR = ".agern-run/review"
-        /** Commands that talk to a remote; the others run without a network. */
-        private val REMOTE = setOf("clone", "fetch", "push", "submodule", "ls-remote")
-    }
-
-    private fun needsNetwork(args: List<String>): Boolean {
-        var i = 0
-        while (i < args.size) {
-            if (args[i] == "-c" || args[i] == "-C") { i += 2; continue }
-            if (!args[i].startsWith("-")) return args[i] in REMOTE
-            i++
-        }
-        return false
     }
 
     private fun request(cwd: Path, args: List<String>, env: Map<String, String>, timeoutSec: Long, merge: Boolean): GitRun {
         val (work, dir) = WorkPaths.split(cwd)
-        return GitRun(work, dir, args, env - "HOME" - "PATH", needsNetwork(args), timeoutSec * 1000, merge)
+        return GitRun(work, dir, args, env - "HOME" - "PATH", timeoutSec * 1000, merge)
     }
 
     override fun git(cwd: Path?, args: List<String>, env: Map<String, String>, stdin: String?, timeoutSec: Long): Pair<Int?, String> {
-        val r = client.run(request(requireNotNull(cwd), args, env, timeoutSec, true), stdin?.let { ByteArrayInputStream(it.toByteArray()) })
+        if (WorkPaths.isBroker(requireNotNull(cwd))) return broker(cwd, args, null, stdin, timeoutSec)
+        return output(args, client.run(request(cwd, args, env, timeoutSec, true), stdin?.let { ByteArrayInputStream(it.toByteArray()) }))
+    }
+
+    private fun output(args: List<String>, r: RunnerOutput): Pair<Int?, String> {
         // Output beyond the limit would be parsed as if it were complete.
         if (r.truncated) throw GitException("git ${args.firstOrNull()} wrote too much output")
         return (if (r.exit.timedOut) null else r.exit.code) to r.text()
@@ -176,6 +173,19 @@ class RunnerWorkTrees(private val client: RunnerClient) : WorkTrees {
         } catch (e: RunnerException) {
             if (e.code != "no_work") throw e
         }
+    }
+
+    override fun broker(repo: Path, args: List<String>, remote: Remote?, stdin: String?, timeoutSec: Long): Pair<Int?, String> =
+        output(args, client.run(BrokerGit(WorkPaths.work(repo), args, remote, timeoutSec * 1000), stdin?.let { ByteArrayInputStream(it.toByteArray()) }))
+
+    override fun give(repo: Path, to: Path, refs: List<RefMap>, prune: Boolean, gitDir: Boolean) {
+        val (work, dir) = WorkPaths.split(to)
+        client.call(BrokerGive(WorkPaths.work(repo), work, dir, refs, prune, gitDir))
+    }
+
+    override fun take(from: Path, commit: String, repo: Path) {
+        val (work, dir) = WorkPaths.split(from)
+        client.call(BrokerTake(work, dir, commit, WorkPaths.work(repo)))
     }
 
     override fun rename(from: Path, to: Path) { client.call(WorkRename(WorkPaths.work(from), WorkPaths.work(to))) }

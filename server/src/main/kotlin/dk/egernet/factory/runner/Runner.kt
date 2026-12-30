@@ -62,15 +62,25 @@ class Runner(private val cfg: RunnerConfig) {
         cfg.cgroupParent == null -> "the runner has no cgroup to put limits on (AGERN_RUNNER_CGROUP_PARENT)"
         rootfs() == null -> "there is no agent image; build it with 'sudo agern agent-image build'"
         store.freeSpace() < cfg.minFreeBytes -> "the runner's disk is almost full"
-        cfg.checkFirewall && !firewalled() -> "the firewall rule that keeps containers from this host's ports is missing; 'sudo systemctl restart agern-runner' sets it again"
+        cfg.checkFirewall && !firewalled() -> "the firewall rules that keep containers from this host and from private addresses are missing; 'sudo systemctl restart agern-runner' sets it again"
         else -> null
     }
 
     /**
-     * The rule refuses this user every connection to this host, so one to a port of our own must fail. Checked before
-     * every agent and sandbox: reloading the host's firewall can remove the rule.
+     * The rules refuse this user every connection to this host, so one to a port of our own must fail, and every one to a
+     * special address, so one to an address nobody has (RFC 5737) must be refused at once, not go out and wait. Checked
+     * before every agent and sandbox, and while they run: reloading the host's firewall can remove the rules.
      */
-    private fun firewalled(): Boolean = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { s ->
+    private fun firewalled(): Boolean = hostClosed() && try {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress("192.0.2.1", 9), 1000) }
+        false
+    } catch (_: java.net.SocketTimeoutException) {
+        false
+    } catch (_: IOException) {
+        true
+    }
+
+    private fun hostClosed(): Boolean = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { s ->
         try {
             java.net.Socket().use { it.connect(s.localSocketAddress, 1000) }
             false
@@ -79,6 +89,7 @@ class Runner(private val cfg: RunnerConfig) {
         }
     }
 
+    private fun needFirewall() { if (cfg.checkFirewall && !firewalled()) ready() }
     private fun ready() { problem()?.let { throw RunnerException("unavailable", "Agents cannot start: $it") } }
 
     /** `images/agent` is a link the installer sets to the unpacked root file system of the current agent image. */
@@ -151,6 +162,9 @@ class Runner(private val cfg: RunnerConfig) {
             is WorkTransfer -> { transfer(r); c.ok() }
             is WorkExport -> { export(r); c.ok() }
             is GitRun -> git(r, c)
+            is BrokerGit -> broker(r, c)
+            is BrokerGive -> { give(r); c.ok() }
+            is BrokerTake -> { take(r); c.ok() }
 
             is FileStatOp -> {
                 val out = script(r.work, STAT, listOf(Names.relative(r.path), if (r.follow) "1" else "0"), area = r.area, readOnly = true)
@@ -290,20 +304,106 @@ class Runner(private val cfg: RunnerConfig) {
 
     private fun git(r: GitRun, c: Conn) {
         val slot = store.slot(r.work)
-        val env = envFile(Names.env(r.env) + ("HOME" to "/tmp"))
+        val env = envFile(BrokerScripts.withoutCredential(Names.env(r.env)) + mapOf("HOME" to "/tmp", "GIT_NO_REPLACE_OBJECTS" to "1", "GIT_GRAFT_FILE" to "/nonexistent/grafts"))
         try {
             val name = toolName()
-            val argv = toolArgs(name, slot, listOf(area(slot, r.work, "tree", false)), workdir(r.work, r.dir), gitArgs(Names.args(r.args)), env, r.network, r.work)
+            val argv = toolArgs(name, slot, listOf(area(slot, r.work, "tree", false)), workdir(r.work, r.dir), gitArgs(Names.args(r.args)), env, false, r.work)
             stream(argv, Active(name, slot, null), c, r.merge, r.timeoutMs.coerceIn(1000, 3_600_000))
         } finally {
             Files.deleteIfExists(env)
         }
     }
 
+    // ---------------------------------------------------------------- the server's repositories
+
+    /** The `podman run` of a command in the server's repository [repo]: that directory is all it sees. */
+    private fun brokerArgs(name: String, repo: String, slot: Int, script: String, args: List<String>, env: Path? = null, network: Boolean = false): List<String> =
+        toolArgs(name, slot, listOf(Bind(store.tree(slot), workdir(repo, ""))), workdir(repo, ""), listOf("sh", "-c", script, "sh") + args, env, network, repo)
+
+    private fun broker(r: BrokerGit, c: Conn) {
+        val args = Names.args(r.args)
+        if (args.firstOrNull() !in BrokerScripts.COMMANDS) throw ProtocolException("invalid git command")
+        if (r.remote != null && r.remote.url !in args) throw ProtocolException("the command is not about this address")
+        if (r.remote != null) { space(); needFirewall() }
+        val env = envFile(BrokerScripts.env(r.remote))
+        try {
+            val slot = store.createBroker(r.work)
+            val name = toolName()
+            stream(brokerArgs(name, r.work, slot, BrokerScripts.GIT, args, env, r.remote != null), Active(name, slot, null), c, true, r.timeoutMs.coerceIn(1000, 3_600_000))
+        } finally {
+            Files.deleteIfExists(env)
+        }
+    }
+
+    /** Runs a tool container to its end with [input]; its stdout. */
+    private fun output(argv: List<String>, what: String, input: String = ""): String {
+        val p = start(argv)
+        val err = drain(p.errorStream)
+        val writer = Thread { runCatching { p.outputStream.use { it.write(input.toByteArray()) } } }.apply { isDaemon = true; start() }
+        val out = p.inputStream.readNBytes(64 shl 20)
+        if (!p.waitFor(10, TimeUnit.MINUTES)) { p.destroyForcibly(); throw RunnerException("timeout", "$what did not finish") }
+        writer.join(1000)
+        if (p.exitValue() != 0) throw RunnerException("failed", "$what failed: ${err().takeLast(800).trim()}")
+        return String(out, Charsets.UTF_8)
+    }
+
+    /** `<object> <ref>` lines. What a tree answers is an agent's to choose, so anything else is dropped. */
+    private fun refs(out: String): Map<String, String> = out.lineSequence().mapNotNull { l ->
+        val sha = l.substringBefore(' ')
+        if (SHA.matches(sha) && ' ' in l) l.substringAfter(' ') to sha else null
+    }.toMap()
+    private val SHA = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$")
+
+    private fun give(r: BrokerGive) {
+        space()
+        val from = store.brokerSlot(r.work)
+        val to = store.create(Names.work(r.to))
+        val what = "Bringing the repository into the work tree"
+        for (m in r.refs) { Names.ref(m.src); Names.ref(m.dst) }
+        fun tree(script: String) = toolArgs(toolName(), to, listOf(area(to, r.to, "tree", false)), workdir(r.to, ""),
+            listOf("sh", "-c", script, "sh", Names.relative(r.toDir), if (r.gitDir) "git" else ""), null, false, r.to)
+        val ours = refs(output(brokerArgs(toolName(), r.work, from, BrokerScripts.BROKER_REFS, emptyList()), what))
+        val theirs = refs(output(tree(BrokerScripts.TREE_REFS), what))
+        val changed = r.refs.filter { m ->
+            val sha = ours[m.src] ?: throw RunnerException("no_ref", "The repository has no ${m.src}")
+            if (m.dst.startsWith("refs/tags/")) m.dst !in theirs else theirs[m.dst] != sha
+        }
+        val wanted = r.refs.mapTo(HashSet()) { it.dst }
+        val gone = if (!r.prune) emptyList() else theirs.keys.filter { it.startsWith("refs/remotes/origin/") && it != "refs/remotes/origin/HEAD" && it !in wanted }
+        if (changed.isNotEmpty()) {
+            val revs = changed.map { it.src }.distinct() + theirs.values.distinct().map { "^$it" }
+            pipe(brokerArgs(toolName(), r.work, from, BrokerScripts.GIVE, emptyList()), tree(BrokerScripts.TREE_BUNDLE), what, revs.joinToString("\n", postfix = "\n"))
+        }
+        // First what is gone: its name may be in the way of a new one.
+        if (gone.isNotEmpty()) output(tree(BrokerScripts.TREE_UPDATE), what, gone.joinToString("") { "delete $it\n" })
+        if (changed.isNotEmpty()) output(tree(BrokerScripts.TREE_UPDATE), what, changed.joinToString("") { "update ${it.dst} ${ours[it.src]}\n" })
+    }
+
+    private fun take(r: BrokerTake) {
+        space()
+        val from = store.slot(r.from)
+        val commit = Names.commit(r.commit)
+        val to = store.createBroker(r.work)
+        val what = "Taking the commits from the work tree"
+        val ours = refs(output(brokerArgs(toolName(), r.work, to, BrokerScripts.BROKER_REFS, emptyList()), what))
+        if (ours["refs/agern/in/$commit"] == commit) return
+        val revs = listOf("HEAD") + ours.values.distinct().filter { it != commit }.map { "^$it" }
+        val env = envFile(mapOf("HOME" to "/tmp", "GIT_NO_REPLACE_OBJECTS" to "1", "GIT_GRAFT_FILE" to "/nonexistent/grafts"))
+        try {
+            pipe(
+                toolArgs(toolName(), from, listOf(area(from, r.from, "tree", false)), workdir(r.from, r.fromDir),
+                    gitArgs(listOf("bundle", "create", "-q", "-", "--ignore-missing", "--stdin")), env, false, r.from),
+                brokerArgs(toolName(), r.work, to, BrokerScripts.TAKE, listOf(commit, "${cfg.pushMaxBytes}")), what, revs.joinToString("\n", postfix = "\n"),
+            )
+        } finally {
+            Files.deleteIfExists(env)
+        }
+    }
+
     /** Runs [producer] with its stdout as the stdin of [consumer]: two containers, neither of which sees the other's tree. */
-    private fun pipe(producer: List<String>, consumer: List<String>, what: String) {
+    private fun pipe(producer: List<String>, consumer: List<String>, what: String, input: String = "") {
         val a = start(producer)
-        a.outputStream.close()
+        Thread { runCatching { a.outputStream.use { it.write(input.toByteArray()) } } }.apply { isDaemon = true; start() }
         val aErr = drain(a.errorStream)
         val b = start(consumer)
         val bErr = drain(b.errorStream)
@@ -311,6 +411,11 @@ class Runner(private val cfg: RunnerConfig) {
         try {
             runCatching { a.inputStream.use { i -> b.outputStream.use { o -> i.copyTo(o, COPY) } } }
             if (!a.waitFor(30, TimeUnit.MINUTES) || !b.waitFor(30, TimeUnit.MINUTES)) throw RunnerException("timeout", "$what did not finish")
+            // Said by the side that checks: the other one only sees that nobody reads any more.
+            when (b.exitValue()) {
+                46 -> throw RunnerException("too_large", "The new commits are larger than the limit of ${cfg.pushMaxBytes shr 20} MB (AGERN_RUNNER_PUSH_MAX_MB)")
+                47 -> if (a.exitValue() == 0) throw RunnerException("unexpected", "The work tree is not at the expected commit any more")
+            }
             if (a.exitValue() != 0) throw RunnerException("failed", "$what failed: ${aErr().takeLast(800).trim()}")
             if (b.exitValue() != 0) throw RunnerException("failed", "$what failed: ${bErr().takeLast(800).trim()}")
         } finally {
@@ -335,7 +440,8 @@ class Runner(private val cfg: RunnerConfig) {
 
     private fun export(r: WorkExport) {
         space()
-        val from = store.slot(r.from)
+        val ours = r.from == Names.place(r.from) && runCatching { Names.broker(r.from) }.isSuccess
+        val from = if (ours) store.brokerSlot(r.from) else store.slot(r.from)
         if (store.find(r.to) != null) throw RunnerException("exists", "The work tree ${r.to} exists already")
         val to = store.create(r.to)
         pipe(
@@ -353,7 +459,7 @@ class Runner(private val cfg: RunnerConfig) {
         if (active.values.any { it.session == session }) throw RunnerException("running", "This session has a running agent already")
         if (r.tool !in setOf("claude", "codex")) throw ProtocolException("invalid tool")
         // Everything is checked before anything is made.
-        val vars = Names.env(r.env)
+        val vars = BrokerScripts.withoutCredential(Names.env(r.env))
         val args = Names.args(r.args)
         r.homeFiles.keys.forEach { Names.relative(it, false) }
         val slot = store.slot(r.work)
@@ -507,17 +613,19 @@ class Runner(private val cfg: RunnerConfig) {
         throw RunnerException("busy", "The work tree is still in use")
     }
 
-    /** Stops the agents and sandboxes of trees over the limit, and all writers when the disk is nearly full (a watchdog, not a quota). */
+    /** Stops the agents and sandboxes of trees over the limit, and all of them when the disk is nearly full (a watchdog, not a quota) or the firewall rules are gone. */
     private fun watchDisk() {
         while (true) {
             Thread.sleep(cfg.diskCheckSeconds * 1000)
             runCatching {
                 val low = store.freeSpace() < cfg.minFreeBytes
+                val open = (active.isNotEmpty() || boxes.isNotEmpty()) && cfg.checkFirewall && !firewalled()
                 val agentsOf = active.values.filter { it.session != null && it.slot != null }.groupBy { it.slot!! }
                 val boxesOf = boxes.entries.groupBy({ it.value }, { it.key })
                 for (slot in agentsOf.keys + boxesOf.keys) {
                     val agents = agentsOf[slot].orEmpty()
                     val why = when {
+                        open -> "the firewall rules for containers are gone"
                         low -> "the runner's disk is almost full"
                         store.diskUsage(slot) > cfg.workMaxBytes -> "the work tree is larger than the limit of ${cfg.workMaxBytes shr 20} MB"
                         else -> continue
@@ -538,7 +646,7 @@ class Runner(private val cfg: RunnerConfig) {
             is SbNetwork -> { podman.createNetwork(Names.sandbox(r.name), Names.labels(r.labels)); c.ok() }
             is SbStart -> {
                 space(); requireLimits()
-                if (cfg.checkFirewall && !firewalled()) ready()
+                needFirewall()
                 val (spec, slot) = spec(r)
                 boxes[spec.name] = slot
                 podman.startContainer(spec); linkMember(r); c.ok()
@@ -637,6 +745,7 @@ private val SECRET_KEY = Regex("TOKEN|SECRET|PASSWORD|KEY$|GIT_CONFIG_VALUE")
 
 /** The credentials in [r]: secret variables (of `AUTHORIZATION: basic <value>` the value) and the texts in a login file. */
 internal fun secretsIn(r: Request): List<String> {
+    if (r is BrokerGit) return listOfNotNull(r.remote?.token).flatMap { listOf(it, BrokerScripts.basic(it)) }
     val env = when (r) { is AgentStart -> r.env; is GitRun -> r.env; is SbStart -> r.env; is SbExec -> r.env; else -> return emptyList() }
     fun strings(e: JsonElement): List<String> = when (e) {
         is kotlinx.serialization.json.JsonObject -> e.values.flatMap(::strings)

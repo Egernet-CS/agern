@@ -102,8 +102,7 @@ class AgentCommandTest {
         val env = AgentCommand.environment(spec, "/usr/bin:/bin")
         assertEquals(
             setOf("PATH", "HOME", "LANG", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME",
-                "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GH_TOKEN",
-            "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2",
+                "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL",
                 "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"),
             env.keys,
         )
@@ -115,15 +114,13 @@ class AgentCommandTest {
         assertEquals(61 * 60_000L, cfg.copy(stageTimeoutMs = 60 * 60_000L).mcpToolTimeoutMs)
         assertEquals("/data/homes/alice", env["HOME"])
         assertEquals("sk-ant-oat-x", env["CLAUDE_CODE_OAUTH_TOKEN"])
-        assertEquals("http.https://github.com/.extraheader", env["GIT_CONFIG_KEY_0"])
-        val basic = env["GIT_CONFIG_VALUE_0"]!!.removePrefix("AUTHORIZATION: basic ")
-        assertEquals("x-access-token:ghp_secret", String(Base64.getDecoder().decode(basic)))
-        // SSH URLs (as in many .gitmodules) are rewritten to HTTPS: Agern has no SSH key.
-        assertEquals("3", env["GIT_CONFIG_COUNT"])
-        assertEquals("url.https://github.com/.insteadOf", env["GIT_CONFIG_KEY_1"])
-        assertEquals("git@github.com:", env["GIT_CONFIG_VALUE_1"])
-        assertEquals("url.https://github.com/.insteadOf", env["GIT_CONFIG_KEY_2"])
-        assertEquals("ssh://git@github.com/", env["GIT_CONFIG_VALUE_2"])
+        // Nothing of GitHub's: agents have no access of their own.
+        assertTrue(env.values.none { "ghp_secret" in it || Base64.getEncoder().encodeToString("x-access-token:ghp_secret".toByteArray()) in it }, env.toString())
+        // Development only, trees on this host: the server's own git.
+        val own = AgentCommand.gitAuthEnvironment("ghp_secret", "https://github.com/")
+        assertEquals("http.https://github.com/.extraheader", own["GIT_CONFIG_KEY_0"])
+        assertEquals("x-access-token:ghp_secret", String(Base64.getDecoder().decode(own["GIT_CONFIG_VALUE_0"]!!.removePrefix("AUTHORIZATION: basic "))))
+        assertEquals(listOf("3", null), listOf(own["GIT_CONFIG_COUNT"], own["GH_TOKEN"]))
         // Without a token the rewrite still applies (public repositories over HTTPS), with no auth header.
         assertEquals(
             mapOf(

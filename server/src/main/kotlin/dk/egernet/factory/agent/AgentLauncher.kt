@@ -50,8 +50,6 @@ data class LaunchSpec(
     val disallowedTools: List<String> = emptyList(),
     /** Full JSON for `--mcp-config` (contains the per-process bearer token). */
     val mcpConfigJson: String,
-    /** Host prefix for git's http.extraheader, e.g. `https://github.com/`. */
-    val gitHost: String = "https://github.com/",
     /**
      * The CLI's MCP tool-call and idle timeouts in milliseconds ([dk.egernet.factory.Config.mcpToolTimeoutMs]), so a
      * long sandbox command is not abandoned by the client (docs/ARCHITECTURE.md §6 "Agent environment").
@@ -133,27 +131,24 @@ object AgentCommand {
             "api_key" -> env["ANTHROPIC_API_KEY"] = spec.identity.claude.value
             else -> env["CLAUDE_CODE_OAUTH_TOKEN"] = spec.identity.claude.value
         }
-        env += gitEnvironment(spec.identity, spec.gitHost)
+        // No credential for GitHub: only the server talks to it (docs/ARCHITECTURE.md §9 "Repositories of the server").
+        env += gitEnvironment(spec.identity)
         // Never overrides what the launcher itself sets (credentials, PATH, HOME).
         for ((k, v) in spec.extraEnv) env.putIfAbsent(k, v)
         return env
     }
 
-    /** Git authentication through environment-only config; nothing is written to .git/config or URLs. */
-    fun gitEnvironment(id: AgentIdentity, gitHost: String): Map<String, String> {
-        val env = linkedMapOf(
-            "GIT_TERMINAL_PROMPT" to "0",
-            "GIT_AUTHOR_NAME" to id.displayName,
-            "GIT_COMMITTER_NAME" to id.displayName,
-            "GIT_AUTHOR_EMAIL" to authorEmail(id),
-            "GIT_COMMITTER_EMAIL" to authorEmail(id),
-        )
-        env.putAll(gitAuthEnvironment(id.githubToken, gitHost))
-        return env
-    }
+    /** Who commits; nothing secret. */
+    fun gitEnvironment(id: AgentIdentity): Map<String, String> = linkedMapOf(
+        "GIT_TERMINAL_PROMPT" to "0",
+        "GIT_AUTHOR_NAME" to id.displayName,
+        "GIT_COMMITTER_NAME" to id.displayName,
+        "GIT_AUTHOR_EMAIL" to authorEmail(id),
+        "GIT_COMMITTER_EMAIL" to authorEmail(id),
+    )
 
     /**
-     * The part of [gitEnvironment] that sets up git's access to [gitHost] (also used without an agent identity):
+     * Git's access to [gitHost] for the server's own commands when the trees are on this host (development only):
      * SSH URLs of that host (`git@<host>:…`, `ssh://git@<host>/…`, common in `.gitmodules`) are rewritten to HTTPS,
      * since Agern has no SSH key, and with a GitHub [token] HTTPS requests authenticate with it. The rewrite applies
      * without a token too, so public repositories still work.
@@ -176,7 +171,6 @@ object AgentCommand {
             env["GIT_CONFIG_KEY_$i"] = key
             env["GIT_CONFIG_VALUE_$i"] = value
         }
-        if (token != null) env["GH_TOKEN"] = token
         return env
     }
 

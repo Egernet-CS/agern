@@ -5,7 +5,7 @@ import json, os, socket, struct, sys, threading
 SOCKET = os.environ.get("RUNNER_SOCKET", "/run/agern-runner/runner.sock")
 
 
-def call(request, stdin=b"", version=1, raw=None):
+def call(request, stdin=b"", version=2, raw=None):
     s = socket.socket(socket.AF_UNIX)
     s.connect(SOCKET)
     f = s.makefile("rb")
@@ -27,7 +27,7 @@ def call(request, stdin=b"", version=1, raw=None):
     if t is None:
         return {"reply": {"ok": False, "code": "closed"}}
     res = {"reply": json.loads(d)}
-    streams = request and request["op"] in ("git", "file.read", "file.write", "file.append", "drop.put", "blob.put", "agent.start", "home.read", "home.list", "sandbox.exec")
+    streams = request and request["op"] in ("git", "broker.git", "file.read", "file.write", "file.append", "drop.put", "blob.put", "agent.start", "home.read", "home.list", "sandbox.exec")
     if not res["reply"]["ok"] or not streams:
         return res
 

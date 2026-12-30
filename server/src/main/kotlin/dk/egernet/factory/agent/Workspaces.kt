@@ -258,6 +258,8 @@ class Workspaces(
                 }
             }
         }
+        // Runs of the member are made from it, so the server notes whose clone it is.
+        git.setOrigin(dir, github.cloneUrl(cfg.githubOrg, m.repository), m.baseBranch)
         recordMember(id.username, repo, ClonedMember(m.directory, m.repository, submodule = true))
         return null
     }
@@ -507,7 +509,7 @@ class Workspaces(
     fun reapAllRunWorktrees(live: (UUID) -> Boolean): List<UUID> {
         val removed = mutableListOf<UUID>()
         for (user in trees.list(root)) {
-            if (user == dk.egernet.factory.runner.WorkPaths.SCRATCH && trees.isolated) { trees.list(root.resolve(user)).forEach { runCatching { trees.delete(root.resolve(user).resolve(it)) } }; continue }
+            if (user in setOf(dk.egernet.factory.runner.WorkPaths.SCRATCH, dk.egernet.factory.runner.WorkPaths.GIT) && trees.isolated) { trees.list(root.resolve(user)).forEach { runCatching { trees.delete(root.resolve(user).resolve(it)) } }; continue }
             val userDir = root.resolve(user)
             if (!trees.isolated && !trees.isDirectory(userDir) || runCatching { requireSafeSegment(user, "username") }.isFailure) continue
             for (repo in trees.list(userDir)) {
