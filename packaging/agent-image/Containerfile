@@ -15,7 +15,7 @@ ARG CODEX_VERSION=0.180.0
 RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' >/etc/apt/apt.conf.d/80agern-retries \
  && apt-get update --error-on=any \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git jq less make patch procps python3 gh ripgrep socat unzip xz-utils zip \
+      bash ca-certificates curl git jq less make patch procps python3 ripgrep socat unzip xz-utils zip \
       nodejs npm chromium fonts-dejavu-core \
  && n=1; until npm install --global --no-fund --no-audit --fetch-retries=5 --fetch-timeout=120000 \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}"; do \
@@ -31,6 +31,16 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https:
 
 # The browser's own sandbox needs user namespaces, which agent containers forbid; the container is the boundary.
 RUN echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox"' >/etc/chromium.d/agern
+
+# Nothing in a container has access to GitHub beyond what is public: Agern fetches, pushes and opens pull requests. Who
+# tries it anyway is told so, by git's credential helper (quit: git asks nobody else) and by a stand-in for gh.
+RUN printf '%s\n' '#!/bin/sh' \
+      'echo "This container has no access to GitHub; Agern has. Use the MCP tools instead: factory_fetch (git fetch and pull), factory_push_branch (git push), factory_open_pull, factory_get_pull, factory_list_pulls, factory_get_issue. In a run, Agern pushes your commits itself." >&2' \
+      'case ${0##*/} in gh) exit 1 ;; esac' '[ "$1" != get ] || echo quit=1' >/usr/local/bin/agern-git-credential \
+ && chmod 0755 /usr/local/bin/agern-git-credential && ln -s agern-git-credential /usr/local/bin/gh \
+ && git config --system credential.helper /usr/local/bin/agern-git-credential \
+ && git config --system --add url.https://github.com/.insteadOf git@github.com: \
+ && git config --system --add url.https://github.com/.insteadOf ssh://git@github.com/
 
 COPY agern-agent /usr/local/bin/agern-agent
 RUN chmod 0755 /usr/local/bin/agern-agent

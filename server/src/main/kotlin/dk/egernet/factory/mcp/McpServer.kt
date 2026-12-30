@@ -52,7 +52,10 @@ class McpServer(
     private val sandboxVms: dk.egernet.factory.sandboxvm.SandboxVmManager? = null,
     /** `factory_list_project_files`: the run's snapshot or, for a chat, the project's current files. */
     private val projectFiles: (suspend (grant: McpGrant) -> String)? = null,
+    private val agentGit: dk.egernet.factory.agent.AgentGit? = null,
 ) {
+    private fun git() = agentGit ?: throw dk.egernet.factory.conflict("Not available on this server")
+
     private val publicUrl = cfg.publicUrl.trimEnd('/')
     private val org = cfg.githubOrg
     private val instance = McpIdentity.instance(cfg.publicUrl)
@@ -92,6 +95,26 @@ class McpServer(
             schema(Triple("state", "state", "open (default), closed or all"))),
         Tool("factory_get_issue", "Get one issue of this project with its body and comments.",
             schema(Triple("number", "integer", "Issue number"), required = listOf("number"))),
+        Tool("factory_list_pulls", "List pull requests of this project's repository into its base branch (or another one), newest first.",
+            schema(Triple("state", "state", "open (default), closed or all"), Triple("base", "string", "Only pull requests into this branch"),
+                Triple("directory", "string", "Workspace projects: the member's directory"))),
+        Tool("factory_get_pull", "Get one pull request of this project with its description, conversation, head commit and checks.",
+            schema(Triple("number", "integer", "Pull request number"), Triple("directory", "string", "Workspace projects: the member's directory"),
+                required = listOf("number"))),
+        Tool("factory_fetch", "Fetch from GitHub into your checkout; use it instead of git fetch or git pull, which have no access. " +
+            "Updates origin/<branch> (the project's base branch by default), or refs/agern/pull/<n> for a pull request. Your own branch " +
+            "and files do not change: merge or read the fetched commits with git yourself.",
+            schema(Triple("branch", "string", "Branch to fetch; the base branch by default"), Triple("pullNumber", "integer", "Fetch the head of this pull request instead"),
+                Triple("directory", "string", "Workspace projects: the member's directory"))),
+        Tool("factory_push_branch", "Have Agern push the branch checked out here to GitHub under the same name; use it instead of git push, which has " +
+            "no access. Only when the person asks for it. Only commits are pushed, never by force, and only a new branch or one this tool " +
+            "pushed before: never a base, release or run branch. When the branch changes protected files (workflows, agent " +
+            "instructions, .agern/) the person first confirms that commit in Agern's web UI.",
+            schema(Triple("directory", "string", "Workspace projects: the member's directory"))),
+        Tool("factory_open_pull", "Open a pull request on GitHub from the branch checked out here, which factory_push_branch pushed, into the project's " +
+            "base branch. Only when the person asks for it. Answers with the open one if there is one.",
+            schema(Triple("title", "string", "Title"), Triple("body", "string", "Description (Markdown)"),
+                Triple("directory", "string", "Workspace projects: the member's directory"), required = listOf("title", "body"))),
         Tool("factory_create_issue", "Create an issue in this project's repository.",
             schema(Triple("title", "string", "Issue title"), Triple("body", "string", "Issue body (Markdown)"),
                 Triple("kind", "kind", "feature, bug or task"), required = listOf("title", "body", "kind"))),
@@ -420,6 +443,11 @@ class McpServer(
                     }.ifEmpty { "No issues." }
                 }
                 "factory_get_issue" -> factory.issueForAgent(owner, repo, int("number") ?: return toolError("number is required"))
+                "factory_list_pulls" -> git().listPulls(grant, owner, str("state") ?: "open", str("base"), str("directory"))
+                "factory_get_pull" -> git().getPull(grant, owner, int("number") ?: return toolError("number is required"), str("directory"))
+                "factory_fetch" -> git().fetch(grant, owner, str("branch"), int("pullNumber"), str("directory"))
+                "factory_push_branch" -> confirmations.requestPush(grant, owner, str("directory"))
+                "factory_open_pull" -> git().openPull(grant, owner, str("title") ?: "", str("body") ?: "", str("directory"))
                 "factory_create_issue" -> {
                     if (grant.runId != null) return toolError("Not available to pipeline agents")
                     val i = factory.createIssue(owner, repo, str("title") ?: "", str("body") ?: "", str("kind") ?: "task")

@@ -89,7 +89,7 @@ class RepositoryStore(private val db: Db) {
 
     companion object {
         /** What gives a repository something: never handed on. */
-        val GRANTS = listOf("deploy_keys", "deploy_approvals", "sandbox_approvals", "sandbox_vm_approvals")
+        val GRANTS = listOf("deploy_keys", "deploy_approvals", "sandbox_approvals", "sandbox_vm_approvals", "chat_branches")
 
         /** Every column with the name of one repository, besides [GRANTS] and `repositories`; RepositoriesTest finds new ones. */
         val NAMED = listOf(

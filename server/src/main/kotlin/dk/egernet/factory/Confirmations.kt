@@ -13,6 +13,7 @@ import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.pipeline.Orchestrator
+import dk.egernet.factory.pipeline.ProtectedPaths
 import dk.egernet.factory.sandbox.SandboxAnswer
 import dk.egernet.factory.security.HiddenText
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +43,7 @@ class Confirmations(
     publicUrl: String,
     private val clock: Clock = Clock.systemUTC(),
     private val redact: (String) -> String = { it },
+    private val agentGit: dk.egernet.factory.agent.AgentGit? = null,
 ) {
     private val log = LoggerFactory.getLogger(Confirmations::class.java)
     private val pageUrl = publicUrl.trimEnd('/') + "/confirmations"
@@ -220,6 +222,32 @@ class Confirmations(
         ))
     }
 
+    /** `factory_push_branch`: pushes the chat's branch; when that changes protected files, a person confirms the commit first. */
+    suspend fun requestPush(grant: McpGrant, owner: UserRecord, directory: String?): String {
+        val git = agentGit ?: throw conflict("Pushing is not available")
+        val p = git.preview(grant, owner, directory)
+        if (p.protectedPaths.isEmpty()) return git.push(grant, owner, directory, p)
+        return ask(
+            grant, owner, ConfirmationKind.PUSH_BRANCH, grant.repo,
+            ConfirmationTarget(
+                title = "Push branch ${HiddenText.escape(p.branch)} of ${p.repo}",
+                details = listOfNotNull(
+                    ConfirmationDetailDto("Repository", p.repo, code = true),
+                    ConfirmationDetailDto("Branch", HiddenText.escape(p.branch), code = true),
+                    ConfirmationDetailDto("Commit", p.sha, code = true),
+                    ConfirmationDetailDto("Compared with", p.base, code = true),
+                    protectedDetail(p.protectedPaths.take(ProtectedPaths.MAX_LISTED), p.protectedPaths.size),
+                ),
+                warnings = listOfNotNull(
+                    "It changes ${p.protectedPaths.size} protected file${if (p.protectedPaths.size == 1) "" else "s"}: they decide what runs automatically " +
+                        "or what agents are told. A changed workflow can run on GitHub as soon as it is pushed.",
+                    hiddenPaths(p.protectedPaths),
+                ),
+                link = "/p/${grant.repo}", headSha = p.sha, base = p.base, branch = p.branch, directory = directory, protectedPaths = p.protectedPaths,
+            ),
+        )
+    }
+
     /** Stores the request, or finds the same one still waiting, and answers the agent. */
     private suspend fun ask(grant: McpGrant, owner: UserRecord, kind: String, repo: String, target: ConfirmationTarget): String {
         val now = clock.instant()
@@ -336,6 +364,16 @@ class Confirmations(
                     deploys.exec(user, c.repo, session, t.deployTarget!!, t.command!!, t.timeoutSeconds, t.definitionSha!!)
                 } else deploys.copy(user, c.repo, session, t.deployTarget!!, t.path!!, t.dest!!, t.definitionSha!!, t.fileSha!!)
                 (if (a.isError) ConfirmationStatus.FAILED else ConfirmationStatus.DONE) to a.text
+            }
+            ConfirmationKind.PUSH_BRANCH -> {
+                val git = agentGit ?: throw conflict("Pushing is not available")
+                val session = c.sessionId ?: throw conflict("The chat that asked for it is gone; nothing was done.", "approval_target_changed")
+                val grant = McpGrant(session, user.id, c.repo, null, emptySet())
+                val p = git.preview(grant, user, t.directory)
+                if (p.sha != t.headSha || p.branch != t.branch || p.base != t.base || !t.protectedPaths.orEmpty().containsAll(p.protectedPaths)) {
+                    throw conflict("The branch changed since this was asked for; nothing was pushed.", "approval_target_changed")
+                }
+                ConfirmationStatus.DONE to git.push(grant, user, t.directory, p)
             }
             else -> throw conflict("Unknown kind of confirmation", "conflict")
         }

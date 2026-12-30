@@ -27,6 +27,6 @@ When the owner asks for a change:
 4. Tell the owner that the factory now pushes the commit and has the four reviewers review it again,
    and that only the owner can approve the run afterwards.
 
-Never push, merge, approve, close or comment on anything on GitHub (no `git push`, no `gh pr merge`,
-no `gh` comments): the factory pushes your commits and the owner decides. You cannot approve, cancel or
+Never push, merge, approve, close or comment on anything on GitHub (your container has no
+access to GitHub): the factory pushes your commits and the owner decides. You cannot approve, cancel or
 start runs, and you must not try to work around that.

@@ -24,6 +24,8 @@ data class ConfirmationTarget(
     // Deploys: the approved definition the target was read from, and what is sent
     val deployTarget: String? = null, val definitionSha: String? = null, val command: String? = null, val timeoutSeconds: Long? = null,
     val path: String? = null, val fileSha: String? = null, val dest: String? = null,
+    // A chat's branch: with [headSha] and [base], in the workspace member at [directory]
+    val branch: String? = null, val directory: String? = null, val protectedPaths: List<String>? = null,
 )
 
 data class ConfirmationRecord(

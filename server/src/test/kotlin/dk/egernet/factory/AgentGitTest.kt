@@ -1,0 +1,204 @@
+package dk.egernet.factory
+
+import dk.egernet.factory.agent.AgentIdentity
+import dk.egernet.factory.git.CliGitOps
+import dk.egernet.factory.github.ClaudeCredential
+import dk.egernet.factory.github.GhBranchRules
+import dk.egernet.factory.mcp.McpGrant
+import dk.egernet.factory.mcp.McpRegistry
+import dk.egernet.factory.runner.WorkPaths
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** What an agent can have done on GitHub through its tools (docs/ARCHITECTURE.md §7 "Branches of a chat"), with real git and a remote over HTTP. */
+class AgentGitTest {
+    private val remote = GitRemote("fake-alice")
+    private val runner = LocalRunner()
+    private val tmp: Path = Files.createTempDirectory("agern-agent-git")
+    private val world = TestWorld(
+        gitOps = CliGitOps(System.getenv("PATH"), remote.url, trees = runner.trees, org = "test-org", originsFile = tmp.resolve("origins.json")), runner = runner.client,
+    )
+    private val s = world.services
+    private val alice = world.user("alice")
+    private val bob = world.user("bob")
+    private val main = WorkPaths.ROOT.resolve("alice/demo-app/main")
+    private val first = remote.commit("test-org/demo-app", mapOf("README.md" to "# demo\n"))
+    private val chat = session()
+
+    init {
+        world.github.cloneUrls["demo-app"] = "${remote.url}/test-org/demo-app.git"
+        val id = AgentIdentity("alice", "Alice", "alice", "fake-alice", ClaudeCredential("oauth_token", "x"))
+        val ws = dk.egernet.factory.agent.Workspaces(world.cfg, s.git, world.github, runner.trees)
+        ws.ensureMain(id, "demo-app", "main")
+    }
+
+    @AfterTest fun tearDown() { world.close(); runner.close(); remote.close(); tmp.toFile().deleteRecursively() }
+
+    private fun session(owner: UUID = alice.id): McpGrant =
+        McpGrant(s.sessions.create("demo-app", "chat", "opus", "idle", owner, null).id, owner, "demo-app", null, McpRegistry.CHAT_TOOLS)
+
+    /** The tool's answer, and whether it is an error. */
+    private fun call(tool: String, vararg args: Pair<String, Any>, grant: McpGrant = chat): Pair<Boolean, String> {
+        val body = buildJsonObject {
+            put("jsonrpc", "2.0"); put("id", 1); put("method", "tools/call")
+            put("params", buildJsonObject {
+                put("name", tool)
+                put("arguments", buildJsonObject { args.forEach { (k, v) -> if (v is Int) put(k, v) else put(k, v.toString()) } })
+            })
+        }
+        val r = AppJson.parseToJsonElement(runBlocking { s.mcp.handle(grant, body.toString()) }.second!!).jsonObject["result"]!!.jsonObject
+        val text = r["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        assertFalse("fake-alice" in text || dk.egernet.factory.runner.BrokerScripts.basic("fake-alice") in text, "no answer has the token: $text")
+        return (r["isError"]?.jsonPrimitive?.booleanOrNull == true) to text
+    }
+    private fun refused(part: String, tool: String, vararg args: Pair<String, Any>, grant: McpGrant = chat) {
+        val (error, text) = call(tool, *args, grant = grant)
+        assertTrue(error, text)
+        assertContains(text, part)
+    }
+    private fun ok(tool: String, vararg args: Pair<String, Any>, grant: McpGrant = chat): String = call(tool, *args, grant = grant).let { (e, t) -> assertFalse(e, t); t }
+    private fun sh(script: String) = runner.sh(main, script)
+    private fun commit(file: String, text: String = "x"): String { sh("mkdir -p \"$(dirname '$file')\"; printf '%s\\n' '$text' >'$file'; git add -A; git commit -qm 'Change'"); return sh("git rev-parse HEAD") }
+    private fun tip(branch: String) = runCatching { remote.tip("test-org/demo-app", branch) }.getOrNull()
+    private fun waiting() = runBlocking { s.confirmations.list(alice) }.filter { it.status == ConfirmationStatus.PENDING }
+    private fun confirm() = runBlocking { s.confirmations.confirm(alice, UUID.fromString(waiting().single().id)) }
+
+    @Test
+    fun `a chat's branch is pushed, continued and opened as a pull request, also from another chat of the same user`() {
+        sh("git switch -qc fix/one")
+        val a = commit("a.txt")
+        assertContains(ok("factory_push_branch"), a)
+        assertEquals(a, tip("fix/one"))
+        refused("Nothing to push", "factory_push_branch")
+        world.github.branches.getOrPut("demo-app") { mutableSetOf() } += "fix/one"
+        assertContains(ok("factory_open_pull", "title" to "One", "body" to "Fixes it"), "from `fix/one` into `main`")
+        assertContains(ok("factory_open_pull", "title" to "One", "body" to "Fixes it"), "already open")
+        val b = commit("b.txt")
+        ok("factory_push_branch", grant = session())
+        assertEquals(b, tip("fix/one"))
+        // Somebody else's commits on it are never overwritten; fetched and merged they can go on.
+        val outside = remote.commit("test-org/demo-app", mapOf("c.txt" to "c\n"), "fix/one")
+        commit("d.txt")
+        refused("nothing is ever forced", "factory_push_branch")
+        assertEquals(outside, tip("fix/one"))
+        assertContains(ok("factory_fetch", "branch" to "fix/one"), outside)
+        sh("git merge -q --no-edit origin/fix/one")
+        ok("factory_push_branch")
+        assertEquals(sh("git rev-parse HEAD"), tip("fix/one"))
+    }
+
+    @Test
+    fun `no other branch, tag or repository can be reached`() {
+        commit("a.txt")
+        refused("is a base branch", "factory_push_branch")
+        for (b in listOf("release/1.0", "factory/1-x", "Factory/1-x")) { sh("git switch -qc $b"); refused("belong to Agern", "factory_push_branch"); sh("git switch -q main; git branch -qD $b") }
+        remote.commit("test-org/demo-app", mapOf("x.txt" to "x\n"), "feature/theirs")
+        val theirs = tip("feature/theirs")
+        sh("git switch -qc feature/theirs")
+        refused("exists on GitHub", "factory_push_branch")
+        assertEquals(theirs, tip("feature/theirs"))
+        sh("git tag v1; git checkout -q v1")
+        refused("detached HEAD", "factory_push_branch")
+        // What the repository in the container says about its remote does not matter.
+        sh("git switch -qc mine; git remote set-url origin ${remote.url}/other/repo.git; git config remote.origin.push '+HEAD:refs/heads/main'; git config push.followTags true")
+        world.github.setRules("demo-app", "mine", GhBranchRules(requiredApprovals = 1))
+        refused("rules protect", "factory_push_branch")
+        world.github.setRules("demo-app", "mine", null)
+        ok("factory_push_branch")
+        assertEquals(first, tip("main"))
+        assertEquals(setOf("main", "feature/theirs", "mine"), remote.git("test-org/demo-app", "for-each-ref", "--format=%(refname:short)").lines().toSet())
+        assertTrue(remote.seen.none { "/other/" in it.path })
+        refused("no member checked out", "factory_push_branch", "directory" to "../../bob/demo-app/main")
+        // Another user's chat has a checkout of its own, and this branch is not theirs.
+        assertFalse(dk.egernet.factory.db.ChatBranchStore(s.db).claim("Demo-App", "mine", bob.id, null))
+        refused("was not pushed from a chat", "factory_open_pull", "title" to "x", "body" to "x", grant = chat.also { sh("git switch -qc unpushed") })
+
+        // Counter-test: GitHub would take all of it from whoever has the token.
+        remote.commit("other/repo", mapOf("o.txt" to "o\n"))
+        val token = "-c http.extraheader='Authorization: basic ${dk.egernet.factory.runner.BrokerScripts.basic("fake-alice")}'"
+        for (ref in listOf("refs/heads/main", "refs/heads/feature/theirs", "refs/heads/release/1.0", "refs/tags/v1"))
+            sh("git $token push -q --force ${remote.url}/test-org/demo-app.git HEAD:$ref")
+        sh("git $token push -q ${remote.url}/other/repo.git HEAD:refs/heads/planted")
+        val head = sh("git rev-parse HEAD").trim()
+        assertEquals(listOf(head, head, head), listOf(tip("main"), tip("feature/theirs"), remote.tip("other/repo", "planted")))
+    }
+
+    @Test
+    fun `protected files wait for a person, who confirms exactly that commit`() {
+        sh("git switch -qc ci")
+        val a = commit(".github/workflows/ci.yml", "on: push")
+        assertContains(ok("factory_push_branch"), "Not done yet")
+        assertNull(tip("ci"))
+        assertContains(waiting().single().details.joinToString { it.value }, ".github/workflows/ci.yml")
+        // The branch moves on after the person was asked.
+        val b = commit("later.txt")
+        assertEquals(ConfirmationStatus.LAPSED, confirm().status)
+        assertNull(tip("ci"))
+        ok("factory_push_branch")
+        assertEquals(ConfirmationStatus.DONE, confirm().status)
+        assertEquals(b, tip("ci"))
+        assertTrue(a != b)
+        // Moved away and back through a rename, and in a commit that a later one undoes.
+        sh("git switch -qc quiet main"); commit("CLAUDE.md", "do this")
+        assertContains(ok("factory_push_branch"), "Not done yet")
+        assertNull(tip("quiet"))
+    }
+
+    @Test
+    fun `an agent's git names nothing that the server's git would follow`() {
+        sh("git switch -qc evil")
+        val a = commit("a.txt")
+        sh("printf '#!/bin/sh\\ntouch \"${tmp}/ran\"\\n' >.git/hooks/pre-push; chmod +x .git/hooks/pre-push; " +
+            "git config url.${remote.url}/other/.insteadOf ${remote.url}/test-org/; git config credential.helper '!touch ${tmp}/ran'; git config http.proxy http://127.0.0.1:9")
+        ok("factory_push_branch")
+        assertEquals(a, tip("evil"))
+        assertFalse(Files.exists(tmp.resolve("ran")))
+    }
+
+    @Test
+    fun `reading and fetching are for every agent, pushing only for chats`() {
+        assertTrue(McpRegistry.STAGE_TOOLS.containsAll(setOf("factory_fetch", "factory_get_pull", "factory_list_pulls")))
+        assertTrue((McpRegistry.STAGE_TOOLS + McpRegistry.PERSONAL_TOOLS).none { it in setOf("factory_push_branch", "factory_open_pull") })
+        assertFalse("factory_fetch" in McpRegistry.PERSONAL_TOOLS)
+        val stage = chat.copy(runId = UUID.randomUUID())
+        refused("Only a project chat", "factory_push_branch", grant = stage)
+        refused("Only a project chat", "factory_open_pull", "title" to "x", "body" to "x", grant = stage)
+        refused("has no checkout", "factory_fetch", grant = stage)
+        val moved = remote.commit("test-org/demo-app", mapOf("n.txt" to "n\n"))
+        assertContains(ok("factory_fetch"), moved)
+        assertEquals(moved, sh("git rev-parse origin/main"))
+        assertEquals(first, sh("git rev-parse HEAD"))
+        remote.git("test-org/demo-app", "update-ref", "refs/pull/7/head", moved)
+        ok("factory_fetch", "pullNumber" to 7)
+        assertEquals(moved, sh("git rev-parse refs/agern/pull/7"))
+        for (b in listOf("--upload-pack=x", "a:b", "a b")) refused("Invalid branch name", "factory_fetch", "branch" to b)
+        for (b in listOf("missing", "+main")) refused("find remote ref", "factory_fetch", "branch" to b)
+    }
+
+    @Test
+    fun `an outsider's pull request is data`() {
+        val c = world.github.client("fake-alice")
+        world.github.branches.getOrPut("demo-app") { mutableSetOf() } += "x"
+        val n = c.createPull("test-org", "demo-app", "x", "main", "A title", "A body").number
+        assertContains(ok("factory_list_pulls"), "#$n [open] A title")
+        val text = ok("factory_get_pull", "number" to n)
+        assertContains(text, "A body"); assertContains(text, "Checks: "); assertContains(text, "into main")
+        refused("not found", "factory_get_pull", "number" to 9999)
+        assertFalse("fake-alice" in text)
+    }
+}

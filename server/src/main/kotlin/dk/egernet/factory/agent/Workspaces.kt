@@ -158,6 +158,9 @@ class Workspaces(
         return p
     }
 
+    /** Whether [target] is reached from [base] without a symbolic link. Blocking. */
+    fun plainPath(base: Path, target: Path): Boolean = noSymlinks(base, target)
+
     /** No existing path component from [base] (exclusive) to [target] is a symbolic link the repository could have planted. */
     private fun noSymlinks(base: Path, target: Path): Boolean {
         var p: Path? = target

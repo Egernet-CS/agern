@@ -360,6 +360,10 @@ class AgentManager(
         sessions.get(sessionId)?.let { bus.emitFeed(FeedItem.Session(dto(it), it.contextRepos)) }
     }
 
+    /** The tree each running stage agent works in (a reviewer's own copy). */
+    private val stageTrees = ConcurrentHashMap<UUID, Path>()
+    fun stageTree(sessionId: UUID): Path? = stageTrees[sessionId]
+
     // ------------------------------------------------------------ chat
 
     fun createChat(owner: UserRecord, repo: String, model: String?): SessionRecord {
@@ -1098,6 +1102,7 @@ class AgentManager(
                 review = workspaces.reviewDir(req.owner.username, req.repo, s.id)
                 withContext(Dispatchers.IO) { workspaces.prepareReview(identity, req.repo, req.workDir, s.id, req.role) }
             }
+            stageTrees[s.id] = review ?: req.workDir
             val spec = LaunchSpec(
                 sessionId = s.id, kind = req.role, model = req.model, workDir = req.workDir, home = workspaces.home(req.owner.username),
                 identity = identity, interactive = false, steerable = steerable, resumeClaudeSessionId = req.resumeClaudeSessionId,
@@ -1177,6 +1182,7 @@ class AgentManager(
             l?.proc?.kill()
             return finishStage(s, l, "Could not run agent: ${e.message}")
         } finally {
+            stageTrees.remove(s.id)
             // Normally endStage has already removed the session; if publishing its status threw, correct the feed here.
             if (live.remove(s.id) != null) runCatching { publishFeed(s.id) }
             token?.let { mcp.revoke(it) }

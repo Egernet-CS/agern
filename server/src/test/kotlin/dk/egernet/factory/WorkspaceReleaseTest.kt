@@ -117,7 +117,7 @@ class WorkspaceReleaseTest {
         // An unlabelled issue of a .agern/workspace.yml workspace, two labels, an unreadable member: refused, nothing assigned.
         val missing = assertFailsWith<ApiException> { runBlocking { s.releases.assign(alice, "demo-workspace", listOf(5, 3), yml.id) } }
         assertEquals("member_label_missing", missing.code)
-        assertTrue(missing.message.endsWith("You can set it with `gh issue edit 3 --repo test-org/demo-workspace --add-label \"<label>\"`."), missing.message)
+        assertTrue(missing.message.endsWith("A person sets the labels on the issue's page: https://github.com/test-org/demo-workspace/issues/3"), missing.message)
         assertEquals("member_label_ambiguous", code { s.releases.assign(alice, "demo-workspace", listOf(4), yml.id) })
         val bob = world.user("bob")
         assertEquals("member_not_accessible", code { s.releases.assign(bob, "demo-workspace", listOf(5), yml.id) })
@@ -133,7 +133,7 @@ class WorkspaceReleaseTest {
         suspend fun cmd(t: String) = try { s.factory.handleCommand(chat, alice, t) } catch (e: ApiException) { e.message }
         assertTrue(cmd("/factory release create cmd").contains("Created release \"cmd\""))
         assertTrue(cmd("/factory release add cmd 1").contains("added #1"), cmd("/factory releases"))
-        assertTrue(cmd("/factory release add cmd 3").contains("--add-label \"<label>\""))
+        assertTrue(cmd("/factory release add cmd 3").contains("demo-workspace/issues/3"))
         assertTrue(cmd("/factory release remove 1").contains("Removed #1"))
 
         suspend fun call(token: String, tool: String, args: String): Pair<Boolean, String> {
@@ -149,7 +149,7 @@ class WorkspaceReleaseTest {
         assertFalse(call(chatToken, "factory_assign_issues", """{"release":"chat","issueNumbers":[1,2]}""").first)
         val (err, text) = call(chatToken, "factory_assign_issues", """{"release":"chat","issueNumbers":[3]}""")
         assertTrue(err, text)
-        assertTrue(text.startsWith("Issue #3 has no member label.") && text.contains("gh issue edit 3 --repo test-org/demo-workspace --add-label"), text)
+        assertTrue(text.startsWith("Issue #3 has no member label.") && text.contains("https://github.com/test-org/demo-workspace/issues/3"), text)
         assertFalse(call(chatToken, "factory_unassign_issues", """{"issueNumbers":[2]}""").first)
         assertEquals(listOf(1), s.releaseStore.byName("demo-workspace", "chat")!!.issues.map { it.number })
 

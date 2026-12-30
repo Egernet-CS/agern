@@ -1933,6 +1933,8 @@ object ConfirmationKind {
     /** Only for issues written by someone outside the project (docs/ARCHITECTURE.md §6 "Text from outsiders"). */
     const val START_RUN = "start_run"
     const val ASSIGN_ISSUES = "assign_issues"
+    /** A chat's own branch, when it changes protected files (docs/ARCHITECTURE.md §7 "Branches of a chat"). */
+    const val PUSH_BRANCH = "push_branch"
 }
 
 object ConfirmationStatus {

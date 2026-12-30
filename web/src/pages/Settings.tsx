@@ -567,7 +567,7 @@ function TokenInfo({ kind, scopes }: { kind: 'classic' | 'fine_grained' | null; 
       </p>
       {missingRepo && (
         <Notice tone="warn" title="This token can only see public repositories and cannot push">
-          Create a classic token with the <code>repo</code> and <code>read:org</code> scopes and replace this one.{' '}
+          Create a classic token with the <code>repo</code> scope and replace this one.{' '}
           <TokenHelpLink anchor="projects">What each feature needs</TokenHelpLink>
         </Notice>
       )}

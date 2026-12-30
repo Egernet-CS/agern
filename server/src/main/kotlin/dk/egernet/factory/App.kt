@@ -271,13 +271,18 @@ class Services(
     val mcpTokens = dk.egernet.factory.db.McpTokenStore(db)
     /** Checks the bearer of `POST /mcp`; its `limiter` throttles unknown bearers per client address. */
     val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, cfg.twoFactorRequired, clock)
+    /** What agents need of GitHub that takes a credential (docs/ARCHITECTURE.md §7 "Branches of a chat"). */
+    val agentGit = dk.egernet.factory.agent.AgentGit(
+        cfg, access, workspaces, dk.egernet.factory.db.ChatBranchStore(db), projectBranches, workspaceDefs, agents::stageTree, orchestrator::chatFileGuard,
+    )
     /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
     val confirmations = Confirmations(
-        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact,
+        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact, agentGit,
     )
     val mcp = McpServer(
         confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
         projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
+        agentGit = agentGit,
     )
 
     val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, mcpTokens, auditLog, clock) { accountEnded(it) }

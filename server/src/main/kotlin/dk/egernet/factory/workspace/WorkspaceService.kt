@@ -127,12 +127,12 @@ class WorkspaceService(private val access: Access, private val ttlMillis: Long =
             matching.isEmpty() -> throw conflict(
                 "Issue #${issue.number} has no member label. Add exactly one of these labels on GitHub to say which repository " +
                     "it belongs to: " + state.members.joinToString(", ") { "`${it.label}` (${it.repository})" } + ". " +
-                    labelHint(issue.number, repo, "--add-label"),
+                    labelHint(issue.number, repo),
                 "member_label_missing",
             )
             matching.size > 1 -> throw conflict(
                 "Issue #${issue.number} carries the labels of several members (${matching.joinToString(", ") { it.label }}). " +
-                    "A run changes one member: keep exactly one of them. " + labelHint(issue.number, repo, "--remove-label"),
+                    "A run changes one member: keep exactly one of them. " + labelHint(issue.number, repo),
                 "member_label_ambiguous",
             )
         }
@@ -141,9 +141,9 @@ class WorkspaceService(private val access: Access, private val ttlMillis: Long =
         return resolved
     }
 
-    /** The sentence that tells an agent (or a person) how to fix an issue's member label with `gh`. */
-    private fun labelHint(number: Int, repo: String, flag: String) =
-        "You can set it with `gh issue edit $number --repo $org/$repo $flag \"<label>\"`."
+    /** Where a person changes an issue's labels; agents cannot, so they pass it on. */
+    private fun labelHint(number: Int, repo: String) =
+        "A person sets the labels on the issue's page: https://github.com/$org/$repo/issues/$number"
 
     fun notAccessible(m: WorkspaceMember) = ApiException(
         HttpStatusCode.Forbidden, "member_not_accessible",

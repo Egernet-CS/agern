@@ -22,9 +22,11 @@ test('repo and read:org cover runs, checks and new projects', () => {
 });
 
 test('a missing recommended scope still covers the feature', () => {
-  assert.deepEqual(featureCoverage(feature('projects'), ['repo']), { state: 'covered', missing: [], missingRecommended: ['read:org'] });
-  assert.deepEqual(featureCoverage(feature('projects'), ['admin:org', 'repo']).missingRecommended, []);
-  assert.deepEqual(featureCoverage(feature('projects'), ['repo', 'write:org']).missingRecommended, []);
+  const f = { ...feature('projects'), classic: { required: ['repo'], recommended: ['read:org'] } };
+  assert.deepEqual(featureCoverage(f, ['repo']), { state: 'covered', missing: [], missingRecommended: ['read:org'] });
+  assert.deepEqual(featureCoverage(f, ['admin:org', 'repo']).missingRecommended, []);
+  assert.deepEqual(featureCoverage(f, ['repo', 'write:org']).missingRecommended, []);
+  assert.deepEqual(featureCoverage(feature('projects'), ['repo']).missingRecommended, []);
 });
 
 test('public_repo alone works for public repositories only', () => {
