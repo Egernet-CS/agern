@@ -1095,6 +1095,24 @@ private fun Route.runRoutes(s: Services) {
         call.audit(s, u, "run_merged_anyway", "run $id in ${run.repo}, commit ${req.headSha.take(64)}")
         call.respond(run)
     }
+    // Workflow files a push waits for (docs/ARCHITECTURE.md §6 "Workflow files"): owner only; allowing them asks for the second factor.
+    get("/runs/{id}/workflow-review") { call.respond(s.factory.workflowReview(call.requireUser(s), uuidParam("id"))) }
+    post("/runs/{id}/workflow-review/approve") {
+        val u = call.requireStepUp(s)
+        val id = uuidParam("id")
+        val req = call.receive<dk.egernet.factory.RunWorkflowReviewReq>()
+        val run = s.factory.decideWorkflows(u, id, req.key, allow = true)
+        call.audit(s, u, "run_workflows_allowed", "run $id in ${run.repo}, files ${req.key.take(64)}")
+        call.respond(run)
+    }
+    post("/runs/{id}/workflow-review/reject") {
+        val u = call.requireUser(s)
+        val id = uuidParam("id")
+        val req = call.receive<dk.egernet.factory.RunWorkflowReviewReq>()
+        val run = s.factory.decideWorkflows(u, id, req.key, allow = false)
+        call.audit(s, u, "run_workflows_rejected", "run $id in ${run.repo}, files ${req.key.take(64)}")
+        call.respond(run)
+    }
     post("/runs/{id}/cancel") { call.respond(s.factory.cancelRun(call.requireUser(s), uuidParam("id"))) }
     // A run waiting for the network (docs/ARCHITECTURE.md §6 "Transient failures").
     post("/runs/{id}/network/retry") { call.respond(s.factory.retryRunNow(call.requireUser(s), uuidParam("id"))) }

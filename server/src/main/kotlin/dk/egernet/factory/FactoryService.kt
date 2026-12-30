@@ -514,6 +514,19 @@ class FactoryService(
         return runs.toDto(orchestrator.mergeAnyway(user, runId, headSha))
     }
 
+    /** The workflow files a run's push waits for (docs/ARCHITECTURE.md §6 "Workflow files"), for everybody who sees the run. */
+    suspend fun workflowReview(user: UserRecord, runId: UUID): dk.egernet.factory.RunWorkflowDiffDto {
+        visibleRun(user, runId)
+        val w = withContext(Dispatchers.IO) { runs.workflowReviews.get(runId) } ?: throw notFound("No workflow files wait on this run")
+        return dk.egernet.factory.RunWorkflowDiffDto(w.key, w.diff)
+    }
+
+    /** The owner allows or rejects them. Web only, like [mergeAnywayRun]. */
+    suspend fun decideWorkflows(user: UserRecord, runId: UUID, key: String, allow: Boolean): RunDto {
+        visibleRun(user, runId)
+        return runs.toDto(orchestrator.decideWorkflows(user, runId, key, allow))
+    }
+
     /** The owner's message for the agent of a run that needs a human (docs/ARCHITECTURE.md §6 "Conversation at needs human"). */
     suspend fun talkToRun(user: UserRecord, runId: UUID, text: String): TalkAcceptedDto {
         visibleRun(user, runId)

@@ -372,6 +372,14 @@ class FakeGitOps : GitOps {
         newBlobsError?.let { throw dk.egernet.factory.git.GitException(it) }
         return newBlobsAnswer
     }
+    /** What [workflowFiles] answers for (base branch, the other branch it may come from), and every such question. */
+    @Volatile var workflowAnswer: (String, String?) -> List<dk.egernet.factory.git.WorkflowFile> = { _, _ -> emptyList() }
+    val workflowChecks = CopyOnWriteArrayList<Pair<String, String?>>()
+    override fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, baseBranch: String, alsoFrom: String?, home: Path): List<dk.egernet.factory.git.WorkflowFile> {
+        workflowChecks += baseBranch to alsoFrom
+        return workflowAnswer(baseBranch, alsoFrom)
+    }
+    override fun workflowDiff(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path) = "+on: push\n"
     /** The SHA-1 git blob id of [file]'s content, as `git hash-object` computes it (streamed). */
     override fun blobId(worktree: Path, file: Path, home: Path): String = gitBlobId(file)
     /** When set, [removeWorktree] deletes the directory (like the real one) and records it in [removedWorktrees]. */

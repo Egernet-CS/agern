@@ -805,13 +805,13 @@ class Orchestrator(
         if (run.releaseId != null) {
             throw conflict("This run builds an issue of a release; retry the issue on the release's page", "release_run")
         }
-        if (run.status == RunStatus.NEEDS_HUMAN && run.failureKind == FailureKind.PROJECT_FILE_COMMITTED) {
-            // Nothing was pushed (docs/ARCHITECTURE.md §6 "Project file guard"): the run ends as failed, keeping its local
+        if (run.status == RunStatus.NEEDS_HUMAN && (run.failureKind == FailureKind.PROJECT_FILE_COMMITTED || run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED)) {
+            // Nothing was pushed (docs/ARCHITECTURE.md §6 "Project file guard", "Workflow files"): the run ends as failed, keeping its local
             // branch, and a new run continues from its commits (or starts over), as for a failed run.
             val opts = withContext(Dispatchers.IO) { retryOptions(run) }
             val mode = resolveRetryMode(requested, opts)
             if (mode != RetryMode.CONTINUE && mode != RetryMode.START_OVER) {
-                throw conflict("A run stopped for a committed project file can only be continued or started over", "retry_mode_unavailable")
+                throw conflict("A run whose push was stopped can only be continued or started over", "retry_mode_unavailable")
             }
             if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
             val ended = endRun(run.id, merged = false, proceed = { it.status == RunStatus.NEEDS_HUMAN }) {
@@ -933,8 +933,76 @@ class Orchestrator(
         // Merged or closed on GitHub meanwhile: never a second merge (docs/ARCHITECTURE.md §6 "Pull requests merged or closed on GitHub").
         val run = refuseIfEndedOutside(found)
         if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human")
+        if (run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) throw conflict("The run's latest commits wait for you to allow their workflow files on the run page", "workflow_review_pending")
         if (run.prNumber == null) throw conflict("Run has no pull request to merge")
         return run
+    }
+
+    /**
+     * The owner allows ([allow]) or rejects the workflow files a push was stopped for (docs/ARCHITECTURE.md §6 "Workflow files"):
+     * exactly the set [key] the run page showed. Allowed, the run goes on with what was stopped; rejected, it ends as failed and
+     * can be continued. Web only: no MCP tool or chat command reaches this.
+     */
+    suspend fun decideWorkflows(user: UserRecord, runId: UUID, key: String, allow: Boolean): RunRecord {
+        val found = runs.get(runId) ?: throw notFound("Run not found")
+        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can decide about its workflow files")
+        val run = refuseIfEndedOutside(found)
+        val w = talkLocks.computeIfAbsent(runId) { Mutex() }.withLock {
+            val r = runs.get(runId) ?: throw notFound("Run not found")
+            requireWaiting(r)
+            if (r.reviewState == ReviewState.RUNNING) throw reviewInProgress()
+            r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
+            val w = runs.workflowReviews.get(runId)?.takeIf { it.key == key && it.approvedBy == null }
+                ?: throw conflict("The workflow files changed since you looked, or were decided already. Look at the run again.", "workflow_review_changed")
+            if (allow) {
+                if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
+                if (w.diff == null) throw conflict("The difference is too large to be shown, so it cannot be allowed here", "workflow_diff_too_large")
+                if (!runs.workflowReviews.approve(runId, key, user.username)) throw conflict("The workflow files were decided already", "workflow_review_changed")
+            }
+            w
+        }
+        if (!allow) return rejectWorkflows(user, run, w)
+        log.info("Run {}: {} allowed the workflow files {}", runId, user.username, key.take(12))
+        try {
+            return when {
+                run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED -> resumePush(runId) ?: throw conflict("Run is ${runs.get(runId)?.status}", "run_not_waiting")
+                run.updateAvailable -> update(user, runId)
+                run.reviewState == ReviewState.REQUIRED -> review(user, runId)
+                run.updateOnDemand -> updateFromBase(user, runId)
+                else -> { publish(runId); runs.get(runId)!! }
+            }
+        } catch (e: ApiException) {
+            // Nothing was started: the person is asked again.
+            runs.workflowReviews.reopen(runId, key)
+            throw e
+        }
+    }
+
+    private suspend fun rejectWorkflows(user: UserRecord, run: RunRecord, w: dk.egernet.factory.db.WorkflowReviewRecord): RunRecord {
+        val why = WorkflowGate.rejectedText(w, user.username)
+        val ended = endRun(run.id, merged = false, proceed = { it.status == RunStatus.NEEDS_HUMAN }) {
+            runs.setFailure(run.id, FailureKind.WORKFLOWS_UNAPPROVED, null)
+            runs.setStatus(run.id, RunStatus.FAILED, why)
+        }
+        if (!ended) throw conflict("Run is ${runs.get(run.id)?.status}", "run_not_waiting")
+        withContext(Dispatchers.IO) {
+            bestEffort { gh(user).removeLabel(org, run.repo, run.issueNumber, "needs-human") }
+            commentEnded(run.id, "**Agern:** run `${run.id}` ended. $why")
+        }
+        publish(run.id)
+        settled(run.id)
+        return runs.get(run.id)!!
+    }
+
+    /**
+     * A run whose push waited for its workflow files goes on at that push, like a step retry; the check there decides again.
+     * Null when the run does not wait for that any more.
+     */
+    private fun resumePush(runId: UUID): RunRecord? {
+        if (!runs.resumeAtPush(runId)) return null
+        publish(runId)
+        launchJob(runId) { execute(runId, FailedStep.PUSH, paused = true) }
+        return runs.get(runId)
     }
 
     private fun requirePartialPossible(run: RunRecord, closeIssue: Boolean) {
@@ -1664,7 +1732,7 @@ class Orchestrator(
             var builderSession = b.session.id
             var builderClaude = b.claudeSessionId ?: claude
             publishBranch(
-                runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
+                runId, owner, start.repo, id, ctx.worktree, ctx.branch, ctx.targetBranch, home,
                 noteSession = { builderSession },
                 guard = { sha ->
                     withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, ctx.worktree, sha, ctx.baseRef, home, builderSession) }
@@ -2128,6 +2196,8 @@ class Orchestrator(
             if (run.reviewState == ReviewState.RUNNING) return
             val head = headOf(run) ?: return
             if (head == run.reviewedSha) return
+            // Its push waits: the pipeline goes on with the new commits, and checks their workflow files.
+            if (run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) { resumePush(runId); return }
             if (!runs.casReviewState(runId, run.reviewState, ReviewState.RUNNING)) return
             launchFollowUp(runId)
         }
@@ -2163,7 +2233,7 @@ class Orchestrator(
             // to resolve it). Never a project file (docs/ARCHITECTURE.md §6 "Worktrees and branches", "Project file guard"):
             // the follow-up fails like a push failure.
             publishBranch(
-                runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
+                runId, owner, start.repo, id, ctx.worktree, ctx.branch, ctx.targetBranch, home,
                 noteSession = { advisor },
                 guard = { sha -> withContext(Dispatchers.IO) { projectFileGuard(start, ctx.worktree, sha, ctx.baseRef, home, advisor) } },
                 onConflict = null,
@@ -2405,9 +2475,25 @@ class Orchestrator(
 
     // ------------------------------------------------------------ the state machine
 
-    /** [step]: a step retry, which resumes the run at that step ([FailedStep.PUSH] or [FailedStep.PULL_REQUEST]). */
-    private suspend fun execute(runId: UUID, step: String? = null) {
+    /** What a run that needed a human kept meanwhile goes, so that its step retry starts as after a failure. */
+    private suspend fun resumed(runId: UUID) {
+        val run = runs.get(runId) ?: return
+        stopCheckJob(runId, "The run's sandbox was removed")
+        run.advisorSessionId?.let { agents.stopAdvisor(it, ended = false) }
+        withContext(Dispatchers.IO) {
+            cleanupWorktree(runId, merged = false)
+            bestEffort { gh(owner(run)).removeLabel(org, run.repo, run.issueNumber, "needs-human") }
+        }
+        runs.reopenSkippedStages(runId)
+    }
+
+    /**
+     * [step]: a step retry, which resumes the run at that step ([FailedStep.PUSH] or [FailedStep.PULL_REQUEST]). [paused]: the
+     * run needed a human until now.
+     */
+    private suspend fun execute(runId: UUID, step: String? = null, paused: Boolean = false) {
         try {
+            if (paused) resumed(runId)
             val kind = runs.get(runId)
             when {
                 kind?.isSync == true -> runSync(runId)
@@ -2753,8 +2839,9 @@ class Orchestrator(
             // Commits pushed outside Agern are merged in first; the push is a fast-forward. Never publish a project file
             // (docs/ARCHITECTURE.md §6 "Worktrees and branches", "Project file guard").
             val pushRound = round
-            val blocked = publishBranch(
-                run.id, owner, run.repo, id, worktree, branch, home,
+            var stopped = FailureKind.PROJECT_FILE_COMMITTED
+            val blocked = try { publishBranch(
+                run.id, owner, run.repo, id, worktree, branch, target, home,
                 noteSession = { builderSessionId ?: lastBuilderSession(run.id) },
                 guard = { sha ->
                     withContext(Dispatchers.IO) {
@@ -2782,13 +2869,18 @@ class Orchestrator(
                     StageFailed("Pushing branch $branch failed: ${why.replaceFirstChar { it.uppercase() }}; nothing was pushed",
                         kind = FailureKind.STEP, step = FailedStep.PUSH)
                 },
-            )
+            ) } catch (e: WorkflowsUnapproved) {
+                stopped = FailureKind.WORKFLOWS_UNAPPROVED
+                // A commit from the conversation is new only when it is newer than this one.
+                headSeen(run.id, worktree, home)
+                e.message
+            }
             if (blocked != null) {
                 sandboxes.release(run.id)
                 vms?.releaseBuild(run.id)
                 REVIEWER_ROLES.forEach { skipStage(run.id, it) }
                 skipStage(run.id, "approver")
-                runs.setFailure(run.id, FailureKind.PROJECT_FILE_COMMITTED, null)
+                runs.setFailure(run.id, stopped, null)
                 (builderSessionId ?: lastBuilderSession(run.id))?.let { sid -> bestEffort { agents.systemEvent(sid, "error", blocked) } }
                 withContext(Dispatchers.IO) { needsHuman(runs.get(run.id)!!, owner, blocked) }
                 return
@@ -2853,6 +2945,7 @@ class Orchestrator(
                 reviewPrompt(ctx, role, reviewRound, spec, builderSummary, reviewSandbox = role in SCREENSHOT_ROLES && reviewSandbox)
             }
             reviewDone(run.id)
+            headSeen(run.id, worktree, home)
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(run.id)!!, owner, ctx, client, round) } }
@@ -3652,6 +3745,14 @@ class Orchestrator(
         if (blocked != null) {
             warnSession?.let { sid -> bestEffort { agents.systemEvent(sid, "error", blocked) } }
             throw StageFailed(syncFailure(releaseBranch, target, blocked, lastPushed, null))
+        }
+        // A merge brings workflow files of both branches; any other version nobody has seen (§6 "Workflow files").
+        val workflows = withNetworkRetry(runId) { workflowFiles(id, root, head, releaseBranch, target, home) }
+        if (workflows.isNotEmpty()) {
+            val why = "the merge leaves workflow files that are neither those of `$releaseBranch` nor those of `$target`: " +
+                "${ProtectedPaths.listed(workflows.map { it.path })}. GitHub would run them as soon as they are pushed, so a person must merge them"
+            warnSession?.let { sid -> bestEffort { agents.systemEvent(sid, "error", "Not pushed: $why.") } }
+            throw StageFailed(syncFailure(releaseBranch, target, why, lastPushed, null))
         }
         withContext(Dispatchers.IO) {
             withNetworkRetry(runId) {
@@ -4540,6 +4641,8 @@ class Orchestrator(
                 org, run.repo, run.issueNumber,
                 "**Agern: needs a human.** $reason$block\n\nPull request: ${run.prUrl ?: "(none)"}\n\n" + if (run.mergePolicy == MergePolicy.GITHUB) {
                     "This project merges on GitHub: the pull request can be reviewed and merged there; Agern does not merge it."
+                } else if (runs.get(run.id)?.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) {
+                    "The run owner (@${owner.githubLogin ?: owner.username}) can look at the difference and decide on the run page."
                 } else {
                     "The run owner (@${owner.githubLogin ?: owner.username}) can merge it with `/factory approve ${run.id}` in the Agern chat or the Approve button on the run page." +
                         (if (runs.get(run.id)?.partial == true && run.releaseId == null) " This run is a partial delivery: merging it keeps the issue open." else "")
@@ -5683,6 +5786,38 @@ class Orchestrator(
         return "commits pushed to the branch outside Agern (${outsideShas(r)}) conflict with the run's work in $files"
     }
 
+    /** The workflow and action files of [sha] that are not as on [base]; a check that fails fails the push. */
+    private suspend fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, base: String, alsoFrom: String?, home: Path) =
+        withContext(Dispatchers.IO) { checkingWorkflows { workspaces.git.workflowFiles(id, worktree, sha, base, alsoFrom, home) } }
+
+    private fun <T> checkingWorkflows(block: () -> T): T = try {
+        block()
+    } catch (e: Exception) {
+        throw StageFailed("The workflow files could not be checked before the push: ${e.message}", kind = FailureKind.STEP, step = FailedStep.PUSH, cause = e)
+    }
+
+    /**
+     * The check before a push of [sha] (docs/ARCHITECTURE.md §6 "Workflow files"): null when its workflow and action files are
+     * [base]'s current ones or exactly what the owner allowed for this run; otherwise they are recorded for the owner, and the
+     * text says what waits. Whatever the merge policy.
+     */
+    private suspend fun workflowGate(runId: UUID, id: AgentIdentity, worktree: Path, sha: String, base: String, home: Path): String? {
+        val files = workflowFiles(id, worktree, sha, base, null, home)
+        val before = runs.workflowReviews.get(runId)
+        if (files.isEmpty()) {
+            if (before != null) runs.workflowReviews.clear(runId)
+            return null
+        }
+        val key = WorkflowGate.key(files)
+        if (before?.approvedBy != null && before.key == key) return null
+        val diff = if (files.size > WorkflowGate.MAX_FILES) null
+            else withContext(Dispatchers.IO) { checkingWorkflows { workspaces.git.workflowDiff(worktree, sha, base, files.map { it.path }, home) } }.let(WorkflowGate::shown)
+        val ask = dk.egernet.factory.db.WorkflowReviewRecord(runId, key, sha, base, files, diff, null)
+        runs.workflowReviews.ask(ask)
+        log.info("Run {}: not pushed, {} workflow file(s) wait for the owner", runId, files.size)
+        return WorkflowGate.blockedText(ask)
+    }
+
     /**
      * Publishes the run branch (docs/ARCHITECTURE.md §6 "Worktrees and branches"): merges in the commits pushed to it
      * outside Agern, runs [guard] (the project file guard: its refusal is returned and nothing is pushed), then pushes as
@@ -5690,10 +5825,11 @@ class Orchestrator(
      * [MAX_PUSH_ATTEMPTS] times. A merge conflict goes to [onConflict], which resumes the builder and answers whether it
      * could; afterwards the merge must be finished and committed. Without [onConflict], or when the conflict remains, the
      * merge is aborted and [fail] gives the exception to throw. Each inclusion gets an `info` note on [noteSession].
-     * [networkRetry]: wait for the network on transient failures. Null when pushed.
+     * [networkRetry]: wait for the network on transient failures. Null when pushed. [WorkflowsUnapproved] when the commit's
+     * workflow files, compared with [base], wait for the owner (docs/ARCHITECTURE.md §6 "Workflow files").
      */
     private suspend fun publishBranch(
-        runId: UUID, owner: UserRecord, repo: String, id: AgentIdentity, worktree: Path, branch: String, home: Path,
+        runId: UUID, owner: UserRecord, repo: String, id: AgentIdentity, worktree: Path, branch: String, base: String, home: Path,
         noteSession: () -> UUID?, guard: suspend (sha: String) -> String?,
         onConflict: (suspend (dk.egernet.factory.git.RemoteIntegration) -> Boolean)?,
         fail: (String) -> Exception, networkRetry: Boolean = true,
@@ -5719,6 +5855,7 @@ class Orchestrator(
             // The commit that is checked is the commit that is pushed, whatever happens in the worktree meanwhile.
             val sha = withContext(Dispatchers.IO) { workspaces.git.head(worktree, home) }
             guard(sha)?.let { return it }
+            net { workflowGate(runId, id, worktree, sha, base, home) }?.let { throw WorkflowsUnapproved(it) }
             try {
                 net {
                     withContext(Dispatchers.IO) {
@@ -5773,6 +5910,13 @@ class Orchestrator(
         r.commits.take(20).forEach { append(plain("${it.sha.take(7)} ${it.subject}")).append('\n') }
         if (r.count > 20) append("(and ${r.count - 20} more)\n")
         append("</outside_commits>\n")
+    }
+
+    /** A run whose owner talked to its agent before the pipeline went on: what the pipeline did with HEAD covers the conversation. */
+    private suspend fun headSeen(runId: UUID, worktree: Path, home: Path) {
+        if (runs.get(runId)?.reviewedSha == null) return
+        runs.setReviewedSha(runId, withContext(Dispatchers.IO) { workspaces.git.head(worktree, home) })
+        runs.setReviewState(runId, ReviewState.NONE)
     }
 
     /** Records the worktree HEAD Agern just pushed as the head first seen now (the checks' settle period counts from it). */

@@ -822,7 +822,28 @@ data class RunDto(
     val review: RunReviewDto? = null,
     /** The commit and base branch an approval of this run covers (docs/ARCHITECTURE.md §6 "What an approval covers"); null without a pull request. */
     val mergeTarget: RunMergeTargetDto? = null,
+    /** The workflow files the owner must allow before the branch is pushed (docs/ARCHITECTURE.md §6 "Workflow files"); null when none wait. */
+    val workflowReview: RunWorkflowReviewDto? = null,
 )
+
+/**
+ * Workflow files that wait for the run's owner, compared with [base]; [key] names exactly this set and is sent with the
+ * decision. [showable]: the difference (`GET /api/runs/{id}/workflow-review`) is small enough to be read, else it cannot be allowed.
+ */
+@Serializable
+data class RunWorkflowReviewDto(val key: String, val base: String, val headSha: String, val files: List<RunWorkflowFileDto>, val showable: Boolean)
+
+/** [change]: `changed`, `deleted` or `outdated`. The path is untrusted text. */
+@Serializable
+data class RunWorkflowFileDto(val path: String, val change: String)
+
+/** Answer of `GET /api/runs/{id}/workflow-review`; [diff] is untrusted text. */
+@Serializable
+data class RunWorkflowDiffDto(val key: String, val diff: String?)
+
+/** Body of `POST /api/runs/{id}/workflow-review/approve` and `/reject`. */
+@Serializable
+data class RunWorkflowReviewReq(val key: String)
 
 /**
  * What an approval of a run covers (docs/ARCHITECTURE.md §6 "What an approval covers"): head commit [headSha] of its pull
@@ -1046,6 +1067,8 @@ object FailureKind {
     const val CHECKS = "checks"
     /** Not pushed: the branch contains a project file (docs/ARCHITECTURE.md §6 "Project file guard"); the run needs a human. */
     const val PROJECT_FILE_COMMITTED = "project_file_committed"
+    /** Not pushed: the owner must allow the branch's workflow files first (docs/ARCHITECTURE.md §6 "Workflow files"); the run needs a human. */
+    const val WORKFLOWS_UNAPPROVED = "workflows_unapproved"
     const val OTHER = "other"
 
     /**

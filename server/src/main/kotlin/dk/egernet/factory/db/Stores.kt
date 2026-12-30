@@ -740,6 +740,8 @@ class RunStore(
     /** Applied to every error text before it is stored: it may quote the output of git or of an agent's container. */
     private val redact: (String) -> String = { it },
 ) {
+    val workflowReviews = WorkflowReviewStore(db)
+
     companion object {
         /** The error of a sync run a restart interrupted. */
         const val SYNC_RESTART_ERROR = "Server restarted while the release branch was being brought up to date; use \"Bring up to date\" again."
@@ -1062,6 +1064,12 @@ class RunStore(
         db.update("UPDATE runs SET builder_summary = ?, updated_at = now() WHERE id = ?", summary, id)
     fun setFailure(id: UUID, kind: String?, step: String?) =
         db.update("UPDATE runs SET failure_kind = ?, failed_step = ?, updated_at = now() WHERE id = ?", kind, step, id)
+
+    /** A run whose push waited for its workflow files goes on; false when it does not wait for that (any more). */
+    fun resumeAtPush(id: UUID): Boolean = db.update(
+        """UPDATE runs SET status = 'queued', error = NULL, failure_kind = NULL, failed_step = NULL, updated_at = now()
+           WHERE id = ? AND status = 'needs_human' AND failure_kind = 'workflows_unapproved'""", id,
+    ) == 1
 
     /** For a step retry: the stages a failure skipped (reviewers, approver) are pending again. */
     fun reopenSkippedStages(runId: UUID) = db.update(
@@ -1483,6 +1491,9 @@ class RunStore(
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
             projectFiles = r.projectFiles, escalation = r.escalation, checkReruns = r.checkReruns,
             review = r.review?.toDto(), mergeTarget = r.mergeTarget,
+            workflowReview = if (r.status != RunStatus.NEEDS_HUMAN) null else workflowReviews.get(r.id)?.takeIf { it.approvedBy == null }?.let { w ->
+                dk.egernet.factory.RunWorkflowReviewDto(w.key, w.base, w.headSha, w.files.map { dk.egernet.factory.RunWorkflowFileDto(it.path, it.change) }, w.diff != null)
+            },
         )
     }
 
@@ -1520,6 +1531,11 @@ class RunStore(
         val ids = db.query("SELECT id FROM runs WHERE review_state = 'running'") { it.uuid("id") }
         db.update("UPDATE runs SET review_state = 'required', updated_at = now() WHERE review_state = 'running'")
         db.query("SELECT id FROM runs WHERE status = 'needs_human'") { it.uuid("id") }.forEach { closeOpenStages(it) }
+        // Allowed, but the server stopped before the run went on: its owner is asked again.
+        db.update(
+            """UPDATE run_workflow_reviews SET approved_by = NULL, approved_at = NULL
+               WHERE run_id IN (SELECT id FROM runs WHERE status = 'needs_human' AND failure_kind = 'workflows_unapproved')""",
+        )
         stopRunningChecks("The server restarted")
         return ids
     }

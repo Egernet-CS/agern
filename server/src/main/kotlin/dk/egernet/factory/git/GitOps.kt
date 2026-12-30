@@ -107,6 +107,16 @@ data class MergeState(val merging: Boolean, val unmerged: List<String>, val dirt
  */
 data class PushPreview(val paths: List<String>, val remote: String?, val fastForward: Boolean, val commits: Int, val outdated: List<String>)
 
+/**
+ * A file below `.github/workflows` or `.github/actions` in which a commit is not like its base branch ([GitOps.workflowFiles]).
+ * [change]: [CHANGED] or [DELETED] by the branch, or [OUTDATED]: the branch left it alone and the base branch has another
+ * version, or none, by now. [mode] and [blob] are the commit's (zeros when deleted).
+ */
+@kotlinx.serialization.Serializable
+data class WorkflowFile(val path: String, val change: String, val mode: String, val blob: String) {
+    companion object { const val CHANGED = "changed"; const val DELETED = "deleted"; const val OUTDATED = "outdated" }
+}
+
 /** A blob a branch adds ([GitOps.newBlobs]): its git object id, size in bytes and the first path it was seen under. */
 data class NewBlob(val sha: String, val size: Long, val path: String)
 
@@ -380,6 +390,15 @@ interface GitOps {
     /** As [newBlobs], of the commit [sha], which must be HEAD of [worktree]. */
     fun newBlobsOf(worktree: Path, sha: String, baseRef: String, home: Path): List<NewBlob> = newBlobs(worktree, baseRef, home)
 
+    /**
+     * The workflow and action files of commit [sha] of [worktree] that are not as on [baseBranch], fetched now with [id]: what
+     * the branch changed, and what is outdated. A file the commit lacks counts only when the branch deleted it. Files that are
+     * as on [alsoFrom] are left out (a merge of that branch).
+     */
+    fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, baseBranch: String, alsoFrom: String?, home: Path): List<WorkflowFile> = emptyList()
+    /** The full difference of [paths] from [baseBranch], as [workflowFiles] fetched it, to [sha]; binary files as text. */
+    fun workflowDiff(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path): String = ""
+
     /** A fresh repository at [copy] with [worktree]'s committed state, for a reviewer (only with isolated work trees). */
     fun reviewCopy(id: AgentIdentity, worktree: Path, copy: Path, home: Path): Unit = throw GitException("Not supported")
     /** The git object id [file] would have as a blob in [worktree]'s repository (its object format), without writing it. */
@@ -645,6 +664,47 @@ class CliGitOps(
         val ff = remote == null || b.git(r, "merge-base", "--is-ancestor", remote, sha, timeoutSec = 120).first == 0
         val count = git(r.path, home, null, "rev-list", "--count", sha, "--not", remote ?: "refs/heads/$baseBranch").trim().toIntOrNull() ?: 0
         return PushPreview(paths, remote, ff, count, outdated)
+    }
+
+    /** Where [workflowFiles] compares, and how it calls [branch] there: the server's own repository when there is one. */
+    private fun comparedAt(worktree: Path, branch: String): Pair<Path, String> = when {
+        broker != null -> broker.of(worktree).path to "refs/heads/$branch"
+        localOnly -> worktree to "refs/heads/$branch"
+        else -> worktree to "refs/remotes/origin/$branch"
+    }
+
+    override fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, baseBranch: String, alsoFrom: String?, home: Path): List<WorkflowFile> {
+        if (!SHA_RE.matches(sha)) throw GitException("Invalid commit id")
+        for (branch in listOfNotNull(baseBranch, alsoFrom)) {
+            GitBroker.branch(branch)
+            val b = broker
+            if (b != null) { if (!b.fetchBranches(b.of(worktree), id.githubToken, branch)) throw GitException("GitHub has no branch $branch") }
+            else if (!localOnly) fetchBase(id, worktree, branch, home)
+        }
+        broker?.let { it.take(it.of(worktree), worktree, sha) }
+        val (dir, base) = comparedAt(worktree, baseBranch)
+        /** Path to the mode and blob in [sha], for what differs in [range]; mode 000000 for a file it lacks. */
+        fun differing(vararg range: String): Map<String, Pair<String, String>> =
+            git(dir, home, null, "diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z", *range, "--", ".github/workflows", ".github/actions")
+                .split('\u0000').filter { it.isNotEmpty() }.chunked(2).associate { (meta, path) -> meta.split(' ').let { path to (it[1] to it[3]) } }
+        val now = differing(base, sha)
+        if (now.isEmpty()) return emptyList()
+        val byBranch = differing("$base...$sha").keys
+        val also = alsoFrom?.let { differing(comparedAt(worktree, it).second, sha).keys }
+        return now.filterKeys { also == null || it in also }.mapNotNull { (path, new) ->
+            val gone = new.first == "000000"
+            when {
+                path in byBranch -> WorkflowFile(path, if (gone) WorkflowFile.DELETED else WorkflowFile.CHANGED, new.first, new.second)
+                gone -> null
+                else -> WorkflowFile(path, WorkflowFile.OUTDATED, new.first, new.second)
+            }
+        }.sortedBy { it.path }
+    }
+
+    override fun workflowDiff(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path): String {
+        val (dir, base) = comparedAt(worktree, baseBranch)
+        return git(dir, home, null, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--ignore-submodules=none", base, sha, "--",
+            *paths.map { ":(literal)$it" }.toTypedArray())
     }
 
     /** A fresh repository at [copy] with the committed state of [worktree], checked out as it is there. */

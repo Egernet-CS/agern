@@ -146,6 +146,31 @@ class GitBrokerTest {
     }
 
     @Test
+    fun `what a run's push would run on GitHub is compared in the server's repository`() {
+        val wf = ".github/workflows"
+        seed()
+        remote.commit("org/demo", mapOf("$wf/ci.yml" to "on: push\n", "$wf/own.yml" to "1\n", "$wf/drop.yml" to "1\n", ".github/actions/a/action.yml" to "name: a\n"))
+        clone()
+        val a = start()
+        runner.sh(a, "git rm -q $wf/drop.yml; git config diff.external 'touch ran'; git config diff.noprefix true")
+        val sha = commit(a, "$wf/own.yml", "2\u202e\u0000\n")
+        fun files(also: String? = null) = git.workflowFiles(alice, a, sha, "main", also, home).associate { it.path to it.change }
+        assertEquals(mapOf("$wf/drop.yml" to "deleted", "$wf/own.yml" to "changed"), files())
+        // The agent's idea of the base branch does not count; GitHub's is fetched each time.
+        runner.sh(a, "git update-ref refs/remotes/origin/main HEAD")
+        remote.commit("org/demo", mapOf("$wf/ci.yml" to "on: workflow_dispatch\n", "$wf/new.yml" to "1\n", "README.md" to "# new\n"))
+        assertEquals(mapOf("$wf/ci.yml" to "outdated", "$wf/drop.yml" to "deleted", "$wf/own.yml" to "changed"), files())
+        val diff = git.workflowDiff(a, sha, "main", listOf("$wf/ci.yml", "$wf/own.yml"), home)
+        assertContains(diff, "-on: workflow_dispatch\n+on: push\n")
+        assertContains(diff, "+2\u202e\u0000\n")
+        assertFalse("README" in diff || "new.yml" in diff, diff)
+        // A merge: what the other branch has is not this one's.
+        remote.commit("org/demo", mapOf("$wf/own.yml" to "2\u202e\u0000\n"), "other")
+        assertEquals(setOf("$wf/drop.yml", "$wf/ci.yml"), files("other").keys)
+        assertFailsWith<GitException> { git.workflowFiles(alice, a, sha, "missing", null, home) }
+    }
+
+    @Test
     fun `a bundle that is too large, damaged or something else is refused and leaves nothing`() {
         seed(); runner.close(); runner = LocalRunner(pushMaxBytes = 100_000); git = ops(); clone()
         val a = start()
