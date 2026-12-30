@@ -180,6 +180,13 @@ case "$1" in
             say "         Set up HTTPS: sudo agern https setup <hostname>"
         fi
 
+        # The same limit as SANDBOX_PODMAN_MIN in packaging/agern.
+        podman_version=$(podman --version 2>/dev/null | awk '{print $NF; exit}' || true)
+        if [ -n "$podman_version" ] && dpkg --compare-versions "$podman_version" lt 4.9; then
+            say "warning: agents cannot run on this system: Podman is $podman_version and they need 4.9 or newer."
+            say "         The server works, but no run or chat does. Use Debian 13 or Ubuntu 24.04."
+        fi
+
         if has_value FACTORY_DB_URL && has_value FACTORY_GITHUB_ORG; then
             if systemd_running; then
                 if [ -z "$2" ]; then

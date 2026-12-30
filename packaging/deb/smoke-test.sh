@@ -2,7 +2,7 @@
 # Install smoke test for the agern .deb. Runs as root on a clean, throwaway Debian/Ubuntu system
 # (a container: it installs packages, creates users and deletes things). Used by CI and locally:
 #
-#   docker run --rm -v "$PWD":/src:ro debian:12 bash /src/packaging/deb/smoke-test.sh \
+#   docker run --rm -v "$PWD":/src:ro debian:13 bash /src/packaging/deb/smoke-test.sh \
 #       /src/build/release/agern_<version>_all.deb [--server]
 #
 # Checks: apt resolves the dependencies; files, permissions and the 'agern' user; 'agern version'
@@ -212,6 +212,13 @@ printf '%s' "$doc" | grep -q 'ok    owner root:agern, mode 640' && pass "doctor:
 printf '%s' "$doc" | grep -q 'ok    FACTORY_MASTER_KEY is 32 bytes' && pass "doctor: master key read" || fail "doctor: master key read"
 printf '%s' "$doc" | grep -q 'ok    agern is in group(s): agern$' && pass "doctor: agern only in its own group" || fail "doctor: agern groups"
 printf '%s' "$doc" | grep -q 'ok    agern-runner has its subordinate ids' && pass "doctor: subordinate ids" || fail "doctor: subordinate ids"
+if [ "$ID:$VERSION_ID" = debian:12 ]; then
+    printf '%s' "$doc" | grep -q 'FAIL  Podman 4\.3.* agents do not start on Debian 12' && pass "doctor: no agents on Debian 12" || fail "doctor: Debian 12"
+    grep -q 'agents cannot run on this system' "$WORK/install.log" && pass "the installation says that agents cannot run here" || fail "installation: Debian 12"
+else
+    printf '%s' "$doc" | grep -q '  ok    Podman ' && pass "doctor: Podman is new enough for agents" || fail "doctor: Podman version"
+    grep -q 'agents cannot run on this system' "$WORK/install.log" && fail "the installation says that agents cannot run here" || pass "no warning about Podman at the installation"
+fi
 printf '%s' "$doc" | grep -q 'FAIL  systemd is not running: agents cannot start' && pass "doctor: no agents without systemd" || fail "doctor: no systemd"
 printf '%s' "$doc" | grep -q 'warn  FACTORY_PUBLIC_URL is http://localhost:8080: only a browser on this machine' && pass "doctor: no HTTPS yet" || fail "doctor: public URL"
 printf '%s' "$doc" | grep -q 'warn  /var/lib/agern-runner is on the same file system' && pass "doctor: recommends a file system for agents" || fail "doctor: file system"
