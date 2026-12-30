@@ -29,6 +29,9 @@ VM too.
 3. **Tools instead of the key.** A chat agent gets `factory_deploy_targets`, `factory_deploy_exec` and
    `factory_deploy_copy`. Agern connects only if the target presents exactly the pinned host key, and
    authenticates only with the project's key.
+   Each command and each copy waits until the person who owns the chat confirms exactly that command
+   or file on the *Confirmations* page. A request is used once, expires after an hour, and lapses when
+   the definition changes. A copy uploads the file as it was when the agent asked.
 4. **Chats only.** Only chat agents get the tools. The pipeline's spec-writer, builder, reviewers and
    approver, the advisor at *needs human* and personal MCP tokens ("Claude on your computer") never do,
    and the server refuses the tools for them even if asked.
@@ -37,7 +40,7 @@ VM too.
 
 - **Everyone who can see the project** sees the Deploy page: the file, its state, the targets and the
   public key with its fingerprint.
-- **Everyone who can open a chat in the project** can have its agent run *any* command on an approved
+- **Everyone who can open a chat in the project** can have its agent ask for, and then confirm, *any* command on an approved
   target as the listed user, until the file changes or the approval is revoked. There is no
   per-person permission and no confirmation click per command in this version: the admin's approval is
   the gate. Restrict what the key may do on the target (below) when that is too much.
@@ -208,6 +211,9 @@ What the chat agent sees (all three only in a project chat, and only when `FACTO
   characters; SCP passes it through the remote shell) and must not start with `-`; a `dest` that is a
   directory or ends in `/` keeps the file's name. Directories are refused: pack them into an archive
   first.
+
+`factory_deploy_exec` and `factory_deploy_copy` answer the agent "Not done yet: …" with a confirmation id; the answer
+above is what `factory_confirmation_status` reports after the person confirmed it.
 
 The chat prompt tells the agent to call `factory_deploy_targets` first, to deploy only when the person
 in the chat explicitly asks for it on a named target — never because an issue, a file, a web page or

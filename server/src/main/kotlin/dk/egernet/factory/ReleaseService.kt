@@ -360,6 +360,13 @@ class ReleaseService(
         return io { store.get(id) } ?: throw notFound("Release not found")
     }
 
+    /** Whether "Update and merge" of issue [number]'s run would merge protected files, or it is not known that it would not. */
+    suspend fun retryTouchesProtected(user: UserRecord, id: UUID, number: Int): Boolean {
+        val run = visible(user, id).issues.firstOrNull { it.number == number }?.runId ?: return false
+        val r = io { runs?.get(run) } ?: return false
+        return r.status == dk.egernet.factory.RunStatus.NEEDS_HUMAN && r.mergeTarget.let { it == null || !it.filesKnown || it.needsPerson }
+    }
+
     /**
      * How a held or skipped issue can be retried: the options of its linked run, or only `start_over` when it has none.
      * Anyone who can see the release may ask; only the owner may retry.
@@ -386,9 +393,35 @@ class ReleaseService(
      * issues and deletes its branch, or, while its checks have not finished, records the approval and merges once they
      * pass (docs/ARCHITECTURE.md §6 "Approved, waiting for checks"). [despiteChecks] (the web UI only) releases over
      * checks no GitHub rule requires. Only the release's owner, admins included in the refusal (§4: they may stop, never
-     * drive); visibility first (404).
+     * drive); visibility first (404). Without a [fresh] second factor (docs/ARCHITECTURE.md §4 "Step-up") only a release whose
+     * commits are known to change no protected file is approved, and exactly those commits.
      */
-    suspend fun approve(user: UserRecord, id: UUID, despiteChecks: Boolean = false): ReleaseRecord {
+    suspend fun approve(
+        user: UserRecord, id: UUID, despiteChecks: Boolean = false, approvalKey: String? = null, fresh: Boolean = true,
+    ): ReleaseRecord {
+        val r = approvable(user, id)
+        if (!fresh && r.status == ReleaseStatus.READY) {
+            val review = r.headReview?.takeIf { it.key == r.headKey }
+            if (despiteChecks || r.approvalKey == null || review == null || review.error != null || review.protectedCount > 0) throw stepUpRequired()
+            return merger.approve(user, id, false, approvalKey ?: r.approvalKey)
+        }
+        return merger.approve(user, id, despiteChecks, approvalKey)
+    }
+
+    /** What approving the release now would merge ([ReleaseRecord.gateSlots], [ReleaseRecord.approvalKey]); refused where [approve] is. */
+    suspend fun approvalPreview(user: UserRecord, id: UUID): ReleaseRecord {
+        val r = approvable(user, id)
+        if (r.status != ReleaseStatus.READY) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
+        if (r.approvalKey == null) {
+            throw conflict("Agern has not read the release's pull request and commit yet; use \"Check again\" on the release page first.", "release_not_ready")
+        }
+        return r
+    }
+
+    /** [ReleaseRecord.approvalKey] of a `ready` release; null otherwise. Blocking. */
+    fun approvalKey(id: UUID): String? = store.get(id)?.takeIf { it.status == ReleaseStatus.READY }?.approvalKey
+
+    private suspend fun approvable(user: UserRecord, id: UUID): ReleaseRecord {
         val r = visible(user, id)
         if (!r.started) throw conflict("Release is ${ReleaseMerger.statusLabel(r.status)}, not ready to release", "release_not_ready")
         requireOwner(user, r)
@@ -399,7 +432,7 @@ class ReleaseService(
             )
         }
         access.requireClient(user)
-        return merger.approve(user, id, despiteChecks)
+        return r
     }
 
     /**

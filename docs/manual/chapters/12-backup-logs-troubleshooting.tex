@@ -87,6 +87,10 @@ The messages below are exactly what Agern shows.
   \msg{Origin not allowed} when signing in or saving anything & The address in the browser differs
   from \envvar{FACTORY_PUBLIC_URL}. & Open exactly that address, or correct the variable and
   \cmd{sudo agern restart} (section~\ref{sec:public-url}).\\
+  \msg{Agern can only be used over HTTPS. \ldots} on the sign-in page & The browser reached Agern
+  over plain HTTP, or the reverse proxy does not send \texttt{X-Forwarded-Proto} or is not a trusted
+  proxy. & Open the \texttt{https://} address; check the proxy and
+  \envvar{FACTORY_TRUSTED_PROXIES} (section~\ref{sec:public-url}).\\
   \texttt{agern start} fails; the log says \msg{Agern: configuration error: Environment variable
   FACTORY\_GITHUB\_ORG is required} & A required setting is missing or invalid; Agern exits instead
   of restarting in a loop. & Fix the named variable in \file{/etc/agern/agern.env}; run

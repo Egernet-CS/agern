@@ -25,6 +25,8 @@ class ApiException(
 fun badRequest(msg: String) = ApiException(HttpStatusCode.BadRequest, "bad_request", msg)
 fun unauthorized(msg: String = "Not logged in") = ApiException(HttpStatusCode.Unauthorized, "unauthorized", msg)
 fun forbidden(msg: String) = ApiException(HttpStatusCode.Forbidden, "forbidden", msg)
+/** The caller must prove the second factor again (`POST /api/auth/step-up`), then may repeat the request. */
+fun stepUpRequired() = ApiException(HttpStatusCode.Forbidden, "step_up_required", "Confirm with your second factor first")
 fun notFound(msg: String) = ApiException(HttpStatusCode.NotFound, "not_found", msg)
 fun conflict(msg: String, code: String = "conflict") = ApiException(HttpStatusCode.Conflict, code, msg)
 fun locked(msg: String, until: java.time.Instant? = null) =
@@ -55,6 +57,36 @@ data class UserDto(
     /** The image provider id and model (docs/ARCHITECTURE.md §6 "Generated images"); null without a stored key. Never the key. */
     val imageProvider: String? = null,
     val imageModel: String? = null,
+    /** An admin closed the account. */
+    val disabled: Boolean = false,
+    /** The login provider says the account does not exist any more. */
+    val missing: Boolean = false,
+)
+
+/** One of the caller's web sessions (docs/ARCHITECTURE.md §4 "Sessions"); [current]: the one that asks. */
+@Serializable
+data class BlockedDataDto(
+    val runs: Int, val releases: Int, val files: Int, val tokens: Int, val deployKey: Boolean, val deployApproval: Boolean, val settings: Boolean,
+)
+
+/** A name that now belongs to another repository (docs/ARCHITECTURE.md §4 "Repository identity"), for the Admin page. */
+@Serializable
+data class BlockedRepositoryDto(val name: String, val knownId: Long?, val newId: Long, val since: String, val data: BlockedDataDto)
+
+/** `POST /api/admin/repositories/{name}`; [decision]: `same` or `different`. */
+@Serializable
+data class RepositoryDecisionRequest(val githubId: Long, val decision: String)
+
+@Serializable
+data class WebSessionDto(
+    val id: String, val createdAt: String, val lastUsedAt: String, val expiresAt: String,
+    val remote: String?, val userAgent: String?, val current: Boolean,
+)
+
+/** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"). [detail] may hold text from outside: show it as plain text. */
+@Serializable
+data class AuditEntryDto(
+    val id: Long, val at: String, val event: String, val username: String?, val detail: String?, val remote: String?, val sessionId: String?,
 )
 
 @Serializable
@@ -258,6 +290,8 @@ data class IssueDto(
     val imageCount: Int = 0,
     /** Workspace projects: the members whose label the issue carries; empty otherwise. */
     val workspaceMembers: List<IssueMemberDto> = emptyList(),
+    /** Written by someone who is not a member of the project (docs/ARCHITECTURE.md §6 "Text from outsiders"). */
+    val outsideAuthor: Boolean = false,
 )
 
 @Serializable data class IssueReleaseDto(val id: String, val name: String)
@@ -466,6 +500,13 @@ data class ReleaseDto(
      * §6 "External pull requests"): open ones by ascending number, then at most 50 merged and closed ones, newest first.
      */
     val pulls: List<ReleasePullDto> = emptyList(),
+    /**
+     * What an approval given now covers (docs/ARCHITECTURE.md §6 "What an approval covers"): the head commits and target
+     * branches of the open release pull requests, as one opaque value the approval sends back; null when not known.
+     */
+    val approvalKey: String? = null,
+    /** What the current head commits contain that a person must look at; null until they were looked at. */
+    val headReview: ReleaseHeadReviewDto? = null,
 ) {
     /**
      * This release as [canSee] lets a viewer see it: a member repository the viewer cannot read keeps its name and
@@ -483,6 +524,13 @@ data class ReleaseDto(
             },
             issues = issues.map { if (it.targetRepo in hidden) it.copy(prNumber = null, prUrl = null) else it },
             pulls = pulls.filter { it.repo !in hidden },
+            headReview = headReview?.let { h ->
+                h.copy(
+                    protectedPaths = h.protectedPaths.filter { p -> hidden.none { p.startsWith("$it/") } },
+                    error = if (names(h.error)) "Something in a repository you cannot read could not be checked." else h.error,
+                )
+            },
+            notice = if (names(notice) || notice != null && hidden.any { notice.contains("`$it/") }) "(about a repository you cannot read)" else notice,
             gate = gate?.let { g -> if (names(g.reason)) g.copy(reason = "Checks have not passed in a repository you cannot read.") else g },
             history = history.map { if (names(it.text)) it.copy(text = "(about a repository you cannot read)") else it },
         )
@@ -562,10 +610,10 @@ object ReleaseEventKind {
 @Serializable
 data class McpTokenDto(
     val id: String, val name: String, val repo: String, val owner: OwnerDto, val createdAt: String,
-    val lastUsedAt: String?, val expiresAt: String?, val expired: Boolean,
+    val lastUsedAt: String?, val expiresAt: String, val expired: Boolean,
 )
 
-/** `expiresInDays`: null = never, else 1…366. */
+/** `expiresInDays`: 1…366, required; nullable only so a missing one gets a clear answer. */
 @Serializable data class CreateMcpTokenReq(val name: String, val repo: String, val expiresInDays: Int? = null)
 
 /** The answer to creating a token: the only place [secret] ever appears. */
@@ -772,7 +820,31 @@ data class RunDto(
     val checkReruns: List<RunCheckRerunDto> = emptyList(),
     /** A review run: the pull request it reviews (docs/ARCHITECTURE.md §6 "Review runs"); null for every other kind. */
     val review: RunReviewDto? = null,
+    /** The commit and base branch an approval of this run covers (docs/ARCHITECTURE.md §6 "What an approval covers"); null without a pull request. */
+    val mergeTarget: RunMergeTargetDto? = null,
 )
+
+/**
+ * What an approval of a run covers (docs/ARCHITECTURE.md §6 "What an approval covers"): head commit [headSha] of its pull
+ * request into [base]. [reviewed]: Agern's reviewers looked at exactly this commit. [lapsed]: why an earlier approval no
+ * longer holds.
+ */
+@Serializable
+data class RunMergeTargetDto(
+    val headSha: String, val base: String, val reviewed: Boolean, val lapsed: String? = null,
+    /**
+     * The protected files the commit changes (docs/ARCHITECTURE.md §6 "Protected files"), at most 50 of [protectedCount];
+     * null while they were not looked at. A person must confirm a commit with any. Untrusted text.
+     */
+    val protectedPaths: List<String>? = null,
+    val protectedCount: Int = 0,
+    /** Why the changed files could not be read completely; a person must confirm the commit then too. */
+    val protectedError: String? = null,
+) {
+    /** The changed files were looked at, or it is known that they could not be. */
+    val filesKnown: Boolean get() = protectedPaths != null || protectedError != null
+    val needsPerson: Boolean get() = protectedCount > 0 || protectedError != null
+}
 
 /**
  * One automatic re-run of failed checks on head commit [sha] at [at] (docs/ARCHITECTURE.md §6 "Automatic re-run"): the
@@ -799,7 +871,11 @@ data class PartialReq(val partial: Boolean)
 
 /** Body of `POST /api/runs/{id}/approve`; [closeIssue] null = as the run is marked (a run not marked partial closes it). */
 @Serializable
-data class ApproveReq(val closeIssue: Boolean? = null)
+data class ApproveReq(
+    val closeIssue: Boolean? = null,
+    /** The commit and base branch the owner saw ([RunMergeTargetDto]); null = the target Agern's reviewers looked at. */
+    val headSha: String? = null, val base: String? = null,
+)
 
 /**
  * Another run that was active in the same project when a run started. [references]: the new issue names that run's issue,
@@ -916,6 +992,20 @@ data class RunChecksDto(
     val name: String, val state: String, val conclusion: String? = null, val url: String? = null,
     val required: Boolean = false, val expected: Boolean = false,
 )
+
+/**
+ * What the head commits [key] of a release contain that a person must look at, so that an automatic release waits for one
+ * (docs/ARCHITECTURE.md §6 "What an approval covers"): [foreignCommits] that no run of Agern put there, or protected files. [error]: why it
+ * could not be determined (counts as something to look at).
+ */
+@Serializable
+data class ReleaseHeadReviewDto(
+    val key: String, val foreignCommits: Int = 0, val error: String? = null,
+    /** The protected files the release changes (docs/ARCHITECTURE.md §6 "Protected files"), at most 50 of [protectedCount]. */
+    val protectedPaths: List<String> = emptyList(), val protectedCount: Int = 0,
+) {
+    val clean: Boolean get() = foreignCommits == 0 && error == null && protectedCount == 0
+}
 
 /** Ways to retry a failed run (docs/ARCHITECTURE.md §6 "Retrying a run"). */
 object RetryMode {
@@ -1830,4 +1920,45 @@ data class ReleaseTotalsDto(
     val releaseId: String, val time: TotalsTimeDto, val cost: CostDto, val runs: Int, val runIds: List<String>,
     val issues: List<IssueTotalsDto>, val other: OtherTotalsDto?,
     val byRole: List<TotalsRowDto>, val byWork: List<TotalsRowDto>,
+)
+
+// ------------------------------------------------------------------ confirmations (docs/ARCHITECTURE.md §7 "Confirmations")
+
+object ConfirmationKind {
+    const val APPROVE_RUN = "approve_run"
+    const val UPDATE_RUN = "update_run"
+    const val APPROVE_RELEASE = "approve_release"
+    const val DEPLOY_EXEC = "deploy_exec"
+    const val DEPLOY_COPY = "deploy_copy"
+    /** Only for issues written by someone outside the project (docs/ARCHITECTURE.md §6 "Text from outsiders"). */
+    const val START_RUN = "start_run"
+    const val ASSIGN_ISSUES = "assign_issues"
+}
+
+object ConfirmationStatus {
+    const val PENDING = "pending"
+    const val RUNNING = "running"
+    const val DONE = "done"
+    const val FAILED = "failed"
+    const val DECLINED = "declined"
+    const val EXPIRED = "expired"
+    /** What it was asked for changed before it was confirmed. */
+    const val LAPSED = "lapsed"
+}
+
+/** One line of what a confirmation covers; [code]: shown verbatim in full (e.g. a command). Untrusted text. */
+@Serializable data class ConfirmationDetailDto(val label: String, val value: String, val code: Boolean = false)
+
+/**
+ * Something a chat agent or a personal MCP token asked for that its owner confirms or declines in the web UI. [details] is
+ * the exact target; [warnings] what the person should notice first. [source] `chat` ([sessionId]) or `token` ([tokenName]).
+ */
+@Serializable
+data class ConfirmationDto(
+    val id: String, val kind: String, val repo: String, val title: String,
+    val details: List<ConfirmationDetailDto>, val warnings: List<String> = emptyList(),
+    val source: String, val sessionId: String? = null, val tokenName: String? = null,
+    val status: String, val result: String? = null, val createdAt: String, val expiresAt: String, val decidedAt: String? = null,
+    /** The page about it in the web UI (a path), when there is one. */
+    val link: String? = null,
 )

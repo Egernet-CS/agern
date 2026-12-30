@@ -21,6 +21,45 @@ export type User = {
   /** The image provider id (from `ClientConfig.images.providers`) and model; null without a stored key. Never the key. */
   imageProvider: string | null;
   imageModel: string | null;
+  /** An admin closed the account. */
+  disabled: boolean;
+  /** The login provider says the account does not exist any more. */
+  missing: boolean;
+};
+
+/** One of the caller's web sessions (docs/ARCHITECTURE.md §4 "Sessions"). `userAgent` is what the browser said: plain text. */
+export type WebSession = {
+  id: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  remote: string | null;
+  userAgent: string | null;
+  current: boolean;
+};
+
+/** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"), newest first. `detail` and `username` are untrusted text. */
+export type AuditEntry = {
+  id: number;
+  at: string;
+  event: string;
+  username: string | null;
+  detail: string | null;
+  remote: string | null;
+  sessionId: string | null;
+};
+
+/**
+ * A name on GitHub that now belongs to another repository than the one Agern has data for (docs/ARCHITECTURE.md §4
+ * "Repository identity"). Nobody can use it before an admin decides.
+ */
+export type BlockedRepository = {
+  name: string;
+  /** null: Agern's data is from before it recorded ids, and older than the repository. */
+  knownId: number | null;
+  newId: number;
+  since: string;
+  data: { runs: number; releases: number; files: number; tokens: number; deployKey: boolean; deployApproval: boolean; settings: boolean };
 };
 
 /** Login is multi-step: password → (totp | enroll) → done. See §4 "Two-factor authentication". */
@@ -148,7 +187,55 @@ export const PROJECT_ICON_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'ima
 
 export type IssueKind = 'feature' | 'bug' | 'task';
 
+/** A pull request's commit and base branch as an approval covers them (docs/ARCHITECTURE.md §6 "What an approval covers"). */
+export type RunMergeTarget = {
+  headSha: string;
+  base: string;
+  /** Agern's reviewers looked at exactly this commit into this base. */
+  reviewed: boolean;
+  /** Why the last approval ended without a merge. */
+  lapsed?: string | null;
+  /** The protected files the commit changes, at most 50 of `protectedCount`; null while not looked at. */
+  protectedPaths?: string[] | null;
+  protectedCount?: number;
+  /** Why the changed files could not all be read; a person must confirm the commit then too. */
+  protectedError?: string | null;
+};
+
+/** What a release's current commits contain that a person must look at (docs/ARCHITECTURE.md §6 "What an approval covers"). */
+export type ReleaseHeadReview = {
+  key: string;
+  foreignCommits?: number;
+  error?: string | null;
+  protectedPaths?: string[];
+  protectedCount?: number;
+};
+
+export type ConfirmationStatus = 'pending' | 'running' | 'done' | 'failed' | 'declined' | 'expired' | 'lapsed';
+
+/** Something an agent or a personal MCP token asked for, which its owner decides (docs/ARCHITECTURE.md §7 "Confirmations"). */
+export type Confirmation = {
+  id: string;
+  kind: string;
+  repo: string;
+  title: string;
+  /** Exactly what is confirmed. Untrusted text; `code`: shown verbatim. */
+  details: { label: string; value: string; code?: boolean }[];
+  warnings?: string[];
+  source: 'chat' | 'token';
+  sessionId?: string | null;
+  tokenName?: string | null;
+  status: ConfirmationStatus;
+  result?: string | null;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt?: string | null;
+  link?: string | null;
+};
+
 export type Issue = {
+  /** Written by someone who is not a member of the project: read it before starting a run. */
+  outsideAuthor?: boolean;
   number: number;
   title: string;
   state: 'open' | 'closed';
@@ -378,6 +465,9 @@ export type UpgradeStatus = {
 
 /** A named plan of issues for one project (docs/ARCHITECTURE.md §6 "Releases"). */
 export type Release = {
+  /** What an approval given now covers; sent back with it. */
+  approvalKey?: string | null;
+  headReview?: ReleaseHeadReview | null;
   id: string;
   repo: string;
   name: string;
@@ -539,8 +629,7 @@ export type McpToken = {
   owner: Owner;
   createdAt: string;
   lastUsedAt: string | null;
-  /** null: never expires. */
-  expiresAt: string | null;
+  expiresAt: string;
   expired: boolean;
 };
 
@@ -725,6 +814,8 @@ export type RunStatus =
   | 'changes_requested';
 
 export type Run = {
+  /** What approving the run would merge; null while it does not wait or that is not known. */
+  mergeTarget?: RunMergeTarget | null;
   id: string;
   repo: string;
   issueNumber: number;

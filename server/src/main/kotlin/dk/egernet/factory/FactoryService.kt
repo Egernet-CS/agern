@@ -13,6 +13,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhRepo
 import dk.egernet.factory.github.GitHubException
+import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.agent.REPO_NAME_RE
 import io.ktor.http.HttpStatusCode
 import dk.egernet.factory.pipeline.Orchestrator
@@ -83,13 +84,14 @@ class FactoryService(
     /** [workspace]: the project's workspace definition, for [IssueDto.workspaceMembers]. */
     fun issueDto(
         repo: String, i: GhIssue, withBody: Boolean, activeRunId: UUID?, release: IssueReleaseDto? = null,
-        workspace: WorkspaceState? = null,
+        workspace: WorkspaceState? = null, self: String? = null,
     ) = IssueDto(
         number = i.number, title = i.title, state = i.state, kind = issueKindFromLabels(i.labels.map { it.name }),
         labels = i.labels.map { LabelDto(it.name, it.color) }, author = i.user?.login ?: "", assignees = i.assignees.map { it.login },
         comments = i.comments, createdAt = i.createdAt, updatedAt = i.updatedAt, htmlUrl = i.htmlUrl,
         body = if (withBody) (i.body ?: "") else null, activeRunId = activeRunId?.toString(), release = release,
         workspaceMembers = workspace?.membersLabelled(i.labels.map { it.name }).orEmpty().map { IssueMemberDto(it.directory, it.repository) },
+        outsideAuthor = !OutsideText.trusted(i.authorAssociation, i.user?.login, self),
     )
 
     /** Whether [repo] is a workspace project for [user] (who can see it). */
@@ -122,7 +124,7 @@ class FactoryService(
         val iconVersions = withContext(Dispatchers.IO) { icons.versions() }
         val settings = withContext(Dispatchers.IO) { projectSettings?.all().orEmpty() }
         return repos.sortedByDescending { it.pushedAt ?: "" }.map {
-            projectDto(it, agentsByRepo, runsByRepo, iconVersions[it.name], settings[it.name] ?: ProjectSettingsDto())
+            projectDto(it, agentsByRepo, runsByRepo, iconVersions[it.name], settings[it.name.lowercase()] ?: ProjectSettingsDto())
         }
     }
 
@@ -361,7 +363,7 @@ class FactoryService(
         val counts = withContext(Dispatchers.IO) { images.countsByIssue(repo) }
         val ws = workspaceOf(user, repo)
         return gh { client.listIssues(org, repo, state) }.map {
-            issueDto(repo, it, false, active[it.number], planned[it.number], ws).copy(imageCount = counts[it.number] ?: 0)
+            issueDto(repo, it, false, active[it.number], planned[it.number], ws, user.githubLogin).copy(imageCount = counts[it.number] ?: 0)
         }
     }
 
@@ -371,10 +373,17 @@ class FactoryService(
         val i = gh { client.getIssue(org, repo, number) } ?: throw notFound("Issue #$number not found")
         val planned = withContext(Dispatchers.IO) { releases.releaseByIssue(repo) }
         val count = withContext(Dispatchers.IO) { images.countsByIssue(repo)[number] ?: 0 }
-        return issueDto(repo, i, true, runs.activeRunFor(repo, number), planned[number], workspaceOf(user, repo)).copy(imageCount = count)
+        return issueDto(repo, i, true, runs.activeRunFor(repo, number), planned[number], workspaceOf(user, repo), user.githubLogin).copy(imageCount = count)
     }
 
-    /** Issue with its comments, as plain text for agents. */
+    /** The issues [numbers] of [repo] that exist, as GitHub has them now. */
+    suspend fun issues(user: UserRecord, repo: String, numbers: List<Int>): List<dk.egernet.factory.github.GhIssue> {
+        withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
+        val client = access.requireClient(user)
+        return numbers.distinct().take(200).mapNotNull { n -> gh { client.getIssue(org, repo, n) } }
+    }
+
+    /** Issue with its comments, as plain text for agents; text by outsiders is marked, their comments left out ([OutsideText]). */
     suspend fun issueForAgent(user: UserRecord, repo: String, number: Int): String {
         withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
         val client = access.requireClient(user)
@@ -383,10 +392,12 @@ class FactoryService(
         return buildString {
             append("#${i.number} ${i.title} [${i.state}] kind=${issueKindFromLabels(i.labels.map { it.name })}\n")
             append("Labels: ${i.labels.joinToString(", ") { it.name }.ifEmpty { "-" }} · Author: @${i.user?.login} · ${i.htmlUrl}\n\n")
-            append(i.body?.trim().orEmpty().ifEmpty { "(no description)" })
-            if (comments.isNotEmpty()) {
+            append(OutsideText.issue(i, user.githubLogin))
+            val (shown, leftOut) = OutsideText.comments(comments, user.githubLogin)
+            if (leftOut > 0) append("\n\n").append(OutsideText.leftOut(leftOut).trim())
+            if (shown.isNotEmpty()) {
                 append("\n\n--- Comments ---\n")
-                comments.forEach { append("\n@${it.user?.login} (${it.createdAt}):\n${it.body?.trim()}\n") }
+                shown.forEach { append("\n@${it.user?.login} (${it.createdAt}):\n${it.body?.trim()}\n") }
             }
             runs.activeRunFor(repo, number)?.let { append("\n\nActive run: $it") }
         }
@@ -402,7 +413,7 @@ class FactoryService(
         withContext(Dispatchers.IO) { access.requireVisible(user, repo) }
         val client = access.requireClient(user)
         val i = gh { client.createIssue(org, repo, title.trim(), body, labels) }
-        val dto = issueDto(repo, i, true, null, workspace = workspaceOf(user, repo))
+        val dto = issueDto(repo, i, true, null, workspace = workspaceOf(user, repo), self = user.githubLogin)
         // Fresh openIssues on the next project fetch, then announce it to everyone who can see the repo.
         access.forgetRepo(repo)
         bus.emitFeed(FeedItem.Issue(repo, dto.copy(body = null)))
@@ -443,11 +454,26 @@ class FactoryService(
         return visible.map { runs.toDto(it) }
     }
 
-    /** [closeIssue]: false keeps the issue open (partial delivery), true closes it, null merges as the run is marked. */
-    suspend fun approveRun(user: UserRecord, runId: UUID, closeIssue: Boolean? = null): RunDto {
+    /**
+     * [closeIssue]: false keeps the issue open (partial delivery), true closes it, null merges as the run is marked. Without a
+     * [fresh] second factor (docs/ARCHITECTURE.md §4 "Step-up") a commit that changes protected files is refused; what was
+     * looked at for that is then exactly what is approved.
+     */
+    suspend fun approveRun(
+        user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null, fresh: Boolean = true,
+    ): RunDto {
         visibleRun(user, runId)
-        return runs.toDto(orchestrator.approve(user, runId, closeIssue))
+        if (!fresh) {
+            val t = orchestrator.approvalPreview(user, runId, closeIssue, headSha, base).target
+            if (!t.filesKnown || t.needsPerson) throw stepUpRequired()
+            return runs.toDto(orchestrator.approve(user, runId, closeIssue, t.headSha, t.base))
+        }
+        return runs.toDto(orchestrator.approve(user, runId, closeIssue, headSha, base))
     }
+
+    /** Whether "Update and merge" of [run] would merge protected files, or it is not known that it would not. */
+    private fun touchesProtected(run: dk.egernet.factory.db.RunRecord): Boolean =
+        run.status == RunStatus.NEEDS_HUMAN && run.mergeTarget.let { it == null || !it.filesKnown || it.needsPerson }
 
     /** The owner marks a `needs_human` run as a partial delivery or a complete one (docs/ARCHITECTURE.md §6 "Partial delivery"). */
     suspend fun setRunPartial(user: UserRecord, runId: UUID, partial: Boolean): RunDto {
@@ -524,8 +550,9 @@ class FactoryService(
     }
 
     /** Retries a failed or cancelled single run as its owner; [mode] null = `start_over`. Returns the run now at work. */
-    suspend fun retryRun(user: UserRecord, runId: UUID, mode: String?): RunDto {
-        visibleRun(user, runId)
+    suspend fun retryRun(user: UserRecord, runId: UUID, mode: String?, fresh: Boolean = true): RunDto {
+        val run = visibleRun(user, runId)
+        if (!fresh && mayMerge(mode) && touchesProtected(run)) throw stepUpRequired()
         return runs.toDto(orchestrator.retry(user, runId, mode))
     }
 
@@ -755,6 +782,21 @@ class FactoryService(
     }
 
     companion object {
+        /** Retry modes that may end in a merge without another approval. */
+        fun mayMerge(mode: String?) = mode == RetryMode.UPDATE || mode == RetryMode.RECOMMENDED
+
+        /** Whether chat input [text] is a `/factory` command that merges, or may. */
+        fun commandMayMerge(text: String): Boolean {
+            val parts = text.trim().lowercase().split(Regex("\\s+"))
+            if (parts.first() != "/factory") return false
+            return when (parts.getOrNull(1)) {
+                "approve" -> true
+                "release" -> parts.getOrNull(2) == "approve"
+                "retry" -> parts.drop(2).any { it == "update" || it == "recommended" }
+                else -> false
+            }
+        }
+
         /** `5`, `#5` and `#5,`; null when there is none or one is not an issue number. */
         fun parseIssueTokens(tokens: List<String>): List<Int>? {
             val nums = tokens.flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }

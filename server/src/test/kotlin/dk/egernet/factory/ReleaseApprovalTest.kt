@@ -707,7 +707,11 @@ class ReleaseApprovalTest {
         assertTrue(refused.isError() && refused.text().contains("Only alice"), refused.toString())
         assertTrue(call(chatToken, "{}").isError())
         assertEquals(ReleaseStatus.READY, s.releaseStore.get(t.id)!!.status)
-        assertEquals("Release \"tool\" is released: pull request ${t.prUrl} merged into main, 1 issue closed.", call(chatToken, """{"release":"${t.id}"}""").text())
+        val asked = call(chatToken, """{"release":"${t.id}"}""").text()
+        assertTrue(asked.startsWith("Not done yet: "), asked)
+        assertEquals(ReleaseStatus.READY, s.releaseStore.get(t.id)!!.status)
+        val done = s.confirmations.confirm(alice, UUID.fromString(s.confirmations.list(alice).single().id))
+        assertEquals("done" to "Release \"tool\" is released: pull request ${t.prUrl} merged into main, 1 issue closed.", done.status to done.result)
         assertEquals(ReleaseStatus.RELEASED, s.releaseStore.get(t.id)!!.status)
     }
 

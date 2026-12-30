@@ -40,6 +40,9 @@ test('a wrong code is rejected; five wrong codes show the locked state', async (
   await enrol(page, 'carol');
   await page.locator('.avatar-btn').click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  // From a browser carol never used the lock is the account's (the admin sees it in 05-admin); from hers only that browser's.
+  await expect(page).toHaveURL(/\/login/);
+  await page.context().clearCookies();
 
   await submitPassword(page, 'carol');
   await expect(page.getByRole('heading', { name: 'Two-factor code' })).toBeVisible();

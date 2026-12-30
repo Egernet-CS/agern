@@ -1,4 +1,5 @@
 import { ApiError, type Api, type Channel, type ChannelHandlers } from './api';
+import { recentlyActive } from '../lib/activity';
 import type { FactoryEvent, FeedFrame } from './types';
 
 /** Real backend client. Cookie auth; every mutating request carries the CSRF header. */
@@ -6,6 +7,8 @@ import type { FactoryEvent, FeedFrame } from './types';
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-Factory-Request'] = '1';
+  // Polling of a page nobody uses must not keep the session alive.
+  if (!recentlyActive()) headers['X-Agern-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
@@ -121,6 +124,22 @@ export const httpApi: Api = {
   adminMcpTokens: () => get('/api/admin/mcp-tokens'),
   adminRevokeMcpToken: (id) => del(`/api/admin/mcp-tokens/${enc(id)}`),
   logout: () => post('/api/auth/logout'),
+  stepUp: (code) => post('/api/auth/step-up', { code }),
+  webSessions: () => get('/api/me/sessions'),
+  endWebSession: (id) => del(`/api/me/sessions/${enc(id)}`),
+  endAllWebSessions: () => del('/api/me/sessions'),
+  replaceTwoFactor: () => post('/api/me/two-factor'),
+  confirmTwoFactor: (code) => post('/api/me/two-factor/confirm', { code }),
+  setUserDisabled: (id, disabled) => post(`/api/admin/users/${enc(id)}/${disabled ? 'disable' : 'enable'}`),
+  auditLog: (q) => {
+    const p = new URLSearchParams();
+    if (q.before !== undefined) p.set('before', String(q.before));
+    if (q.user) p.set('user', q.user);
+    if (q.event) p.set('event', q.event);
+    return get(`/api/admin/audit?${p}`);
+  },
+  blockedRepositories: () => get('/api/admin/repositories'),
+  decideRepository: (name, githubId, decision) => post(`/api/admin/repositories/${enc(name)}`, { githubId, decision }),
   me: () => get('/api/me'),
   putClaudeCredential: (kind, value) => put('/api/me/claude-credential', { kind, value }),
   deleteClaudeCredential: () => del('/api/me/claude-credential'),
@@ -164,7 +183,8 @@ export const httpApi: Api = {
   cancelRelease: (id) => post(`/api/releases/${enc(id)}/cancel`),
   retryReleaseIssue: (id, issueNumber, mode) => post(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`, mode ? { mode } : {}),
   releaseIssueRetryOptions: (id, issueNumber) => get(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`),
-  approveRelease: (id, despiteChecks) => post(`/api/releases/${enc(id)}/approve`, despiteChecks ? { despiteChecks: true } : {}),
+  approveRelease: (id, despiteChecks, approvalKey) =>
+    post(`/api/releases/${enc(id)}/approve`, { ...(despiteChecks ? { despiteChecks: true } : {}), ...(approvalKey ? { approvalKey } : {}) }),
   withdrawReleaseApproval: (id) => del(`/api/releases/${enc(id)}/approval`),
   checkRelease: (id) => post(`/api/releases/${enc(id)}/check`),
   retryReleaseTag: (id) => post(`/api/releases/${enc(id)}/tag`),
@@ -224,7 +244,11 @@ export const httpApi: Api = {
   },
   run: (id) => get(`/api/runs/${enc(id)}`),
   runTotals: (id) => get(`/api/runs/${enc(id)}/totals`),
-  approveRun: (id, closeIssue) => post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined ? undefined : { closeIssue }),
+  approveRun: (id, closeIssue, target) =>
+    post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined && !target ? undefined : { ...(closeIssue === undefined ? {} : { closeIssue }), ...target }),
+  confirmations: () => get('/api/confirmations'),
+  confirm: (id) => post(`/api/confirmations/${enc(id)}/confirm`),
+  decline: (id) => post(`/api/confirmations/${enc(id)}/decline`),
   setRunPartial: (id, partial) => put(`/api/runs/${enc(id)}/partial`, { partial }),
   setBlocker: (id, n, state, note) => put(`/api/runs/${enc(id)}/blockers/${n}`, note === undefined ? { state } : { state, note }),
   // 202 Accepted: request() drops that body, so the run is read again (it shows the check running).

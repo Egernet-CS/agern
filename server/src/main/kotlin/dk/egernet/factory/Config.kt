@@ -36,6 +36,15 @@ data class Config(
     val devHostAgents: Boolean = false,
     val publicUrl: String = "http://localhost:8080",
     val allowedOrigins: Set<String> = emptySet(),
+    /**
+     * FACTORY_TRUSTED_PROXIES: reverse proxies on other machines whose forwarded headers are believed (docs/ARCHITECTURE.md
+     * §4 "HTTPS"); one on this host always is.
+     */
+    val trustedProxies: List<dk.egernet.factory.api.AddressRange> = emptyList(),
+    /** FACTORY_SESSION_IDLE_MINUTES: a web session ends after this long without use. */
+    val sessionIdleMinutes: Long = 12 * 60,
+    /** FACTORY_SESSION_MAX_HOURS: a web session ends this long after the login, used or not. */
+    val sessionMaxHours: Long = 7 * 24,
     val maxAgentsPerUser: Int = 8,
     val chatIdleMinutes: Long = 30,
     /** FACTORY_STAGE_TIMEOUT_MINUTES: wall-clock limit for one pipeline stage agent. */
@@ -131,7 +140,11 @@ data class Config(
         val addr = runCatching { java.net.InetAddress.getByName(h) }.getOrNull() ?: return true
         return !(addr.isAnyLocalAddress || addr.hostAddress == "127.0.0.1")
     }
-    val secureCookies: Boolean get() = publicUrl.lowercase().startsWith("https://")
+    /** People reach this server over HTTPS: the session cookie is `Secure` with the `__Host-` prefix. */
+    val secureCookies: Boolean get() = publicOrigin.startsWith("https://")
+
+    /** Development: the public URL is plain HTTP on this very machine. Any other plain HTTP address allows no login. */
+    val localOnly: Boolean get() = publicOrigin.startsWith("http://") && isLoopbackName(publicOrigin.removePrefix("http://"))
 
     /**
      * How text Agern writes on GitHub (comments, pull request bodies) points at a page of this installation: the link
@@ -144,7 +157,7 @@ data class Config(
 
     override fun toString(): String =
         "Config(host=$host, port=$port, dbUrl=$dbUrl, dbUser=$dbUser, githubOrg=$githubOrg, auth=$authProviders, " +
-            "admins=$admins, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
+            "admins=$admins, trustedProxies=$trustedProxies, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
             "maxAgentsPerUser=$maxAgentsPerUser, chatIdleMinutes=$chatIdleMinutes, stageTimeoutMs=$stageTimeoutMs, networkRetryMaxMs=$networkRetryMaxMs, maxUpdateRounds=$maxUpdateRounds, fakeGithub=$fakeGithub, " +
             "githubStatusUrl=${githubStatusUrl ?: "off"}, " +
             "attachments=${attachmentMaxCount}x${attachmentMaxBytes shr 20}MB/${attachmentMaxMessageBytes shr 20}MB, " +
@@ -239,6 +252,15 @@ data class Config(
                 publicUrl = get("FACTORY_PUBLIC_URL") ?: "http://localhost:8080",
                 allowedOrigins = (get("FACTORY_ALLOWED_ORIGINS") ?: "").split(',').map { originOf(it.trim()) }
                     .filter { it.isNotEmpty() }.toSet(),
+                trustedProxies = (get("FACTORY_TRUSTED_PROXIES") ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.map {
+                    try {
+                        dk.egernet.factory.api.AddressRange.parse(it)
+                    } catch (e: IllegalArgumentException) {
+                        throw IllegalArgumentException("FACTORY_TRUSTED_PROXIES: ${e.message}")
+                    }
+                },
+                sessionIdleMinutes = intIn(get("FACTORY_SESSION_IDLE_MINUTES"), "FACTORY_SESSION_IDLE_MINUTES", 12 * 60, 5..12 * 60).toLong(),
+                sessionMaxHours = intIn(get("FACTORY_SESSION_MAX_HOURS"), "FACTORY_SESSION_MAX_HOURS", 7 * 24, 1..7 * 24).toLong(),
                 maxAgentsPerUser = get("FACTORY_MAX_AGENTS_PER_USER")?.toInt() ?: 8,
                 chatIdleMinutes = get("FACTORY_CHAT_IDLE_MINUTES")?.toLong() ?: 30,
                 stageTimeoutMs = (get("FACTORY_STAGE_TIMEOUT_MINUTES")?.toLongOrNull()
@@ -360,6 +382,13 @@ data class Config(
         }
 
         private val INTERNAL_SUFFIXES = listOf(".local", ".localhost", ".lan", ".internal", ".intranet", ".home", ".home.arpa", ".corp", ".test")
+
+        /** `localhost`, `*.localhost` or a loopback IP literal, with or without a port. Never resolves host names. */
+        fun isLoopbackName(hostAndPort: String): Boolean {
+            val h = hostAndPort.trim().lowercase()
+            val host = if (h.startsWith("[")) h.substringBefore(']') + "]" else h.substringBefore(':')
+            return host == "localhost" || host.endsWith(".localhost") || dk.egernet.factory.api.isLoopbackAddress(host)
+        }
 
         fun originOf(url: String): String {
             if (url.isBlank()) return ""

@@ -21,7 +21,10 @@ class FakeGitHub(private val org: String) : GitHub {
                     /** A template repository (GitHub's "Use this template"). */
                     val isTemplate: Boolean = false,
                     /** `private`, `internal` or `public`; null: from [private]. */
-                    val visibility: String? = null)
+                    val visibility: String? = null,
+                    /** From the name by default: the seeded repositories are the same ones after a restart. */
+                    val id: Long = name.lowercase().hashCode().toLong() and 0xffffffffL,
+                    val createdAt: Instant = Instant.parse("2020-01-01T00:00:00Z"))
 
     val repos = mutableMapOf<String, Repo>()
     val actions = CopyOnWriteArrayList<String>()
@@ -100,6 +103,25 @@ class FakeGitHub(private val org: String) : GitHub {
     @Volatile var hideRebaseable = false
     /** The next this many `getPull` reads fail (502), as a transient GitHub or network error does. */
     @Volatile var getPullFailures = 0
+    /** The author edits issue [number]'s text. */
+    fun editIssueBody(repo: String, number: Int, body: String) = synchronized(this) {
+        repos.getValue(repo).issues.replaceAll { if (it.number == number) it.copy(body = body) else it }
+    }
+    /** What a login is to every repository, as GitHub's `author_association`; everyone else is a `MEMBER`. */
+    val associations = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun associationOf(login: String?): String = associations[login ?: ""] ?: "MEMBER"
+    /** The files the pull request from a head branch (`"<repo>:<branch>"`) changes; `src/App.kt` for every other one. */
+    val changedFiles = java.util.concurrent.ConcurrentHashMap<String, List<GhChangedFile>>()
+    /** [Client.compare] says it could not list every changed file. */
+    @Volatile var filesIncomplete = false
+    /** Lets tests make comparing commits fail with this HTTP status (e.g. 502). */
+    @Volatile var compareFailure: Int? = null
+    /** Called right before a pull request is merged, squashed or not (repository, number): what somebody does in that moment. */
+    @Volatile var beforeMerge: ((String, Int) -> Unit)? = null
+    /** Called before a pull request is read, with how often one was read before. */
+    @Volatile var beforePullRead: ((Int) -> Unit)? = null
+    /** As if someone changed the base branch of pull request [number]. */
+    fun setPullBase(number: Int, base: String) = synchronized(this) { pullMeta.getValue(number).base = base }
     /** How often a pull request was read (`getPull`). */
     val pullReads = java.util.concurrent.atomic.AtomicInteger()
     /** The next this many `getPull` reads report mergeability as not computed yet (null). */
@@ -583,7 +605,7 @@ class FakeGitHub(private val org: String) : GitHub {
         name: String, description: String? = null, private: Boolean = false, visibleTo: Set<String>? = null, isTemplate: Boolean = false,
     ): Repo = synchronized(this) { Repo(name, description, private, visibleTo, isTemplate = isTemplate).also { repos[name] = it } }
 
-    fun addIssue(repo: String, title: String, body: String, labels: List<String> = emptyList(), author: String = "someone"): GhIssue =
+    fun addIssue(repo: String, title: String, body: String, labels: List<String> = emptyList(), author: String = "someone", association: String = associationOf(author)): GhIssue =
         synchronized(this) {
             val r = repos.getValue(repo)
             val now = Instant.now().toString()
@@ -591,6 +613,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 number = (r.issues.maxOfOrNull { it.number } ?: 0) + 1, title = title, state = "open",
                 labels = labels.map { GhLabel(it, if (it == "bug") "d73a4a" else "a2eeef") }, user = GhLogin(author),
                 createdAt = now, updatedAt = now, htmlUrl = "https://github.com/$org/$repo/issues/${(r.issues.size + 1)}", body = body,
+                authorAssociation = association,
             )
             r.issues += issue
             issue
@@ -736,13 +759,14 @@ class FakeGitHub(private val org: String) : GitHub {
 
         private fun repo(org: String, name: String): Repo {
             if (org != this@FakeGitHub.org) throw GitHubException(404, "Not Found")
-            val r = repos[name] ?: throw GitHubException(404, "Not Found")
+            val r = (repos[name] ?: repos.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value) ?: throw GitHubException(404, "Not Found")
             if (r.visibleTo != null && login !in r.visibleTo) throw GitHubException(404, "Not Found")
             if (!canSeePrivate(r)) throw GitHubException(404, "Not Found")
             return r
         }
 
         private fun ghRepo(r: Repo) = GhRepo(
+            id = r.id, createdAt = r.createdAt.toString(),
             name = r.name, fullName = "$org/${r.name}", description = r.description, private = r.private,
             defaultBranch = "main", language = "Kotlin", openIssuesCount = r.issues.count { it.state == "open" },
             pushedAt = Instant.now().toString(), htmlUrl = "https://github.com/$org/${r.name}", cloneUrl = cloneUrl(org, r.name),
@@ -867,7 +891,7 @@ class FakeGitHub(private val org: String) : GitHub {
             outage()
             val r = repo(org, repo)
             val id = commentIds.incrementAndGet()
-            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id)
+            r.comments.getOrPut(number) { mutableListOf() } += GhComment(GhLogin(login), body, Instant.now().toString(), id, associationOf(login))
             r.issues.replaceAll { if (it.number == number) it.copy(comments = it.comments + 1) else it }
             actions += "comment $repo#$number ${body.lineSequence().first()}"
             onComment?.invoke(repo, number, body)
@@ -952,6 +976,7 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun squashMerge(org: String, repo: String, number: Int, title: String, expectedHeadSha: String?, message: String?) = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            beforeMerge?.invoke(repo, number)
             mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
             pullMeta[number]?.takeIf { it.repo == repo && it.state == "open" }?.let { m -> ruleViolation(repo, number, m)?.let { throw it } }
             if (failMerge) throw GitHubException(405, "Pull Request is not mergeable")
@@ -1034,6 +1059,7 @@ class FakeGitHub(private val org: String) : GitHub {
         override fun getPull(org: String, repo: String, number: Int): GhPullInfo? = synchronized(this@FakeGitHub) {
             outage()
             repo(org, repo)
+            beforePullRead?.invoke(pullReads.get())
             pullReads.incrementAndGet()
             if (getPullFailures > 0) {
                 getPullFailures--
@@ -1064,6 +1090,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 base = GhRef(m.base, "sha-${m.base}", GhHeadRepo("$org/$repo")),
                 mergeCommitSha = m.mergeCommit, mergedBy = m.mergedBy?.let { GhLogin(it) },
                 title = m.title, body = pullBodies[number], draft = m.draft, user = m.author?.let { GhLogin(it) },
+                authorAssociation = associationOf(m.author),
             )
         }
 
@@ -1127,6 +1154,7 @@ class FakeGitHub(private val org: String) : GitHub {
                 outage()
                 repo(org, repo)
                 require(method in NON_SQUASH_MERGE_METHODS) { "Unsupported merge method $method" }
+                beforeMerge?.invoke(repo, number)
                 val m = pullMeta[number]?.takeIf { it.repo == repo } ?: throw GitHubException(404, "Not Found")
                 mergeCalls.getOrPut(number) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
                 if (m.state == "open") ruleViolation(repo, number, m)?.let { throw it }
@@ -1135,6 +1163,9 @@ class FakeGitHub(private val org: String) : GitHub {
                 if (m.state != "open") throw GitHubException(405, "Pull Request is not mergeable")
                 if (failMerge || conflicts(repo, m.head)) throw GitHubException(405, "Pull Request is not mergeable")
                 if (failingMerge(repo)) throw GitHubException(405, "Base branch was modified. Review and try the merge again.")
+                if (expectedHeadSha != null && expectedHeadSha != "sha-${m.head}-${commitList(repo, m.head).size}") {
+                    throw GitHubException(409, "GitHub merge pull request failed: 409 Head branch was modified. Review and try the merge again.")
+                }
                 if (method == "rebase" && "$repo:${m.head}" in notRebaseable) throw GitHubException(405, "This branch can't be rebased")
                 if (commitTitle != null) m.title = commitTitle
                 val sha = applyMerge(m, number, method)
@@ -1262,6 +1293,19 @@ class FakeGitHub(private val org: String) : GitHub {
             outage()
             repo(org, repo)
             approvals[number]?.size ?: 0
+        }
+
+        /** The commits of a fake head `sha-<branch>-<n>` are the first n titles of its branch, with those SHAs. */
+        override fun compare(org: String, repo: String, base: String, head: String): GhComparison = synchronized(this@FakeGitHub) {
+            outage()
+            repo(org, repo)
+            compareFailure?.let { throw failure(it, "compare commits", "GitHub compare commits failed: $it") }
+            val branch = branchOfSha(head)
+            val n = head.substringAfterLast('-').toIntOrNull() ?: 0
+            fun titles(b: String, count: Int = Int.MAX_VALUE) = commitList(repo, b).take(count)
+            val own = if (base.startsWith("sha-")) titles(branchOfSha(base), base.substringAfterLast('-').toIntOrNull() ?: Int.MAX_VALUE) else titles(base)
+            val commits = titles(branch, n).mapIndexedNotNull { i, t -> if (t in own) null else "sha-$branch-${i + 1}" }
+            GhComparison(commits, true, changedFiles["$repo:$branch"] ?: listOf(GhChangedFile("src/App.kt")), !filesIncomplete)
         }
 
         override fun commitExists(org: String, repo: String, sha: String): Boolean = synchronized(this@FakeGitHub) {

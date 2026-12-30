@@ -143,7 +143,7 @@ class WorkspaceReleaseTest {
         }
         val chatToken = s.mcpRegistry.issue(McpGrant(chat.id, alice.id, "demo-workspace", null, McpRegistry.CHAT_TOOLS))
         val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
-        s.mcpTokens.create(alice.id, "demo-shop", "laptop", Tokens.sha256Hex(secret), java.time.Instant.now(), null)
+        s.mcpTokens.create(alice.id, "demo-shop", "laptop", Tokens.sha256Hex(secret), java.time.Instant.now(), java.time.Instant.now().plusSeconds(3600))
 
         assertFalse(call(chatToken, "factory_create_release", """{"name":"chat"}""").first)
         assertFalse(call(chatToken, "factory_assign_issues", """{"release":"chat","issueNumbers":[1,2]}""").first)

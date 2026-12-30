@@ -108,17 +108,31 @@ class Services(
         LoggerFactory.getLogger("dk.egernet.factory").error("A background task failed", e)
         runCatching { onBackgroundFailure?.invoke(e) }
     })
-    val box = SecretBox(cfg.masterKey)
+    /** Knows the secrets in use: those of the configuration from the start, every other one once it is decrypted. */
+    val redactor = dk.egernet.factory.security.Redactor().apply {
+        register(cfg.masterKey)
+        register(cfg.dbPassword)
+        register(cfg.ldap.bindPassword)
+    }
+    // Second-factor secrets are never in use outside this process.
+    val box = SecretBox(cfg.masterKey) { about, secret -> if (!about.startsWith("totp:")) redactor.register(secret) }
     val users = UserStore(db)
-    val webSessions = WebSessionStore(db)
+    private val webSessionStore = WebSessionStore(db)
+    val webSessions = dk.egernet.factory.auth.WebSessions(cfg, webSessionStore, clock)
+    val deviceCookies = dk.egernet.factory.auth.DeviceCookies(cfg.masterKey) { clock.instant() }
     val sessions = SessionStore(db)
     val events = EventStore(db)
     val runs = RunStore(db, clock)
     val settings = SettingsStore(db)
     val softwareRequests = SoftwareRequestStore(db)
-    val twoFactorStore = TwoFactorStore(db)
-    val twoFactor = TwoFactorService(users, twoFactorStore, box)
-    val access = Access(cfg, users, box, github)
+    val auditLog = dk.egernet.factory.auth.AuditLog(db, redactor::redact)
+    val twoFactorStore = TwoFactorStore(db, auditLog)
+    val twoFactor = TwoFactorService(users, twoFactorStore, box, loginThrottle)
+    val repositoryStore = dk.egernet.factory.db.RepositoryStore(db)
+    val repositories = dk.egernet.factory.github.Repositories(repositoryStore, clock) { r ->
+        auditLog.record(null, null, "repository_blocked", "${r.name}: GitHub id ${r.githubId ?: "not recorded"} -> ${r.blockedId}")
+    }
+    val access = Access(cfg, users, box, github, repositories)
     /** `GET /api/github/status`: official status, recorded outcomes, verdict and rate limits. */
     val githubStatus = dk.egernet.factory.github.GitHubStatusService(
         githubHealth, dk.egernet.factory.github.OfficialGitHubStatus(cfg.githubStatusUrl, clock), access, clock,
@@ -160,7 +174,8 @@ class Services(
         workspaceDefs, projectBranches,
         // Deploy tools only for chats, and only when switched on (never in McpRegistry.CHAT_TOOLS, so personal tokens cannot inherit them).
         chatExtraTools = if (cfg.deploy.enabled && deployTransport != null) dk.egernet.factory.deploy.DeployManager.TOOLS else emptySet(),
-        chatProjectFiles = { repo -> projectFiles.currentDir(repo) })
+        chatProjectFiles = { repo -> projectFiles.currentDir(repo) },
+        redactor = redactor)
     val sandboxes = SandboxManager(
         cfg, sandboxRuntime, SandboxApprovalStore(db), runs, access, git, scope,
         publishSystem = { sessionId, payload -> agents.publish(sessionId, "system", payload) },
@@ -255,11 +270,57 @@ class Services(
     /** Personal MCP tokens (docs/ARCHITECTURE.md §7 "Personal tokens"). */
     val mcpTokens = dk.egernet.factory.db.McpTokenStore(db)
     /** Checks the bearer of `POST /mcp`; its `limiter` throttles unknown bearers per client address. */
-    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, clock)
+    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, cfg.twoFactorRequired, clock)
+    /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
+    val confirmations = Confirmations(
+        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact,
+    )
     val mcp = McpServer(
-        mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
+        confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
         projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
     )
+
+    val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, mcpTokens, auditLog, clock) { accountEnded(it) }
+
+    /** What ends with a closed account: its web sessions and every agent running in its name. */
+    fun accountEnded(userId: java.util.UUID) {
+        webSessions.endAll(userId)
+        agents.stopAllOf(userId)
+    }
+
+    /**
+     * An admin's decision about a name that now belongs to another repository (docs/ARCHITECTURE.md §4 "Repository
+     * identity"): [same] keeps everything for it; otherwise the old data is put aside and the repository starts empty.
+     * [githubId]: the repository the admin decided about.
+     */
+    fun decideRepository(name: String, githubId: Long, same: Boolean) {
+        val r = repositories.get(name)?.takeIf { it.blockedId != null } ?: throw notFound("Nothing to decide about '$name'")
+        if (r.blockedId != githubId) throw conflict("'${r.name}' belongs to yet another repository by now; reload the page")
+        if (same) {
+            repositories.adopt(r.name, githubId)
+        } else {
+            agents.stopAllIn(r.name)
+            if (agents.liveCountByRepo().any { it.key.equals(r.name, ignoreCase = true) } || repositoryStore.busy(r.name)) {
+                throw conflict("Work on '${r.name}' is still ending. Try again in a moment, or cancel its runs first.", "repository_busy")
+            }
+            val archived = "${r.name.take(70)}.replaced-${clock.instant().epochSecond}"
+            // Directories first: a failure leaves the name blocked, never the new repository with an old clone.
+            val moved = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
+            try {
+                for (dir in workspaces.dirsOf(r.name) + projectFiles.root.resolve(r.name)) {
+                    if (!java.nio.file.Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                    val to = dir.resolveSibling(archived)
+                    java.nio.file.Files.move(dir, to)
+                    moved += dir to to
+                }
+                repositories.separate(r.name, archived, githubId)
+            } catch (e: Exception) {
+                for ((from, to) in moved.asReversed()) runCatching { java.nio.file.Files.move(to, from) }
+                throw e
+            }
+        }
+        access.forgetRepo(r.name)
+    }
 
     /** The admins, who approve sandbox and deploy definitions: known admins plus FACTORY_ADMINS who never logged in. */
     private fun adminApprovers(): List<OwnerDto> {
@@ -324,7 +385,10 @@ class Services(
         // Runs that were waiting for the checks on their pull request go on waiting, with their original deadline.
         orchestrator.resumeChecksWaits()
         sessions.recoverAfterRestart()
-        webSessions.purgeExpired()
+        // An admin right lasts as long as the name is in FACTORY_ADMINS, not until the next login.
+        for (name in users.demoteAdminsExcept(cfg.admins)) auditLog.record(null, name, "admin_removed", "no longer in FACTORY_ADMINS")
+        accounts.endExpiredSessions()
+        confirmations.recoverAfterRestart()
         mcpTokens.purgeRevokedBefore(clock.instant().minus(java.time.Duration.ofDays(30)))
     }
 
@@ -332,6 +396,7 @@ class Services(
         recoverAfterRestart()
         releaseScheduler.start(scope)
         agents.startIdleReaper()
+        accounts.start(scope)
         releaseBuilder.startTicker()
         releaseMerger.startTicker()
         releasePulls.startTicker()

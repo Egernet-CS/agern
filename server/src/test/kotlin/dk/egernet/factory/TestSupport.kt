@@ -120,6 +120,8 @@ class FakeProcess(val spec: LaunchSpec, private val onInput: (FakeProcess, Strin
     @Volatile var inputClosed = false
 
     fun emit(obj: JsonObject) { ch.trySend(obj.toString()) }
+    /** A line that need not be JSON. */
+    fun emitRaw(line: String) { ch.trySend(line) }
     fun exit(code: Int) {
         ch.close()
         exit.complete(code)
@@ -195,6 +197,12 @@ class FakeLauncher(var stage: (FakeProcess) -> Unit = { it.init(); it.result("ok
     val launched = CopyOnWriteArrayList<FakeProcess>()
     /** Every chat `user` message written to a process (the stream-json `message.content`). */
     val chatInputs = CopyOnWriteArrayList<kotlinx.serialization.json.JsonElement>()
+    /** Answers a chat's message; default: echo it. */
+    @Volatile var chat: (FakeProcess, String) -> Unit = { proc, text ->
+        proc.init(proc.spec.resumeClaudeSessionId ?: "chat-claude-${proc.spec.sessionId}")
+        proc.assistantText("echo: $text")
+        proc.result("echo: $text")
+    }
     /** Answers an advisor's message (the full text written to stdin); default: echo, like a chat. Runs on its own thread. */
     @Volatile var advisor: (FakeProcess, String) -> Unit = { proc, text ->
         proc.init(proc.spec.resumeClaudeSessionId ?: "advisor-claude-${proc.spec.sessionId}")
@@ -214,11 +222,7 @@ class FakeLauncher(var stage: (FakeProcess) -> Unit = { it.init(); it.result("ok
                         ?: content.jsonPrimitive.content
                     if (proc.spec.kind == "advisor") {
                         thread(isDaemon = true) { advisor(proc, text) }
-                    } else {
-                        proc.init(proc.spec.resumeClaudeSessionId ?: "chat-claude-${proc.spec.sessionId}")
-                        proc.assistantText("echo: $text")
-                        proc.result("echo: $text")
-                    }
+                    } else chat(proc, text)
                 }
             }
         } else FakeProcess(spec)

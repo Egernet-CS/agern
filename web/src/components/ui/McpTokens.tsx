@@ -32,10 +32,8 @@ export function McpTokenTable({ tokens, showUser, onRevoke }: { tokens: McpToken
               <td data-label="expires">
                 {t.expired ? (
                   <span className="mcp-expired">expired</span>
-                ) : t.expiresAt ? (
-                  <span title={dateTime(t.expiresAt)}>{new Date(t.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}</span>
                 ) : (
-                  'never'
+                  <span title={dateTime(t.expiresAt)}>{new Date(t.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}</span>
                 )}
               </td>
               <td>

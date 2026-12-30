@@ -11,6 +11,7 @@
 // Test hook: `window.__agernMock` (end of this file) lets the manual's screenshot tour (web/scripts/screenshots.mjs) look up
 // run and release ids, which are random per page load. This module is only bundled in mock mode.
 import { ApiError, type Api, type Channel } from '../api/api';
+import * as confirmations from './confirmations';
 import * as deploy from './deploy';
 import * as projectFiles from './files';
 import { githubStatus } from './githubStatus';
@@ -113,6 +114,7 @@ import {
   workspaceOf,
   usageOf,
 } from './engine';
+import * as security from './security';
 
 images.seedRunImage();
 sandboxVm.seedSandboxVmPreview();
@@ -145,6 +147,7 @@ function finish(u: User) {
   db.pending = null;
   db.loggedIn = true;
   db.me = u;
+  security.signedIn(u.username);
 }
 function recoveryCodes() {
   const a = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -171,7 +174,7 @@ function mockServerName(repo: string) {
 function mcpTokenDto(t: MockMcpToken): McpToken {
   return {
     id: t.id, name: t.name, repo: t.repo, owner: t.owner, createdAt: t.createdAt, lastUsedAt: t.lastUsedAt, expiresAt: t.expiresAt,
-    expired: t.expiresAt !== null && Date.parse(t.expiresAt) <= Date.now(),
+    expired: Date.parse(t.expiresAt) <= Date.now(),
   };
 }
 const ownMcpTokens = () => mcpTokens.filter((t) => !t.revoked && t.owner.username === me().username).map(mcpTokenDto);
@@ -361,6 +364,13 @@ function preferences(): Preferences {
 
 const byNewest = <T extends { createdAt: string }>(a: T, b: T) => b.createdAt.localeCompare(a.createdAt);
 
+function decideConfirmation(id: string, confirm: boolean) {
+  const c = confirmations.decide(id, confirm);
+  if (c === 'missing') throw new MockError(404, 'not_found', 'Confirmation not found');
+  if (c === 'decided') throw new MockError(409, 'confirmation_decided', 'This request was already decided.');
+  return c;
+}
+
 export const mockApi: Api = {
   health: () => ok(() => ({ status: 'ok' as const, version: '0.1.0-mock', name: 'agern' })),
   githubStatus: (opts) => ok(() => githubStatus(me(), !!opts?.brief)),
@@ -406,6 +416,7 @@ export const mockApi: Api = {
   resetTwoFactor: (id) =>
     ok(() => {
       needAdmin();
+      security.needStepUp();
       const u = db.users.find((x) => x.id === id);
       if (!u) throw new MockError(404, 'not_found', 'User not found');
       u.twoFactorEnabled = false;
@@ -418,9 +429,10 @@ export const mockApi: Api = {
   createMcpToken: ({ name, repo, expiresInDays }) =>
     ok(() => {
       const u = me();
+      security.needStepUp();
       const n = name.trim();
       if (!n || n.length > 60 || [...n].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) throw new MockError(400, 'bad_request', 'name must be 1 to 60 characters without control characters');
-      if (expiresInDays !== null && (expiresInDays < 1 || expiresInDays > 366)) throw new MockError(400, 'bad_request', 'expiresInDays must be between 1 and 366, or null');
+      if (!(expiresInDays >= 1 && expiresInDays <= 366)) throw new MockError(400, 'bad_request', 'expiresInDays is required: between 1 and 366');
       project(repo);
       const active = mcpTokens.filter((t) => !t.revoked && t.owner.username === u.username);
       if (active.length >= 50) throw new MockError(409, 'too_many_mcp_tokens', 'You have 50 tokens; revoke one first');
@@ -431,7 +443,7 @@ export const mockApi: Api = {
       const t: MockMcpToken = {
         id: `mcp-${now.toString(36)}`, name: n, repo, owner: { username: u.username, displayName: u.displayName },
         createdAt: new Date(now).toISOString(), lastUsedAt: null,
-        expiresAt: expiresInDays === null ? null : new Date(now + expiresInDays * 86_400_000).toISOString(), expired: false, revoked: false,
+        expiresAt: new Date(now + expiresInDays * 86_400_000).toISOString(), expired: false, revoked: false,
       };
       mcpTokens.push(t);
       const secret = `agern_pat_mock${Array.from({ length: 39 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789-_'[Math.floor(Math.random() * 38)]).join('')}`;
@@ -459,6 +471,51 @@ export const mockApi: Api = {
       db.pending = null;
     }),
   me: () => ok(me),
+  stepUp: (code) =>
+    ok(() => {
+      secondFactor(me(), code, true);
+      security.steppedUp(me().username);
+    }),
+  webSessions: () => ok(() => (me(), security.sessions())),
+  endWebSession: (id) =>
+    ok(() => {
+      if (security.endSession(id)) db.loggedIn = false;
+    }),
+  endAllWebSessions: () =>
+    ok(() => {
+      db.loggedIn = false;
+    }),
+  replaceTwoFactor: () =>
+    ok(() => {
+      security.needStepUp();
+      const secret = 'KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TF';
+      return { secret, otpauthUri: `otpauth://totp/Agern:${me().username}?secret=${secret}&issuer=Agern&algorithm=SHA1&digits=6&period=30` };
+    }),
+  confirmTwoFactor: (code) =>
+    ok(() => {
+      secondFactor(me(), code, false);
+      security.endOthers();
+      return { recoveryCodes: recoveryCodes() };
+    }),
+  setUserDisabled: (id, disabled) =>
+    ok(() => {
+      needAdmin();
+      security.needStepUp();
+      const u = db.users.find((x) => x.id === id);
+      if (!u) throw new MockError(404, 'not_found', 'User not found');
+      if (u.id === me().id) throw new MockError(409, 'conflict', 'You cannot close your own account');
+      u.disabled = disabled;
+      security.audit(me().username, disabled ? 'user_closed' : 'user_opened', u.username);
+      return u;
+    }),
+  auditLog: (q) => ok(() => (needAdmin(), security.auditLog(q))),
+  blockedRepositories: () => ok(() => (needAdmin(), security.blockedRepositories())),
+  decideRepository: (name, _id, decision) =>
+    ok(() => {
+      needAdmin();
+      security.needStepUp();
+      return security.decideRepository(me().username, name, decision);
+    }),
   putClaudeCredential: (kind, value) =>
     ok(() => {
       if (value.trim().length < 8) throw new MockError(422, 'unprocessable', 'The credential looks malformed');
@@ -713,9 +770,15 @@ export const mockApi: Api = {
     ),
   run: (id) => ok(() => (needGithub(), run(id))),
   runTotals: (id) => ok(() => (needGithub(), runTotalsOf(run(id)))),
-  approveRun: (id, closeIssue) =>
+  confirmations: () => ok(() => (visible() ? confirmations.all() : [])),
+  confirm: (id) => ok(() => (security.needStepUp(), decideConfirmation(id, true))),
+  decline: (id) => ok(() => decideConfirmation(id, false)),
+  approveRun: (id, closeIssue, target) =>
     ok(() => {
       const r = run(id);
+      if (target && r.mergeTarget && (target.headSha !== r.mergeTarget.headSha || target.base !== r.mergeTarget.base)) {
+        throw new MockError(409, 'approval_target_changed', `Pull request #${r.prNumber} changed since you looked. Look at it again before approving.`);
+      }
       approveRun(r, me(), closeIssue);
       return r;
     }),

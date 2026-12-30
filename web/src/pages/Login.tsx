@@ -145,7 +145,8 @@ export function LoginPage() {
                 <input id="p" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
               </div>
               {error && <p className="form-error" role="alert">{error}</p>}
-              <button className="btn btn--primary btn--block" disabled={busy || !username || !password}>
+              {providers.data?.insecure && <p className="form-error" role="alert">{providers.data.insecure}</p>}
+              <button className="btn btn--primary btn--block" disabled={busy || !username || !password || !!providers.data?.insecure}>
                 {busy ? 'Checking…' : 'Continue'}
               </button>
               <div className="login-meta">

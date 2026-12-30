@@ -23,6 +23,7 @@ fun main() {
     log.info("Agern — the software factory {} starting: {}", BuildInfo.version, cfg)
     if (!cfg.twoFactorRequired) log.warn("!!!!!!!! FACTORY_2FA=off: second factor disabled. Only for automated tests. !!!!!!!!")
     val services = Services.production(cfg)
+    dk.egernet.factory.security.Redactor.forLogs = services.redactor
     services.start()
     // Agent containers reach `/mcp` through a Unix socket that leads to this listener, which answers nothing else.
     val mcpPort = if (cfg.devHostAgents) null else java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }

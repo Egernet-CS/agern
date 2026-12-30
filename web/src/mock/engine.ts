@@ -84,6 +84,8 @@ const alice: User = {
   claudeCredentialKind: scenario === 'fresh' || scenario === 'noclaude' ? null : 'oauth_token',
   twoFactorEnabled: true,
   twoFactorLockedUntil: null,
+  disabled: false,
+  missing: false,
   githubTokenKind: scenario !== 'fresh' ? 'classic' : null,
   githubTokenScopes: scenario !== 'fresh' ? ['read:org', 'repo'] : null,
   imageProvider: scenario !== 'fresh' ? 'openai' : null,
@@ -100,6 +102,8 @@ const bob: User = {
   claudeCredentialKind: 'api_key',
   twoFactorEnabled: true,
   twoFactorLockedUntil: null,
+  disabled: false,
+  missing: false,
   githubTokenKind: 'fine_grained',
   githubTokenScopes: null,
   imageProvider: null,
@@ -116,6 +120,8 @@ const carl: User = {
   claudeCredentialKind: null,
   twoFactorEnabled: false,
   twoFactorLockedUntil: null,
+  disabled: false,
+  missing: false,
   githubTokenKind: null,
   githubTokenScopes: null,
   imageProvider: null,
@@ -132,6 +138,8 @@ const dora: User = {
   claudeCredentialKind: 'oauth_token',
   twoFactorEnabled: true,
   twoFactorLockedUntil: new Date(Date.now() + 14 * 60_000).toISOString(),
+  disabled: false,
+  missing: false,
   githubTokenKind: 'classic',
   githubTokenScopes: ['public_repo'],
   imageProvider: null,
@@ -900,6 +908,9 @@ function findRun(idOrPrefix: string) {
 function setRunStatus(r: Run, status: Run['status'], ts: string) {
   const left = r.status === 'needs_human' && status !== 'needs_human';
   r.status = status;
+  if (status === 'needs_human' && r.prNumber && r.mergePolicy !== 'github') {
+    r.mergeTarget ??= { headSha: `${r.id.replace(/[^0-9a-f]/g, '')}${'0'.repeat(40)}`.slice(0, 40), base: r.baseBranch ?? 'main', reviewed: true, protectedPaths: [], protectedCount: 0 };
+  }
   if (left) runLeftNeedsHuman(r);
   if (['merged', 'failed', 'cancelled', 'ready', 'changes_requested'].includes(status)) {
     r.endedAt = ts;

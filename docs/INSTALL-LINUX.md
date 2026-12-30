@@ -126,7 +126,7 @@ sudoedit /etc/agern/agern.env
 | Variable | Set it to |
 |---|---|
 | `FACTORY_GITHUB_ORG` | the GitHub organization whose repositories are the projects (for developing Agern itself: the organization that holds the `agern` repository) |
-| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `http://agern.lan:8080`. Browser requests from any other origin are rejected, so `localhost` does not work from the LAN. The session cookie is `Secure` only when this is `https://` |
+| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `https://agern.lan`. It must be `https://` (§7): nobody can sign in over plain HTTP from another machine. Browser requests from any other origin are rejected |
 | `FACTORY_ADMINS` | comma list of usernames that are admins |
 | `FACTORY_AUTH` | `os` (accounts on this machine, via PAM) and/or `ldap` (see the `FACTORY_LDAP_*` lines) |
 
@@ -167,7 +167,9 @@ one is enough). The directory must let authenticated users compare or read the m
 these group entries; otherwise every login is refused. A refused user sees "Wrong username or
 password"; the reason is in the log (`journalctl -u agern | grep 'ldap:'`), e.g.
 `ldap: bob is not in cn=agern,ou=groups,dc=example,dc=com`. Membership is checked at every login,
-so removing someone from the group takes effect at their next login (sessions last up to 14 days).
+so removing someone from the group takes effect at their next login; open sessions end after at most 7 days, or at once when an admin closes the account
+(Admin › Users). With `FACTORY_LDAP_BASE_DN` and `FACTORY_LDAP_BIND_DN` Agern also notices within some
+20 minutes that an account is gone from the directory.
 `FACTORY_ADMINS` still decides who is an admin, and admins must be in the group too.
 
 ## 5. The agent image
@@ -206,24 +208,85 @@ credential and GitHub token under Settings.
 
 ## 7. Network: firewall and TLS
 
-Agern is made for a **trusted LAN**. Do not expose it to the internet. Allow port 8080 (and SSH)
+Agern is made for a **trusted LAN**. Do not expose it to the internet. Allow port 443 (and SSH)
 from your LAN only, e.g. with `ufw`:
 
 ```sh
 sudo apt install ufw
 sudo ufw default deny incoming
 sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp
-sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 443 proto tcp
 sudo ufw enable
 ```
 
-**TLS.** Plain HTTP works on a LAN (the second factor is TOTP, which does not need HTTPS). For
-HTTPS put a reverse proxy (Caddy, nginx) on the same machine in front of it, set
-`FACTORY_PUBLIC_URL=https://agern.lan` (this also makes the session cookie `Secure`) and
-`FACTORY_HOST=127.0.0.1` so only the proxy reaches the server. The proxy must pass WebSockets
-(`/api/ws/…`) and should send `X-Forwarded-For` (Caddy does by default; nginx:
-`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) — besides logging, that header is
-what keeps the host-local endpoint `/api/internal/activity` from answering through the proxy.
+**TLS is required.** Agern refuses logins and session cookies over plain HTTP from any other machine.
+A reverse proxy on the same machine terminates TLS; Agern listens on loopback behind it. In
+`/etc/agern/agern.env`:
+
+```sh
+FACTORY_HOST=127.0.0.1
+FACTORY_PUBLIC_URL=https://agern.lan      # exactly what people type
+```
+
+The proxy must set `X-Forwarded-Proto` and `X-Forwarded-For` itself (not pass on what the browser
+sent) and pass WebSockets (`/api/ws/…`). With Caddy (`sudo apt install caddy`), which does all of
+that by default, `/etc/caddy/Caddyfile` is:
+
+```
+agern.lan {
+    tls internal
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+With nginx:
+
+```
+server {
+    listen 443 ssl;
+    server_name agern.lan;
+    ssl_certificate     /etc/ssl/agern/fullchain.pem;
+    ssl_certificate_key /etc/ssl/agern/privkey.pem;
+    client_max_body_size 0;                      # Agern has its own limits
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 30m;
+    }
+}
+```
+
+`X-Forwarded-For` is also what login limits count by, and what keeps the host-local endpoint
+`/api/internal/activity` from answering through the proxy.
+
+**The certificate, without a public address.** No machine on the internet has to reach Agern:
+
+- *A name of your own domain and a DNS-01 certificate* (nothing to install on people's computers).
+  Point e.g. `agern.example.com` at the private address in your DNS (public or internal), and let
+  Caddy (with your DNS provider's module), `certbot` or `lego` prove the domain by a DNS record
+  instead of a connection. The API token for the DNS zone lies on the machine: allow it only the
+  `_acme-challenge` record when your provider can.
+- *Your own certificate authority* (any name, such as `agern.lan`). If your organisation has one, let it
+  issue the certificate. Otherwise `tls internal` makes Caddy its own: give people its root
+  certificate, `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`, to add to the trusted
+  authorities of their system or browser. Hand it over by a way they trust, and keep the `root.key` beside
+  it private: whoever has it can impersonate any site to them. Do not teach people to click past the
+  warning; with HSTS the browser does not let them after the first visit.
+  Claude Code on their computers (personal MCP tokens) needs `NODE_EXTRA_CA_CERTS=<root.crt>` set.
+
+**A proxy on another machine** needs `FACTORY_HOST` set to an address it can reach, a firewall that lets
+only the proxy reach port 8080, and `FACTORY_TRUSTED_PROXIES=<its address>`; the part between the two
+machines is then plain HTTP, so it must not cross a network others can listen on.
+
+**After switching to HTTPS** everybody signs in again. Check that `https://…/api/auth/providers` answers
+`"insecure":null`; otherwise it says what is missing.
+
 The proxy must also pass `POST /mcp` (personal MCP tokens: Claude Code on users' own computers reaches
 Agern's factory tools through `FACTORY_PUBLIC_URL`, docs/ARCHITECTURE.md §7 "Personal tokens") and must not
 buffer its responses: slow tool calls are answered as an event stream that can run for minutes (Caddy

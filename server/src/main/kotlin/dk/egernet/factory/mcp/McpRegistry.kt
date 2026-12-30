@@ -36,7 +36,7 @@ class McpRegistry {
     private val grants = ConcurrentHashMap<String, McpGrant>()
 
     fun issue(grant: McpGrant): String {
-        val token = Tokens.random(32)
+        val token = PREFIX + Tokens.random(32)
         grants[Tokens.sha256Hex(token)] = grant
         return token
     }
@@ -48,12 +48,14 @@ class McpRegistry {
     }
 
     companion object {
+        /** Makes a process token recognisable wherever it turns up ([dk.egernet.factory.security.Redactor]). */
+        const val PREFIX = "agern_mcp_"
         val CHAT_TOOLS = setOf(
             "factory_list_issues", "factory_get_issue", "factory_create_issue", "factory_start_run", "factory_start_review_run",
             "factory_list_runs",
             "factory_get_run", "factory_approve_run", "factory_cancel_run", "factory_send_to_agent", "factory_request_software",
             "factory_list_releases", "factory_create_release", "factory_assign_issues", "factory_unassign_issues",
-            "factory_approve_release", "factory_generate_image", "factory_list_project_files",
+            "factory_approve_release", "factory_confirmation_status", "factory_generate_image", "factory_list_project_files",
         )
         /**
          * What a personal token offers (docs/ARCHITECTURE.md §7 "Personal tokens"): the chat tools without the image tool,
