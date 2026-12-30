@@ -385,7 +385,7 @@ class Runner(private val cfg: RunnerConfig) {
         val commit = Names.commit(r.commit)
         val to = store.createBroker(r.work)
         val what = "Taking the commits from the work tree"
-        val ours = refs(output(brokerArgs(toolName(), r.work, to, BrokerScripts.BROKER_REFS, emptyList()), what))
+        val ours = refs(output(brokerArgs(toolName(), r.work, to, BrokerScripts.TAKE_REFS, listOf(commit)), what))
         if (ours["refs/agern/in/$commit"] == commit) return
         val revs = listOf("HEAD") + ours.values.distinct().filter { it != commit }.map { "^$it" }
         val env = envFile(mapOf("HOME" to "/tmp", "GIT_NO_REPLACE_OBJECTS" to "1", "GIT_GRAFT_FILE" to "/nonexistent/grafts"))

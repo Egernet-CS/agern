@@ -30,6 +30,12 @@ internal object BrokerScripts {
     const val REFS = "git for-each-ref --format='%(objectname) %(refname)'"
     const val BROKER_REFS = PREPARE + REFS
 
+    /**
+     * [BROKER_REFS] before \$1 is taken. A commit below one of the refs is here with its history, so it only gets its ref: a
+     * bundle would be empty, which git refuses. (A commit that no ref reaches may lack its history and is taken.)
+     */
+    const val TAKE_REFS = PREPARE + "if [ -n \"\$(git for-each-ref --count=1 --contains \"\$1\" 2>/dev/null)\" ]; then git update-ref \"refs/agern/in/\$1\" \"\$1\"; fi; " + REFS
+
     /** \$1: the commit, \$2: the size limit; the bundle on stdin. */
     const val TAKE = PREPARE + "head -c \$((\$2 + 1)) >agern-in.bundle; trap 'rm -f agern-in.bundle' EXIT; " +
         "[ \$(wc -c <agern-in.bundle) -le \"\$2\" ] || exit 46; " +

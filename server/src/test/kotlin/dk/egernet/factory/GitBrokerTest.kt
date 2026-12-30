@@ -358,6 +358,22 @@ class GitBrokerTest {
     }
 
     @Test
+    fun `a commit the server's repository already has below another one can still be pushed`() {
+        seed(); clone()
+        val a = start(); val first = commit(a, "a.txt"); val second = commit(a, "b.txt")
+        // Both were looked at for a push that a person then declined.
+        git.newBlobsOf(a, second, "origin/main", home)
+        runner.sh(a, "git reset -q --hard $first")
+        git.pushCommit(alice, a, "factory/one", first, home)
+        assertEquals(first, remote.tip("org/demo", "factory/one"))
+        // An object without a ref above it may lack its history: that one is taken from the tree.
+        runner.sh(a, "git reset -q --hard $second")
+        runner.sh(broker(), "git for-each-ref --format='delete %(refname)' refs/agern/in | git update-ref --stdin")
+        git.pushCommit(alice, a, "factory/one", second, home)
+        assertEquals(second, remote.tip("org/demo", "factory/one"))
+    }
+
+    @Test
     fun `an interrupted clone or push is made good the next time`() {
         seed(); clone()
         val a = start(); val sha = commit(a, "a.txt")
