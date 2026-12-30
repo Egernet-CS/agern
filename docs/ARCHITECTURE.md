@@ -5898,12 +5898,20 @@ plist templates, `.env.example`, `VERSION`), `install.sh` on its own (for bootst
 `agern_<version>_all.deb` and `SHA256SUMS` covering all three. Versions with a suffix (`-rc.1`)
 become pre-releases. The workflow has two jobs: `build` runs the third-party build code with read-only
 permissions, no git credentials and no caches; `draft` has `contents: write`, checks nothing out and only uploads.
-A person then runs `scripts/sign-release.sh` on their own machine, which checks the files against the tag,
+A person then runs `scripts/sign-release.sh` on their own machine, which checks the files against the tag, builds
+`agern.jar` again and compares it (`scripts/control-build.sh`, below),
 signs, and uploads `MANIFEST` and `MANIFEST.sig`, and publishes the draft.
 
+**Control build.** `scripts/control-build.sh` builds `agern.jar` from a commit in two public images named by digest
+(`scripts/control-build/Dockerfile`), in CI and on the signer's machine; the same commit and version give the same
+bytes (`server/build.gradle.kts` fixes order, times and modes of the entries). Sources go in with `git archive`
+through a pipe. The downloads happen first: `npm ci --ignore-scripts`, and `scripts/control-build/fetch.mjs` for Gradle and
+every file of `gradle/verification-metadata.xml`, each kept only with the listed SHA-256. npm packages and Gradle plugins run only after
+that, without a network, capabilities, mounted files or credentials. `scripts/control-build-test.sh` tests it with Docker.
+
 **Release signatures.** `MANIFEST` is `key=value` lines: `format=1`, `product=agern`, `version`, `channel`
-(`stable` | `prerelease`, derived from the version), `date` (UTC time of the commit), `commit`, and
-`file=<sha256> <size> <name>` per file. `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y sign`, namespace
+(`stable` | `prerelease`, derived from the version), `date` (UTC time of the commit), `commit`,
+`control-build` (`identical`, or `skipped (<reason>)`, which hosts print as a warning) and `file=<sha256> <size> <name>` per file. `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y sign`, namespace
 `agern-release-manifest`, principal `agern-release`), so FIDO keys work. The trusted keys are `packaging/release-signers`,
 installed as `/usr/share/agern/release-signers` or `versions/<v>/release-signers`; only the installed,
 root-owned copy counts, in one strict line format, and without a key everything is refused.

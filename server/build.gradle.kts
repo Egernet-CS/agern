@@ -90,6 +90,15 @@ tasks.processResources {
     }
 }
 
+// The same commit and version give the same archive, byte for byte, wherever and whenever it is built: the owner's own
+// build of a release is compared with the one from CI before it is signed (scripts/control-build.sh).
+tasks.withType<Jar>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    dirPermissions { unix("rwxr-xr-x") }
+    filePermissions { unix("rw-r--r--") }
+}
+
 tasks.shadowJar {
     archiveFileName.set("agern.jar")
     archiveClassifier.set("")
