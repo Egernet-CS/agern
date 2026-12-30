@@ -31,7 +31,9 @@ import dk.egernet.factory.db.SessionRecord
 import dk.egernet.factory.db.UserRecord
 import dk.egernet.factory.auth.AuditFrom
 import dk.egernet.factory.auth.DeviceCookies
+import dk.egernet.factory.auth.KnownDevices
 import dk.egernet.factory.auth.WebSessions
+import dk.egernet.factory.db.KnownDevice
 import dk.egernet.factory.db.WebSession
 import dk.egernet.factory.db.iso
 import dk.egernet.factory.stepUpRequired
@@ -40,6 +42,7 @@ import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.notFound
 import dk.egernet.factory.security.Tokens
 import dk.egernet.factory.unauthorized
+import dk.egernet.factory.unknownDevice
 import dk.egernet.factory.tooManyAttempts
 import dk.egernet.factory.unprocessable
 import io.ktor.http.ContentType
@@ -59,6 +62,7 @@ import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveText
+import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
@@ -83,7 +87,6 @@ import dk.egernet.factory.mcp.McpAuth
 import dk.egernet.factory.mcp.McpServer
 import io.ktor.server.response.respondTextWriter
 import io.ktor.server.response.respondOutputStream
-import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
@@ -113,7 +116,8 @@ fun deviceCookie(cfg: Config) = if (cfg.secureCookies) "__Host-agern_device" els
 private val log = LoggerFactory.getLogger("dk.egernet.factory.api")
 
 @Serializable data class LoginReq(val username: String, val password: String)
-@Serializable data class CodeReq(val code: String)
+/** [deviceKey]: the browser's public key; with the second step of a login it makes the computer a known one. */
+@Serializable data class CodeReq(val code: String, val deviceKey: String? = null)
 @Serializable data class ClaudeCredReq(val kind: String, val value: String)
 @Serializable data class GithubTokenReq(val token: String)
 @Serializable data class ImageProviderReq(val provider: String, val model: String, val apiKey: String)
@@ -235,6 +239,34 @@ private fun ApplicationCall.requireAdminStepUp(s: Services): UserRecord =
 /** The client's address, as far as it can be trusted ([connection]). */
 private fun ApplicationCall.remote(s: Services): String = connection(s.cfg).address
 
+/** The known computer this request was signed by. */
+private val DeviceKeyId = AttributeKey<String>("agern.device")
+
+/** Refuses a request that is not signed by a computer its user made known (docs/ARCHITECTURE.md §4 "Known computers"). */
+private fun ApplicationCall.requireKnownDevice(s: Services) {
+    // Without a second factor there is no code to type: development only.
+    if (!s.cfg.twoFactorRequired) return
+    val (ws, u) = requireSession(s)
+    fun refuse(reason: String): ApiException {
+        if (s.knownDevices.worthReporting(ws.id)) audit(s, u, "device_refused", "$reason: ${request.httpMethod.value} ${request.path().take(200)}")
+        return unknownDevice()
+    }
+    val proof = request.headers.getAll(KnownDevices.HEADER)?.singleOrNull()
+    when (val c = s.knownDevices.check(proof, request.httpMethod.value, request.uri, ws, remote(s))) {
+        is KnownDevices.Refused -> throw refuse(c.reason)
+        is KnownDevices.Proved -> {
+            attributes.put(ProvedBodyKey, ProvedBody(c.bodySha256) { refuse("another body than was signed") })
+            attributes.put(DeviceKeyId, c.device.keyId)
+        }
+    }
+}
+
+/** Makes the computer with [key] known to [user], who just proved the second factor. */
+private fun ApplicationCall.rememberDevice(s: Services, user: UserRecord, key: KnownDevices.Key) {
+    val agent = request.header(HttpHeaders.UserAgent)
+    if (s.knownDevices.add(user.id, key, remote(s), agent)) audit(s, user, "device_added", agent?.take(200))
+}
+
 private fun ApplicationCall.auditFrom(s: Services) = AuditFrom(remote(s), attributes.getOrNull(AuthKey)?.first?.id)
 
 private fun ApplicationCall.audit(s: Services, u: UserRecord, event: String, detail: String? = null) {
@@ -268,6 +300,10 @@ private fun ApplicationCall.newSession(s: Services, user: UserRecord, stage: Str
         setCookie(s.cfg, sessionCookie(s.cfg), value, WebSessions.PENDING.toSeconds())
     }
 }
+
+private fun KnownDevice.toDto(s: Services, currentKey: String?) = dk.egernet.factory.KnownDeviceDto(
+    id.toString(), createdAt.iso(), lastUsedAt.iso(), s.knownDevices.expiresAt(this).iso(), remote, userAgent, keyId == currentKey,
+)
 
 private fun WebSession.toDto(current: UUID) = dk.egernet.factory.WebSessionDto(
     id.toString(), createdAt.iso(), lastUsedAt.iso(), expiresAt.iso(), remote, userAgent, id == current,
@@ -304,6 +340,7 @@ fun Application.installApi(s: Services) {
         route("/api") {
             // On the route, not on the path as it was spelled: the router also accepts `//api/…` and `/%61pi/…`.
             install(CsrfGuard)
+            install(DeviceGuard) { requireKnownDevice = { it.requireKnownDevice(s) } }
             get("/health") { call.respond(HealthDto("ok", BuildInfo.version, "agern")) }
             // Host-local, unauthenticated: is a restart safe now? Read by `agern upgrade` / the upgrade timer
             // (docs/ARCHITECTURE.md §9). Anyone else gets the generic 404.
@@ -511,16 +548,20 @@ private fun Route.authRoutes(s: Services) {
     post("/auth/totp") {
         val user = call.requirePending(s, "totp")
         val req = call.receive<CodeReq>()
+        val key = req.deviceKey?.let(KnownDevices.Key::of)
         val bucket = call.knownDevice(s, user.id)?.let { "device:${user.id}:$it" }
         withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), bucket) }
         call.newSession(s, user, WebSessions.FULL, secondFactor = true)
+        key?.let { call.rememberDevice(s, user, it) }
         call.respond(LoginStepDto(next = "done", user = s.users.byId(user.id)!!.toDto()))
     }
     post("/auth/totp/enroll") {
         val user = call.requirePending(s, "enroll")
         val req = call.receive<CodeReq>()
+        val key = req.deviceKey?.let(KnownDevices.Key::of)
         val codes = withContext(Dispatchers.IO) { s.twoFactor.confirmEnrolment(user, req.code, call.auditFrom(s)) }
         call.newSession(s, user, WebSessions.FULL, secondFactor = true)
+        key?.let { call.rememberDevice(s, user, it) }
         call.respond(LoginStepDto(next = "done", user = s.users.byId(user.id)!!.toDto(), recoveryCodes = codes))
     }
     // Proves the second factor again in a full session (docs/ARCHITECTURE.md §4 "Step-up"); the session keeps its id.
@@ -534,6 +575,24 @@ private fun Route.authRoutes(s: Services) {
         }
         call.respond(HttpStatusCode.NoContent)
     }
+    // What a browser needs before it can sign its requests (docs/ARCHITECTURE.md §4 "Known computers").
+    get("/auth/device") {
+        val (ws, user) = call.requireSession(s)
+        val known = !s.cfg.twoFactorRequired || s.knownDevices.find(user.id, call.request.queryParameters["key"]) != null
+        call.respond(dk.egernet.factory.DeviceStateDto(ws.id.toString(), s.clock.instant().toEpochMilli(), known))
+    }
+    // Makes this computer known. The code also counts as a step-up: it was typed just now, in this session.
+    post("/auth/device") {
+        val (ws, user) = call.requireSession(s)
+        val req = call.receive<CodeReq>()
+        val key = KnownDevices.Key.of(req.deviceKey ?: throw badRequest("deviceKey is required"))
+        if (s.cfg.twoFactorRequired) {
+            withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), "session:${ws.id}") }
+            s.webSessions.secondFactorProved(ws.id)
+            call.rememberDevice(s, user, key)
+        }
+        call.respond(HttpStatusCode.NoContent)
+    }
     post("/auth/logout") {
         call.webSession(s)?.let { (ws, u) ->
             s.webSessions.end(ws.id)
@@ -544,11 +603,17 @@ private fun Route.authRoutes(s: Services) {
     }
 }
 
-/** Ends the caller's other sessions after a change of how they sign in. */
+/** Ends the caller's other sessions and forgets their other computers after a change of how they sign in. */
 private fun ApplicationCall.endOtherSessions(s: Services, why: String) {
     val (ws, u) = requireSession(s)
     val n = s.webSessions.endAll(u.id, keep = ws.id)
     if (n > 0) audit(s, u, "sessions_ended", "$n other(s): $why")
+    forgetDevices(s, u, why, keep = attributes.getOrNull(DeviceKeyId))
+}
+
+private fun ApplicationCall.forgetDevices(s: Services, u: UserRecord, why: String, keep: String? = null) {
+    val n = s.knownDevices.removeAll(u.id, keep)
+    if (n > 0) audit(s, u, "device_removed", "$n: $why")
 }
 
 private fun Route.webSessionRoutes(s: Services) {
@@ -569,7 +634,19 @@ private fun Route.webSessionRoutes(s: Services) {
         val (_, u) = call.requireSession(s)
         val n = s.webSessions.endAll(u.id)
         call.audit(s, u, "sessions_ended", "$n: signed out everywhere")
+        call.forgetDevices(s, u, "signed out everywhere")
         call.setCookie(s.cfg, sessionCookie(s.cfg), "", 0)
+        call.respond(HttpStatusCode.NoContent)
+    }
+    get("/me/devices") {
+        val u = call.requireUser(s)
+        val key = call.request.queryParameters["key"]
+        call.respond(s.knownDevices.list(u.id).map { it.toDto(s, key) })
+    }
+    delete("/me/devices/{id}") {
+        val u = call.requireUser(s)
+        val d = s.knownDevices.remove(u.id, uuidParam("id")) ?: throw notFound("Computer not found")
+        call.audit(s, u, "device_removed", d.userAgent?.take(200))
         call.respond(HttpStatusCode.NoContent)
     }
     // A new authenticator app: the old one works until the new one's code is confirmed.
@@ -880,7 +957,7 @@ private fun Route.projectRoutes(s: Services) {
                 val declared = call.request.header(HttpHeaders.ContentLength)?.toLongOrNull()
                 if (declared != null && declared > ProjectIcons.MAX_BYTES) throw ProjectIcons.tooLarge()
                 // Enforced while streaming: never more than the limit is buffered.
-                readLimited(call.receiveUpload(), ProjectIcons.MAX_BYTES) ?: throw ProjectIcons.tooLarge()
+                call.receiveUploadBytes(ProjectIcons.MAX_BYTES) ?: throw ProjectIcons.tooLarge()
             },
         )
     }
@@ -952,7 +1029,7 @@ private fun Route.projectFileRoutes(s: Services) {
             ?: throw badRequest("offset must be the number of bytes the upload has received")
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         // Streamed straight to the part file through a fixed buffer; never the whole body in memory.
-        val body = call.receiveUpload().toInputStream()
+        val body = call.receiveUploadStream()
         call.respond(withContext(Dispatchers.IO) { body.use { pf.append(u, repo, id, offset, it) } })
     }
     post("/projects/{repo}/file-uploads/{id}/complete") {
@@ -1385,7 +1462,7 @@ private fun Route.sessionRoutes(s: Services) {
         if (declared != null && declared > cfg.attachmentMaxBytes) throw att.fileTooLarge()
         if (declared != null && declared + unsent.sumOf { it.size } > cfg.attachmentMaxMessageBytes) throw att.messageTooLarge()
         // Enforced while streaming: never more than the limit is buffered.
-        val bytes = readLimited(call.receiveUpload(), cfg.attachmentMaxBytes) ?: throw att.fileTooLarge()
+        val bytes = call.receiveUploadBytes(cfg.attachmentMaxBytes) ?: throw att.fileTooLarge()
         val meta = withContext(Dispatchers.IO) { att.upload(rec.id, u.id, call.request.queryParameters["name"], bytes) }
         call.respond(HttpStatusCode.Created, meta.toDto())
     }
@@ -1558,6 +1635,8 @@ private fun Route.adminRoutes(s: Services) {
         val target = s.users.byId(uuidParam("id")) ?: throw notFound("User not found")
         s.twoFactor.reset(admin, target, call.auditFrom(s))
         s.webSessions.endAll(target.id)
+        val computers = s.knownDevices.removeAll(target.id)
+        if (computers > 0) call.audit(s, target, "device_removed", "$computers: second factor reset by ${admin.username}")
         call.respond(s.users.byId(target.id)!!.toDto())
     }
     // Closing an account ends its sessions and stops its agents; its tokens stop working (docs/ARCHITECTURE.md §4 "Removed users").

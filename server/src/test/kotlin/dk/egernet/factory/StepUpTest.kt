@@ -78,7 +78,7 @@ class StepUpTest {
     @Test
     fun `every sensitive change asks for it`() = testApplication {
         application { agernModule(s) }
-        val c = createClient { }
+        val c = createClient { }.known(s)
         val p = "/api/projects/demo-app"
         val id = java.util.UUID.randomUUID()
         for ((method, path) in listOf(
@@ -97,7 +97,7 @@ class StepUpTest {
     @Test
     fun `an approval asks for it only when protected files change`() = testApplication {
         application { agernModule(s) }
-        val c = createClient { }
+        val c = createClient { }.known(s)
         val plain = waiting("Plain", "src/App.kt")
         assertEquals(null, c.call("POST", "/api/runs/${plain.id}/approve").code())
         assertEquals(RunStatus.MERGED, world.awaitRun(plain.id, RunStatus.TERMINAL).status)
@@ -115,7 +115,7 @@ class StepUpTest {
     @Test
     fun `a typed command that merges asks for it too, in any spelling`() = testApplication {
         application { agernModule(s) }
-        val c = createClient { }
+        val c = createClient { }.known(s)
         val chat = s.sessions.create("demo-app", "chat", "opus", "idle", alice.id, null)
         for (text in listOf("/factory approve 5", " /factory  approve 5", "/Factory Approve 5", "/factory release approve", "/factory retry 5 update")) {
             assertEquals("step_up_required", c.call("POST", "/api/sessions/${chat.id}/input", """{"text":"$text"}""").code(), text)

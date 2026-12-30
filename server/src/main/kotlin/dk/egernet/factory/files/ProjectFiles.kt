@@ -29,6 +29,7 @@ import io.ktor.http.HttpStatusCode
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileVisitResult
@@ -313,6 +314,11 @@ class ProjectFiles(
                             break
                         }
                     }
+                } catch (e: ApiException) {
+                    // Not the body its sender signed: nothing of it stays.
+                    out.flush()
+                    FileChannel.open(part, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { it.truncate(received) }
+                    throw e
                 } finally {
                     out.flush()
                     runCatching { store.touchUpload(id) }

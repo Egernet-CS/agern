@@ -22,6 +22,7 @@ class Accounts(
     private val users: UserStore,
     private val sessions: WebSessions,
     private val sessionStore: WebSessionStore,
+    private val devices: KnownDevices,
     private val tokens: McpTokenStore,
     private val audit: AuditLog,
     private val clock: Clock,
@@ -45,6 +46,9 @@ class Accounts(
     fun endExpiredSessions() {
         for (s in sessions.endExpired()) {
             audit.record(s.userId, users.byId(s.userId)?.username, "session_expired", null, s.remote, s.id)
+        }
+        for (d in devices.removeExpired()) {
+            audit.record(d.userId, users.byId(d.userId)?.username, "device_removed", "expired: ${d.userAgent?.take(200)}", d.remote)
         }
     }
 

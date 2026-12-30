@@ -50,8 +50,9 @@ object Tokens {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(b)
     }
 
-    fun sha256Hex(s: String): String =
-        MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+    fun sha256Hex(s: String): String = sha256Hex(s.toByteArray())
+
+    fun sha256Hex(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
 
     fun constantTimeEquals(a: String, b: String): Boolean =
         MessageDigest.isEqual(a.toByteArray(), b.toByteArray())

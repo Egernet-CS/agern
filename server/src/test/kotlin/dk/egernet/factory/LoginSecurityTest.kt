@@ -173,7 +173,7 @@ class WebSessionTest {
     private val s = world.services
     @AfterTest fun tearDown() = world.close()
 
-    private fun ApplicationTestBuilder.browser() = createClient { install(HttpCookies); install(WebSockets) }
+    private fun ApplicationTestBuilder.browser() = createClient { install(HttpCookies); install(WebSockets) }.known(s)
 
     private suspend fun HttpClient.enrol(body: String = ALICE): Pair<ByteArray, List<String>> {
         val key = Base32.decode(send("/api/auth/login", body).obj()["secret"]!!.jsonPrimitive.content)

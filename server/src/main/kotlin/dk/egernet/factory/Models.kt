@@ -27,6 +27,8 @@ fun unauthorized(msg: String = "Not logged in") = ApiException(HttpStatusCode.Un
 fun forbidden(msg: String) = ApiException(HttpStatusCode.Forbidden, "forbidden", msg)
 /** The caller must prove the second factor again (`POST /api/auth/step-up`), then may repeat the request. */
 fun stepUpRequired() = ApiException(HttpStatusCode.Forbidden, "step_up_required", "Confirm with your second factor first")
+/** The request carries no valid proof of a known computer (docs/ARCHITECTURE.md §4 "Known computers"). */
+fun unknownDevice() = ApiException(HttpStatusCode.Forbidden, "unknown_device", "Agern does not know this computer. Type the 6-digit code from your authenticator app.")
 fun notFound(msg: String) = ApiException(HttpStatusCode.NotFound, "not_found", msg)
 fun conflict(msg: String, code: String = "conflict") = ApiException(HttpStatusCode.Conflict, code, msg)
 fun locked(msg: String, until: java.time.Instant? = null) =
@@ -82,6 +84,17 @@ data class WebSessionDto(
     val id: String, val createdAt: String, val lastUsedAt: String, val expiresAt: String,
     val remote: String?, val userAgent: String?, val current: Boolean,
 )
+
+/** One of the caller's known computers (docs/ARCHITECTURE.md §4 "Known computers"). */
+@Serializable
+data class KnownDeviceDto(
+    val id: String, val createdAt: String, val lastUsedAt: String, val expiresAt: String,
+    val remote: String?, val userAgent: String?, val current: Boolean,
+)
+
+/** What a browser needs to sign its requests: its [session], the server's [time] (ms) and whether its key is [known]. */
+@Serializable
+data class DeviceStateDto(val session: String, val time: Long, val known: Boolean)
 
 /** One row of the audit log (docs/ARCHITECTURE.md §4 "Audit log"). [detail] may hold text from outside: show it as plain text. */
 @Serializable

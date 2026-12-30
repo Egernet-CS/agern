@@ -286,6 +286,47 @@ class WebSessionStore(private val db: Db) {
     fun userIds(): Set<UUID> = db.query("SELECT DISTINCT user_id FROM web_sessions") { it.uuid("user_id") }.toSet()
 }
 
+/** A browser the user proved with a code (docs/ARCHITECTURE.md §4 "Known computers"). */
+class KnownDevice(
+    val id: UUID, val userId: UUID, val keyId: String, val publicKey: ByteArray, val userAgent: String?, val remote: String?,
+    val createdAt: Instant, val provedAt: Instant, val lastUsedAt: Instant,
+)
+
+class KnownDeviceStore(private val db: Db) {
+    private fun map(rs: ResultSet) = KnownDevice(
+        rs.uuid("id"), rs.uuid("user_id"), rs.getString("key_id"), rs.getBytes("public_key"), rs.getString("user_agent"), rs.getString("remote"),
+        rs.instant("created_at"), rs.instant("proved_at"), rs.instant("last_used_at"),
+    )
+
+    /** Adds [d], or renews the row its user has for the key; true when it was added. */
+    fun put(d: KnownDevice): Boolean = db.query(
+        """INSERT INTO known_devices(id, user_id, key_id, public_key, user_agent, remote, created_at, proved_at, last_used_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (user_id, key_id) DO UPDATE SET user_agent = EXCLUDED.user_agent, remote = EXCLUDED.remote,
+             proved_at = EXCLUDED.proved_at, last_used_at = EXCLUDED.last_used_at
+           RETURNING id""",
+        d.id, d.userId, d.keyId, d.publicKey, d.userAgent, d.remote, d.createdAt, d.provedAt, d.lastUsedAt,
+    ) { it.uuid("id") }.single() == d.id
+
+    fun find(userId: UUID, keyId: String): KnownDevice? =
+        db.queryOne("SELECT * FROM known_devices WHERE user_id = ? AND key_id = ?", userId, keyId, map = ::map)
+
+    fun list(userId: UUID): List<KnownDevice> =
+        db.query("SELECT * FROM known_devices WHERE user_id = ? ORDER BY last_used_at DESC, id", userId, map = ::map)
+
+    fun touch(id: UUID, at: Instant, remote: String?) =
+        db.update("UPDATE known_devices SET last_used_at = ?, remote = COALESCE(?, remote) WHERE id = ? AND last_used_at < ?", at, remote, id, at)
+
+    fun delete(userId: UUID, id: UUID): KnownDevice? =
+        db.queryOne("DELETE FROM known_devices WHERE user_id = ? AND id = ? RETURNING *", userId, id, map = ::map)
+
+    fun deleteAllFor(userId: UUID, keepKey: String?): Int =
+        db.update("DELETE FROM known_devices WHERE user_id = ? AND (?::text IS NULL OR key_id <> ?)", userId, keepKey, keepKey)
+
+    fun deleteExpired(unusedSince: Instant, provedBefore: Instant): List<KnownDevice> =
+        db.query("DELETE FROM known_devices WHERE last_used_at <= ? OR proved_at <= ? RETURNING *", unusedSince, provedBefore, map = ::map)
+}
+
 // ---------------------------------------------------------------- agent sessions
 
 /** `context_repos` as stored: comma-separated repository names. */

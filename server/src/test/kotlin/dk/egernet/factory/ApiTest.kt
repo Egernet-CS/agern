@@ -65,7 +65,7 @@ class TwoFactorApiTest {
     @Test
     fun `enrol, login with code, recovery code, lockout, pending sessions see nothing`() = testApplication {
         application { agernModule(world.services) }
-        val c = browser()
+        val c = browser().known(world.services)
 
         // Password step -> pending session in 'enroll'.
         val step = json(c.postJson("/api/auth/login", """{"username":"alice","password":"pw-a"}""").bodyAsText()).jsonObject
@@ -114,7 +114,7 @@ class TwoFactorApiTest {
 
         // Lockout: 5 failures -> 423, and then even a correct code is refused. In a browser that never signed in the account
         // itself is locked; the owner's own browser has its own counter.
-        val other = browser()
+        val other = browser().known(world.services)
         other.postJson("/api/auth/login", """{"username":"alice","password":"pw-a"}""")
         repeat(4) { assertEquals(422, other.postJson("/api/auth/totp", """{"code":"000000"}""").status.value) }
         val lockedResp = other.postJson("/api/auth/totp", """{"code":"000000"}""")
@@ -135,7 +135,7 @@ class TwoFactorApiTest {
         c.postJson("/api/auth/logout")
 
         // Admin reset: alice must enrol again.
-        val admin = browser()
+        val admin = browser().known(world.services)
         world.services.users.upsertOnLogin("root", "Root", true)
         val rootStep = json(admin.postJson("/api/auth/login", """{"username":"root","password":"pw-r"}""").bodyAsText()).jsonObject
         val rootKey = Base32.decode(rootStep["secret"]!!.jsonPrimitive.content)

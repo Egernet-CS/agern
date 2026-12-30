@@ -120,6 +120,8 @@ class Services(
     private val webSessionStore = WebSessionStore(db)
     val webSessions = dk.egernet.factory.auth.WebSessions(cfg, webSessionStore, clock)
     val deviceCookies = dk.egernet.factory.auth.DeviceCookies(cfg.masterKey) { clock.instant() }
+    /** The browsers that may change something (docs/ARCHITECTURE.md §4 "Known computers"). */
+    val knownDevices = dk.egernet.factory.auth.KnownDevices(dk.egernet.factory.db.KnownDeviceStore(db), clock)
     val sessions = SessionStore(db)
     val events = EventStore(db)
     val runs = RunStore(db, clock) { redactor.redact(it) }
@@ -285,11 +287,13 @@ class Services(
         agentGit = agentGit,
     )
 
-    val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, mcpTokens, auditLog, clock) { accountEnded(it) }
+    val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, knownDevices, mcpTokens, auditLog, clock) { accountEnded(it) }
 
-    /** What ends with a closed account: its web sessions and every agent running in its name. */
+    /** What ends with a closed account: its web sessions, its known computers and every agent running in its name. */
     fun accountEnded(userId: java.util.UUID) {
         webSessions.endAll(userId)
+        val computers = knownDevices.removeAll(userId)
+        if (computers > 0) auditLog.record(userId, users.byId(userId)?.username, "device_removed", "$computers: account closed")
         agents.stopAllOf(userId)
         codexLogins?.cancel(userId)
     }

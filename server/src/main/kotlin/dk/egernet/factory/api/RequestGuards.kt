@@ -10,10 +10,11 @@ import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.request.header
 import io.ktor.server.request.httpMethod
+import io.ktor.server.routing.RoutingPipelineCall
 
 private val SAFE_METHODS = setOf(HttpMethod.Get, HttpMethod.Head, HttpMethod.Options)
 
-private fun ApplicationCall.changesState() = request.httpMethod !in SAFE_METHODS
+internal fun ApplicationCall.changesState() = request.httpMethod !in SAFE_METHODS
 
 private fun ApplicationCall.isWebSocketUpgrade() =
     request.headers.getAll(HttpHeaders.Upgrade).orEmpty().any { it.contains("websocket", ignoreCase = true) }
@@ -46,5 +47,26 @@ val CsrfGuard = createRouteScopedPlugin("AgernCsrfGuard") {
         if (call.changesState() && call.request.header("X-Factory-Request") != "1") {
             throw ApiException(HttpStatusCode.Forbidden, "csrf", "Missing X-Factory-Request header")
         }
+    }
+}
+
+/**
+ * The API routes that may change something without a proof of a known computer: signing in and out, making the computer
+ * known, and the host's upgrade service, which has no session. A new route is never exempt by itself.
+ */
+internal val UNPROVED_ROUTES = setOf(
+    "/api/auth/login", "/api/auth/totp", "/api/auth/totp/enroll", "/api/auth/logout", "/api/auth/device", "/api/internal/upgrade",
+)
+
+class DeviceGuardConfig { lateinit var requireKnownDevice: (ApplicationCall) -> Unit }
+
+/**
+ * For the `/api` route: every other state-changing request must prove it comes from a known computer
+ * (docs/ARCHITECTURE.md §4 "Known computers"). Goes by the route that was matched, not by how its path was spelled.
+ */
+val DeviceGuard = createRouteScopedPlugin("AgernDeviceGuard", ::DeviceGuardConfig) {
+    val requireKnownDevice = pluginConfig.requireKnownDevice
+    onCall { call ->
+        if (call.changesState() && (call as? RoutingPipelineCall)?.route?.parent.toString() !in UNPROVED_ROUTES) requireKnownDevice(call)
     }
 }
