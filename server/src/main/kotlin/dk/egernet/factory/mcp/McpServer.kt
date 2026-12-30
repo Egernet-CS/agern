@@ -109,7 +109,7 @@ class McpServer(
         Tool("factory_push_branch", "Have Agern push the branch checked out here to GitHub under the same name; use it instead of git push, which has " +
             "no access. Only when the person asks for it. Only commits are pushed, never by force, and only a new branch or one this tool " +
             "pushed before: never a base, release or run branch. When the branch changes protected files (workflows, agent " +
-            "instructions, .agern/) the person first confirms that commit in Agern's web UI.",
+            "instructions, .agern/) or brings workflows that are not the base branch's current ones, the person first confirms that commit in Agern's web UI.",
             schema(Triple("directory", "string", "Workspace projects: the member's directory"))),
         Tool("factory_open_pull", "Open a pull request on GitHub from the branch checked out here, which factory_push_branch pushed, into the project's " +
             "base branch. Only when the person asks for it. Answers with the open one if there is one.",

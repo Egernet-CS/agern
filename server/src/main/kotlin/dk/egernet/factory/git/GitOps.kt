@@ -100,8 +100,12 @@ data class RemoteIntegration(
  */
 data class MergeState(val merging: Boolean, val unmerged: List<String>, val dirty: Boolean, val containsTarget: Boolean, val head: String)
 
-/** [GitOps.pushPreview]: [remote] is the branch's tip on GitHub, null when it is not there. */
-data class PushPreview(val paths: List<String>, val remote: String?, val fastForward: Boolean, val commits: Int)
+/**
+ * [GitOps.pushPreview]: [paths] are what the branch changes since it left the base branch, [remote] its tip on GitHub, null
+ * when it is not there. [outdated]: workflow and action files of the commit that the branch did not change, but that are not
+ * the base branch's current ones; GitHub runs them as they are in the commit.
+ */
+data class PushPreview(val paths: List<String>, val remote: String?, val fastForward: Boolean, val commits: Int, val outdated: List<String>)
 
 /** A blob a branch adds ([GitOps.newBlobs]): its git object id, size in bytes and the first path it was seen under. */
 data class NewBlob(val sha: String, val size: Long, val path: String)
@@ -634,10 +638,13 @@ class CliGitOps(
         if (!b.fetchBranches(r, id.githubToken, baseBranch)) throw GitException("GitHub has no branch $baseBranch")
         val remote = if (b.fetchBranches(r, id.githubToken, branch)) b.sha(r, "refs/heads/$branch") else null
         b.take(r, worktree, sha)
-        val paths = git(r.path, home, null, "diff", "--name-only", "--no-renames", "-z", "refs/heads/$baseBranch...$sha", "--").split('\u0000').filter { it.isNotEmpty() }
+        fun diff(vararg args: String) = git(r.path, home, null, "diff", "--name-only", "--no-renames", "-z", *args).split('\u0000').filter { it.isNotEmpty() }
+        val paths = diff("refs/heads/$baseBranch...$sha", "--")
+        // Asked for again on every push, also when GitHub has them on the branch already. A file the commit lacks runs nothing.
+        val outdated = diff("--diff-filter=d", "refs/heads/$baseBranch", sha, "--", ".github/workflows", ".github/actions") - paths.toSet()
         val ff = remote == null || b.git(r, "merge-base", "--is-ancestor", remote, sha, timeoutSec = 120).first == 0
         val count = git(r.path, home, null, "rev-list", "--count", sha, "--not", remote ?: "refs/heads/$baseBranch").trim().toIntOrNull() ?: 0
-        return PushPreview(paths, remote, ff, count)
+        return PushPreview(paths, remote, ff, count, outdated)
     }
 
     /** A fresh repository at [copy] with the committed state of [worktree], checked out as it is there. */

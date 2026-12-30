@@ -4432,6 +4432,8 @@ touches secrets and repository settings.
   checks for, and any branch that is on GitHub already unless a chat of the same user made it (`chat_branches`, V55; all
   chats of a user in a project share one checkout). The project file guard (§6) applies. When the branch changes
   protected files (§6), compared with the base branch on GitHub, a person first confirms that commit (`push_branch`);
+  so too when its files in `.github/workflows` or `.github/actions` are not the base branch's current ones, as on a branch
+  from an old commit, because GitHub runs the pushed commit's versions (files the commit lacks do not count);
   another commit, branch or protected file by then makes the request `lapsed`.
 - `factory_open_pull { title, body, directory? }` (chats only) opens a pull request from such a branch into the base branch.
 

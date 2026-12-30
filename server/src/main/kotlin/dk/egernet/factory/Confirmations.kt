@@ -90,9 +90,9 @@ class Confirmations(
     }
 
     /** One path per line. A path may itself contain a newline, so hidden characters are written out here already. */
-    private fun protectedDetail(paths: List<String>?, count: Int): ConfirmationDetailDto? = paths?.takeIf { it.isNotEmpty() }?.let {
+    private fun protectedDetail(paths: List<String>?, count: Int, label: String = "Protected files"): ConfirmationDetailDto? = paths?.takeIf { it.isNotEmpty() }?.let {
         ConfirmationDetailDto(
-            "Protected files", (it.map(HiddenText::escape) + listOfNotNull((count - it.size).takeIf { n -> n > 0 }?.let { n -> "… and $n more, not listed" })).joinToString("\n"),
+            label, (it.map(HiddenText::escape) + listOfNotNull((count - it.size).takeIf { n -> n > 0 }?.let { n -> "… and $n more, not listed" })).joinToString("\n"),
             code = true,
         )
     }
@@ -222,11 +222,12 @@ class Confirmations(
         ))
     }
 
-    /** `factory_push_branch`: pushes the chat's branch; when that changes protected files, a person confirms the commit first. */
+    /** `factory_push_branch`: pushes the chat's branch; when that changes protected files or brings outdated workflows, a person confirms the commit first. */
     suspend fun requestPush(grant: McpGrant, owner: UserRecord, directory: String?): String {
         val git = agentGit ?: throw conflict("Pushing is not available")
         val p = git.preview(grant, owner, directory)
         if (p.protectedPaths.isEmpty()) return git.push(grant, owner, directory, p)
+        val changed = p.protectedPaths.size - p.outdated.size
         return ask(
             grant, owner, ConfirmationKind.PUSH_BRANCH, grant.repo,
             ConfirmationTarget(
@@ -236,11 +237,14 @@ class Confirmations(
                     ConfirmationDetailDto("Branch", HiddenText.escape(p.branch), code = true),
                     ConfirmationDetailDto("Commit", p.sha, code = true),
                     ConfirmationDetailDto("Compared with", p.base, code = true),
-                    protectedDetail(p.protectedPaths.take(ProtectedPaths.MAX_LISTED), p.protectedPaths.size),
+                    protectedDetail((p.protectedPaths - p.outdated.toSet()).take(ProtectedPaths.MAX_LISTED), changed),
+                    protectedDetail(p.outdated.take(ProtectedPaths.MAX_LISTED), p.outdated.size, "Not changed here, but different from ${p.base} now"),
                 ),
                 warnings = listOfNotNull(
-                    "It changes ${p.protectedPaths.size} protected file${if (p.protectedPaths.size == 1) "" else "s"}: they decide what runs automatically " +
+                    if (changed == 0) null else "It changes $changed protected file${if (changed == 1) "" else "s"}: they decide what runs automatically " +
                         "or what agents are told. A changed workflow can run on GitHub as soon as it is pushed.",
+                    if (p.outdated.isEmpty()) null else "The branch is not up to date with ${p.base}: ${p.outdated.size} workflow or action file${if (p.outdated.size == 1) "" else "s"} " +
+                        "it did not change differ${if (p.outdated.size == 1) "s" else ""} from the current version there. GitHub can run the branch's version as soon as it is pushed; merging ${p.base} into the branch first avoids that.",
                     hiddenPaths(p.protectedPaths),
                 ),
                 link = "/p/${grant.repo}", headSha = p.sha, base = p.base, branch = p.branch, directory = directory, protectedPaths = p.protectedPaths,

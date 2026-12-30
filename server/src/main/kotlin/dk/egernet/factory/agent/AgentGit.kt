@@ -48,8 +48,8 @@ class AgentGit(
     /** A session's checkout: [dir] holds [repo], whose work starts from [base]; [identity] acts there. */
     private class Tree(val dir: Path, val repo: String, val base: String, val identity: AgentIdentity, val home: Path)
 
-    /** What a push would do, checked: [protectedPaths] need a person's confirmation. */
-    class Push(val branch: String, val base: String, val repo: String, val sha: String, val protectedPaths: List<String>, val commits: Int)
+    /** What a push would do, checked: [protectedPaths] need a person's confirmation; the branch did not change the [outdated] ones ([PushPreview]). */
+    class Push(val branch: String, val base: String, val repo: String, val sha: String, val protectedPaths: List<String>, val commits: Int, val outdated: List<String>)
 
     private fun identity(owner: UserRecord) = AgentIdentity(
         owner.username, owner.displayName, owner.githubLogin, access.githubToken(owner), ClaudeCredential("none", ""),
@@ -143,7 +143,7 @@ class AgentGit(
                 for (repo in setOf(grant.repo, t.repo)) {
                     fileGuard(repo, t.dir, sha, workspaces.git.baseRef(t.base), t.home)?.let { throw conflict(it, "project_file_in_branch") }
                 }
-                Push(branch, t.base, t.repo, sha, p.paths.filter { ProtectedPaths.matches(it) }.distinct().sorted(), p.commits)
+                Push(branch, t.base, t.repo, sha, (p.paths + p.outdated).filter { ProtectedPaths.matches(it) }.distinct().sorted(), p.commits, p.outdated.sorted())
             }
         }
     }

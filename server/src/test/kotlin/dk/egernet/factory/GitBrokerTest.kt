@@ -125,6 +125,27 @@ class GitBrokerTest {
     }
 
     @Test
+    fun `a push preview tells outdated workflows from what the branch changed`() {
+        val wf = ".github/workflows"
+        val first = seed()
+        remote.commit("org/demo", mapOf("a.txt" to "1\n", "$wf/ci.yml" to "on: push\n", "$wf/own.yml" to "1\n", "$wf/drop.yml" to "1\n", "$wf/same.yml" to "1\n"))
+        clone()
+        val a = start()
+        runner.sh(a, "git rm -q $wf/drop.yml")
+        val sha = commit(a, "$wf/own.yml", "2\n")
+        fun preview() = git.pushPreview(alice, a, sha, "factory/one", "main", home)
+        assertEquals(emptyList(), preview().outdated)
+        remote.commit("org/demo", mapOf("a.txt" to "2\n", "$wf/ci.yml" to "on: workflow_dispatch\n", "$wf/own.yml" to "3\n", "$wf/drop.yml" to "3\n", "$wf/new.yml" to "1\n"))
+        val p = preview()
+        assertEquals(listOf("$wf/drop.yml", "$wf/own.yml"), p.paths)
+        assertEquals(listOf("$wf/ci.yml"), p.outdated)
+        // Deleted on main since, but still in the commit: it runs.
+        val gone = remote.git("org/demo", "commit-tree", "$first^{tree}", "-p", "main", "-m", "Remove the workflows")
+        remote.git("org/demo", "update-ref", "refs/heads/main", gone)
+        assertEquals(listOf("$wf/ci.yml", "$wf/same.yml"), preview().outdated)
+    }
+
+    @Test
     fun `a bundle that is too large, damaged or something else is refused and leaves nothing`() {
         seed(); runner.close(); runner = LocalRunner(pushMaxBytes = 100_000); git = ops(); clone()
         val a = start()

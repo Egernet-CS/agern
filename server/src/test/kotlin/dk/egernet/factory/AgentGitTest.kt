@@ -159,6 +159,55 @@ class AgentGitTest {
         assertNull(tip("quiet"))
     }
 
+    /** main gets a stricter workflow, a new one and an ordinary file; answers the commit before that. */
+    private fun tightened(): String {
+        val old = remote.commit("test-org/demo-app", mapOf(".github/workflows/ci.yml" to "on: push\n", ".github/workflows/gone.yml" to "on: push\n", ".github/actions/a/action.yml" to "name: a\n"))
+        remote.commit("test-org/demo-app", mapOf(".github/workflows/ci.yml" to "on: workflow_dispatch\n", ".github/workflows/new.yml" to "on: push\n", "README.md" to "# new\n"))
+        ok("factory_fetch")
+        return old
+    }
+
+    @Test
+    fun `an outdated workflow from an old commit of main waits for a person, on every push`() {
+        val old = tightened()
+        sh("git switch -qc late $old")
+        val a = commit("a.txt")
+        assertContains(ok("factory_push_branch"), "Not done yet")
+        assertNull(tip("late"))
+        val c = waiting().single()
+        // Neither the unchanged files nor the workflow the branch lacks are listed.
+        assertEquals(".github/workflows/ci.yml", c.details.single { it.label == "Not changed here, but different from main now" }.value)
+        assertTrue(c.details.none { it.label == "Protected files" })
+        assertContains(c.warnings.single(), "not up to date with main")
+        assertEquals(ConfirmationStatus.DONE, confirm().status)
+        assertEquals(a, tip("late"))
+        // GitHub has that version on the branch now; the next push asks again, and tells it from what the branch changes.
+        commit(".github/workflows/own.yml", "on: push")
+        assertContains(ok("factory_push_branch"), "Not done yet")
+        assertEquals(".github/workflows/own.yml", waiting().single().details.single { it.label == "Protected files" }.value)
+        assertEquals(2, waiting().single().warnings.size)
+        // Another file becomes outdated while the person is asked: that is not what was confirmed.
+        remote.commit("test-org/demo-app", mapOf(".github/actions/a/action.yml" to "name: b\n"))
+        assertEquals(ConfirmationStatus.LAPSED, confirm().status)
+        assertEquals(a, tip("late"))
+    }
+
+    @Test
+    fun `a branch with main's current workflows is pushed at once, also when it is behind on other files`() {
+        tightened()
+        sh("git switch -qc fresh origin/main")
+        val a = commit("a.txt")
+        assertContains(ok("factory_push_branch"), a)
+        remote.commit("test-org/demo-app", mapOf("README.md" to "# newer\n", "b.txt" to "b\n"))
+        val b = commit("c.txt")
+        assertContains(ok("factory_push_branch"), b)
+        sh("git switch -qc behind $a")
+        val c = commit("d.txt")
+        assertContains(ok("factory_push_branch"), c)
+        assertEquals(listOf(b, c), listOf(tip("fresh"), tip("behind")))
+        assertTrue(waiting().isEmpty())
+    }
+
     @Test
     fun `an agent's git names nothing that the server's git would follow`() {
         sh("git switch -qc evil")
