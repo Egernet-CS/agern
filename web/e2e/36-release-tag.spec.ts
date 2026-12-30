@@ -163,8 +163,10 @@ test('a tag on another commit is not moved; try again after it was removed tags 
   await bob.context.close();
 
   const again = problem.getByRole('button', { name: 'Try again' });
-  // Still there: it stays a conflict.
+  // Still there: it stays a conflict. Answered before the tag is removed, or this attempt would already succeed.
+  const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/tag'));
   await again.click();
+  await answered;
   await expect(problem).toContainText('already exists on another commit');
   // Removed on GitHub: tagged now.
   rmSync(mainFile(), { force: true });

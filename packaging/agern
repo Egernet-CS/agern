@@ -2129,6 +2129,9 @@ doctor_runner() {
         "$RUNNER_USER 700" | "$RUNNER_USER 711") ok "$RUNNER_HOME is $RUNNER_USER's alone" ;;
         *) bad "$RUNNER_HOME must belong to $RUNNER_USER with mode 700 or 711" ;;
     esac
+    if [ -d "$RUNNER_HOME" ] && [ "$(stat -c %d "$RUNNER_HOME")" = "$(stat -c %d "$RUNNER_HOME/..")" ]; then
+        meh "$RUNNER_HOME is on the same file system as the rest: what agents write there can fill the disk of the server and the database. A separate one is recommended (docs/INSTALL-LINUX.md, section 5)"
+    else ok "$RUNNER_HOME is a file system of its own"; fi
     if [ "$AGERN_SERVICE" != systemd ]; then bad "systemd is not running: agents cannot start"; return 0; fi
     systemctl is-active --quiet "$RUNNER_SOCKET_UNIT" && ok "$RUNNER_SOCKET_UNIT listens" || bad "$RUNNER_SOCKET_UNIT is not active (sudo systemctl enable --now $RUNNER_SOCKET_UNIT)"
     if ! is_root; then meh "run 'sudo agern doctor' to check the runner itself"; return 0; fi
@@ -2159,9 +2162,6 @@ doctor_runner() {
     elif [ "$avail" -lt 2097152 ]; then bad "only $((avail / 1024)) MB free for work trees and images: agents do not start"
     elif [ "$avail" -lt 20971520 ]; then meh "$((avail / 1048576)) GB free for work trees and images"
     else ok "$((avail / 1048576)) GB free for work trees and images"; fi
-    if [ -d "$RUNNER_HOME" ] && [ "$(stat -c %d "$RUNNER_HOME")" = "$(stat -c %d "$RUNNER_HOME/..")" ]; then
-        meh "$RUNNER_HOME is on the same file system as the rest: what agents write there can fill the disk of the server and the database. A separate one is recommended (docs/INSTALL-LINUX.md, section 5)"
-    else ok "$RUNNER_HOME is a file system of its own"; fi
     if [ "${FACTORY_SANDBOX:-off}" = podman ]; then ok "sandboxes on"; else ok "sandboxes off ('sudo agern sandbox enable' turns them on)"; fi
 }
 
