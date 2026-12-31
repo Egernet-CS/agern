@@ -4488,7 +4488,8 @@ holds for chat agents and personal tokens. `/factory` commands typed by the pers
   page). Confirming reads the difference again; another one, also because the base branch moved, makes the request `lapsed`.
   Only the request's owner can read it, only while it waits; it is not in the list, the audit log or the server log, and
   like a run's it is not redacted, because it must be what is pushed. The commit is not kept in the server's repository while
-  the request waits: confirming takes it again. The other requests with protected files only list them.
+  the request waits: confirming takes it again. The requests to merge a run or
+  a release list their protected files and link to GitHub's comparison of exactly that commit with the base branch.
 - **Once.** `pending` becomes `running` in one conditional update, then `done`, `failed` or `lapsed`. A request expires
   after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
   `too_many_confirmations`).
@@ -5723,7 +5724,7 @@ Web session only; any `Authorization` header is refused (401). Only the user's o
 | `POST /api/confirmations/{id}/confirm` | → `Confirmation` | does it, once: 409 `confirmation_decided`, `confirmation_expired`, `confirmation_not_shown`; a deploy answers while `running` |
 | `POST /api/confirmations/{id}/decline` | → `Confirmation` | 409 `confirmation_decided` |
 
-`Confirmation`: `{ id, kind, repo, title, details: [{ label, value, code }], warnings, source: "chat" | "token",
+`Confirmation`: `{ id, kind, repo, title, details: [{ label, value, code, url }], warnings, source: "chat" | "token",
 sessionId, tokenName, status, result, createdAt, expiresAt, decidedAt, link, diffKey, showable }`, `status` one of
 `pending`, `running`, `done`, `failed`, `declined`, `expired`, `lapsed`. `diffKey` names the difference to read first (null:
 none); `showable` is false when a part of it cannot be shown. `ConfirmationFile`: `{ path, change: "changed" | "deleted" |

@@ -242,8 +242,8 @@ export type Confirmation = {
   kind: string;
   repo: string;
   title: string;
-  /** Exactly what is confirmed. Untrusted text; `code`: shown verbatim. */
-  details: { label: string; value: string; code?: boolean }[];
+  /** Exactly what is confirmed. Untrusted text; `code`: shown verbatim; `url`: a page on GitHub about it. */
+  details: { label: string; value: string; code?: boolean; url?: string | null }[];
   warnings?: string[];
   source: 'chat' | 'token';
   sessionId?: string | null;

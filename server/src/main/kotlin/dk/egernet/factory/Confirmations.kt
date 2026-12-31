@@ -75,6 +75,7 @@ class Confirmations(
                     ConfirmationDetailDto("Into", p.target.base, code = true),
                     issue?.let { ConfirmationDetailDto("Issue", it) },
                     protectedDetail(p.target.protectedPaths, p.target.protectedCount),
+                    if (p.target.protectedCount == 0 && p.target.protectedError == null) null else compareDetail(run.prUrl, p.target.base, p.target.headSha),
                     run.error?.let { ConfirmationDetailDto("Why it waits", HiddenText.cut(it, 2000), code = true) },
                 ),
                 warnings = listOfNotNull(
@@ -98,6 +99,13 @@ class Confirmations(
         )
     }
 
+    /** Where to read what [sha] changes, on GitHub: the comparison the protected files were listed from. Null without a pull request's address. */
+    private fun compareDetail(prUrl: String?, base: String, sha: String): ConfirmationDetailDto? {
+        val repo = Orchestrator.safeUrl(prUrl)?.substringBefore("/pull/", "")?.ifEmpty { null } ?: return null
+        val branch = base.split('/').joinToString("/") { java.net.URLEncoder.encode(it, Charsets.UTF_8).replace("+", "%20") }
+        return ConfirmationDetailDto("Read the changes", "${HiddenText.escape(base)}...${sha.take(12)} on GitHub", url = "$repo/compare/$branch...$sha")
+    }
+
     private fun hiddenPaths(paths: List<String>?): String? =
         if (paths.orEmpty().any { HiddenText.find(it) != null }) "The names of protected files contain characters that are normally invisible; they are written out as ⟨U+…⟩." else null
 
@@ -117,7 +125,9 @@ class Confirmations(
                     )
                 } + listOfNotNull(
                     dto.headReview?.let { protectedDetail(it.protectedPaths, it.protectedCount) },
-                ),
+                ) + if (dto.headReview?.let { it.protectedCount > 0 || it.error != null } != true) emptyList() else r.gateSlots.orEmpty().mapNotNull { s ->
+                    compareDetail(if (s.member) r.repos.firstOrNull { it.repo == s.repo }?.prUrl else r.prUrl, s.target.orEmpty(), s.sha.orEmpty())
+                },
                 warnings = listOfNotNull(
                     dto.headReview?.error,
                     dto.headReview?.foreignCommits?.takeIf { it > 0 }?.let { "$it commit${if (it == 1) "" else "s"} on the release branch did not come from Agern's runs." },

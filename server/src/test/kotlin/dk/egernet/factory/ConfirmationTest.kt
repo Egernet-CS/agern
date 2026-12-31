@@ -257,6 +257,9 @@ class ConfirmationTest {
         val c = only()
         assertEquals(".agern/⟨U+202E⟩ab\n.claude/a⟨U+000A⟩README.md", c.details.single { it.label == "Protected files" }.value)
         assertTrue(c.warnings.any { "normally invisible" in it }, c.warnings.toString())
+        // The change itself is read on GitHub, for exactly the commit that is merged.
+        val sha = c.details.single { it.label == "Commit" }.value
+        assertEquals(run.prUrl!!.substringBefore("/pull/") + "/compare/main...$sha", c.details.single { it.label == "Read the changes" }.url)
     }
 
     @Test

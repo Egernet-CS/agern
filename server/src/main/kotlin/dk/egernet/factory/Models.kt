@@ -1984,8 +1984,8 @@ object ConfirmationStatus {
     const val LAPSED = "lapsed"
 }
 
-/** One line of what a confirmation covers; [code]: shown verbatim in full (e.g. a command). Untrusted text. */
-@Serializable data class ConfirmationDetailDto(val label: String, val value: String, val code: Boolean = false)
+/** One line of what a confirmation covers; [code]: shown verbatim in full (e.g. a command). Untrusted text. [url]: a page on GitHub about it. */
+@Serializable data class ConfirmationDetailDto(val label: String, val value: String, val code: Boolean = false, val url: String? = null)
 
 /**
  * Something a chat agent or a personal MCP token asked for that its owner confirms or declines in the web UI. [details] is

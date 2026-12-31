@@ -97,7 +97,15 @@ function Request({ c, onDecided }: { c: Confirmation; onDecided: () => void }) {
         {c.details.map((d, i) => (
           <div key={i}>
             <dt>{d.label}</dt>
-            <dd>{d.code ? <VisibleCode text={d.value} /> : <VisibleText text={d.value} />}</dd>
+            <dd>
+              {d.code ? (
+                <VisibleCode text={d.value} />
+              ) : d.url?.startsWith('https://') ? (
+                <a href={d.url} target="_blank" rel="noreferrer"><VisibleText text={d.value} /></a>
+              ) : (
+                <VisibleText text={d.value} />
+              )}
+            </dd>
           </div>
         ))}
       </dl>
