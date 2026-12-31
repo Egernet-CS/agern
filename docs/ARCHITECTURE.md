@@ -220,7 +220,7 @@ must also be signed by a key only the browser on a known computer has (`auth/Kno
   query as sent, the body's hash, the time, the nonce and the id of the session. The time is the server's, which the browser
   learns from `GET /api/auth/device`. A proof is accepted once: a read (`GET`) within a minute, anything else within five (a
   proxy may hold an upload back that long), and never from before the server's start: used nonces are in memory. The body is hashed while it is read; an upload that
-  turns out to be another one is thrown away. Checking one costs a fraction of a millisecond and one indexed query; use is
+  turns out to be another one is thrown away. Checking one costs about a millisecond and one indexed query; use is
   written at most once a minute.
 - *Never in an address*, where proxies would log it and the browser keep it. What cannot send a header of ours: a WebSocket
   offers the protocols `agern` and the proof (`Sec-WebSocket-Protocol`; the server accepts `agern`); images, screenshots,
