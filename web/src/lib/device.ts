@@ -103,12 +103,13 @@ function currentSession(): Promise<Session> {
 export async function prove(method: string, path: string, body?: string | Blob): Promise<string> {
   const s = await currentSession();
   const k = await deviceKey();
-  // As the browser sends it.
+  // As the browser sends it: `search` would leave out the "?" of an empty query.
   const url = new URL(path, globalThis.location?.href ?? 'http://localhost');
+  const target = url.href.slice(url.origin.length).split('#')[0];
   const hash = await sha256Hex(typeof body === 'string' ? encoder.encode(body) : body ? await body.arrayBuffer() : new Uint8Array());
   const time = String(Date.now() + s.ahead);
   const nonce = base64url(crypto.getRandomValues(new Uint8Array(16)));
-  const signed = ['agern-request-v1', method, url.pathname + url.search, hash, time, nonce, s.id].join('\n');
+  const signed = ['agern-request-v1', method, target, hash, time, nonce, s.id].join('\n');
   const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, k.privateKey, encoder.encode(signed));
   return [k.id, time, nonce, hash, base64url(signature)].join('.');
 }

@@ -184,7 +184,7 @@ test('images and downloads work for a known computer, and no address carries a p
   await page.getByRole('button', { name: 'Send (Enter)' }).click();
   const img = log(page).locator('.t-att-img img');
   await expect(img).toHaveAttribute('src', /^blob:/);
-  expect(await img.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(1);
+  await expect.poll(() => img.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(1);
   const [small] = await Promise.all([page.waitForEvent('download'), log(page).locator('.t-att-file').click()]);
   expect(small.suggestedFilename()).toBe('note.txt');
 

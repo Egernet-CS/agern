@@ -59,6 +59,14 @@ test('a read is signed too; signing in needs no proof', async () => {
   assert.equal(asked.length, 0);
 });
 
+test('the address is signed exactly as it is sent, also with an empty query', async () => {
+  server({});
+  for (const path of ['/api/admin/audit?', '/api/x?q=a+b%2F&r=æ']) {
+    const proof = await proven('GET', path, undefined, async (h) => h['X-Agern-Proof']);
+    await verified(proof, 'GET', path.replace('æ', '%C3%A6'), '', 's-1');
+  }
+});
+
 test('a refused proof is made once more with the session of now', async () => {
   server({ session: 'old' }, { session: 'new' });
   await proven('POST', '/api/x', '', async () => null);

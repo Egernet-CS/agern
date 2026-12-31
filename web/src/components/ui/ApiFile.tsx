@@ -55,7 +55,9 @@ export function ApiImage({ src, loading, onMissing, ...rest }: ImgHTMLAttributes
   const [near, setNear] = useState(loading !== 'lazy');
   useEffect(() => {
     if (near || !img.current) return;
-    const o = new IntersectionObserver((seen) => seen.some((s) => s.isIntersecting) && setNear(true), { rootMargin: '800px' });
+    // scrollMargin: also inside a box that scrolls, such as the chat. As far as browsers go for lazy images.
+    const margin: IntersectionObserverInit & { scrollMargin: string } = { rootMargin: '2500px', scrollMargin: '2500px' };
+    const o = new IntersectionObserver((seen) => seen.some((s) => s.isIntersecting) && setNear(true), margin);
     o.observe(img.current);
     return () => o.disconnect();
   }, [near]);

@@ -63,6 +63,8 @@ test('admin sees a locked account and resets its 2FA; the user enrols again', as
   const bob = await bobCtx.newPage();
   await login(bob, 'bob');
   await expect(bob.getByRole('link', { name: 'Admin' })).toHaveCount(0);
-  expect((await bob.request.get(`${BASE()}/api/admin/users`)).status()).toBe(403);
+  const refused = await bob.request.get(`${BASE()}/api/admin/users`);
+  expect(refused.status()).toBe(403);
+  expect((await refused.json()).error.code).not.toBe('unknown_device');
   await bobCtx.close();
 });
