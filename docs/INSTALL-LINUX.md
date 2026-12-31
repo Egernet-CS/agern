@@ -325,6 +325,7 @@ server {
 
 A request must reach Agern within five minutes of being sent (docs/ARCHITECTURE.md §4 "Known computers"). nginx keeps
 uploads back until they are complete; for large files over slow lines add `proxy_request_buffering off;`.
+Live updates need the header `Sec-WebSocket-Protocol` in both directions; nginx passes it on by itself.
 
 `X-Forwarded-For` is also what login limits count by, and what keeps the host-local endpoint
 `/api/internal/activity` from answering through the proxy.
