@@ -1,16 +1,17 @@
 import { ApiError, type Api, type Channel, type ChannelHandlers } from './api';
 import { recentlyActive } from '../lib/activity';
-import { deviceKeyId, proven, publicKey } from '../lib/device';
+import { deviceKeyId, forgetDeviceSession, prove, proven, publicKey } from '../lib/device';
+import { untilKnown } from '../lib/stepUp';
 import type { FactoryEvent, FeedFrame } from './types';
 
-/** Real backend client. Cookie auth; every mutating request carries the CSRF header and a proof of this computer. */
+/** Real backend client. Cookie auth; every request carries a proof of this computer, a mutating one the CSRF header too. */
 
 function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const text = body === undefined ? undefined : JSON.stringify(body);
   return proven(method, path, text, (proof) => send<T>(method, path, text, proof));
 }
 
-async function send<T>(method: string, path: string, body: string | undefined, proof: Record<string, string>): Promise<T> {
+async function send<T>(method: string, path: string, body: string | undefined, proof: Record<string, string>, as: 'json' | 'blob' = 'json'): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json', ...proof };
   if (method !== 'GET') headers['X-Factory-Request'] = '1';
   // Polling of a page nobody uses must not keep the session alive.
@@ -28,6 +29,7 @@ async function send<T>(method: string, path: string, body: string | undefined, p
     throw new ApiError(0, 'network', 'The factory server could not be reached.');
   }
   if (res.status === 204 || res.status === 202) return undefined as T;
+  if (as === 'blob' && res.ok) return (await res.blob()) as T;
   const text = await res.text();
   let data: unknown = undefined;
   if (text) {
@@ -94,26 +96,52 @@ function wsUrl(path: string): string {
   return `${proto}//${location.host}${path}`;
 }
 
+/** Opens a socket. No header of ours goes with it, so the proof is offered as its second protocol; never in the address. */
 function openSocket<T>(path: string, handlers: ChannelHandlers<T>): Channel {
+  let ws: WebSocket | null = null;
   let closedByUs = false;
-  const ws = new WebSocket(wsUrl(path));
-  ws.onopen = () => handlers.onOpen?.();
-  ws.onmessage = (m) => {
-    try {
-      handlers.onFrame(JSON.parse(typeof m.data === 'string' ? m.data : '') as T);
-    } catch {
-      // ignore malformed frames
-    }
+  const open = async () => {
+    const proof = await untilKnown(() => prove('GET', path));
+    if (closedByUs) return;
+    ws = new WebSocket(wsUrl(path), ['agern', proof]);
+    ws.onopen = () => handlers.onOpen?.();
+    ws.onmessage = (m) => {
+      try {
+        handlers.onFrame(JSON.parse(typeof m.data === 'string' ? m.data : '') as T);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    ws.onclose = (e) => {
+      // A browser does not say why: the next attempt asks the server which session this is and whether it knows us.
+      forgetDeviceSession();
+      if (!closedByUs) handlers.onClose?.({ code: e.code, reason: e.reason });
+    };
   };
-  ws.onclose = (e) => {
-    if (!closedByUs) handlers.onClose?.({ code: e.code, reason: e.reason });
-  };
+  open().catch((e: unknown) => {
+    if (!closedByUs) handlers.onClose?.({ code: e instanceof ApiError && e.status === 401 ? 4401 : 1006, reason: (e as Error).message });
+  });
   return {
     close() {
       closedByUs = true;
-      ws.close();
+      ws?.close();
     },
   };
+}
+
+/** A download the browser saves itself, as it arrives. The answer is an attachment, so the page stays. */
+function submitForm(path: string, proof: string) {
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = path;
+  const field = document.createElement('input');
+  field.type = 'hidden';
+  field.name = 'proof';
+  field.value = proof;
+  form.append(field);
+  document.body.append(form);
+  form.submit();
+  form.remove();
 }
 
 export const httpApi: Api = {
@@ -240,6 +268,11 @@ export const httpApi: Api = {
   cancelProjectFileUpload: (repo, id) => del(`/api/projects/${enc(repo)}/file-uploads/${enc(id)}`),
   updateProjectFile: (repo, id, body) => put(`/api/projects/${enc(repo)}/files/${enc(id)}`, body),
   deleteProjectFile: (repo, id) => del(`/api/projects/${enc(repo)}/files/${enc(id)}`),
+  file: (url) => proven('GET', url, undefined, (proof) => send<Blob>('GET', url, undefined, proof, 'blob')),
+  downloadProjectFile: (repo, id) => {
+    const path = `/api/projects/${enc(repo)}/files/${enc(id)}/content`;
+    return proven('POST', path, undefined, async (proof) => submitForm(path, proof['X-Agern-Proof']));
+  },
   projectFileUrl: (repo, id) => `/api/projects/${enc(repo)}/files/${enc(id)}/content`,
   setProjectFileManagers: (repo, usernames) => put(`/api/projects/${enc(repo)}/file-managers`, { usernames }),
   adminProjectFiles: () => get('/api/admin/project-files'),

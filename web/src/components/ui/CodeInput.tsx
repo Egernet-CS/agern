@@ -68,7 +68,9 @@ export function CodeInput({ value, onChange, onComplete, disabled, autoFocus = t
           }}
           value={d}
           inputMode="numeric"
+          name={i === 0 ? 'one-time-code' : undefined}
           autoComplete={i === 0 ? 'one-time-code' : 'off'}
+          data-autofocus={(i === 0 && autoFocus) || undefined}
           pattern="[0-9]*"
           maxLength={6}
           aria-label={`Digit ${i + 1} of 6`}

@@ -5,6 +5,7 @@ import { useState, type ReactNode } from 'react';
 import { api, type Run, type Screenshot, type Stage } from '../../api';
 import { bytes } from '../../lib/format';
 import { roundName } from '../pipeline/model';
+import { ApiImage, ApiImageLink } from '../ui/ApiFile';
 import { Dialog } from '../ui/ui';
 import { otherShots, pairsOf, shotCount, shotLabel, stagePairs, stageUnpaired, type ShotPair } from './model';
 
@@ -16,12 +17,12 @@ function ShotLightbox({ runId, opened, onClose }: { runId: string; opened: Opene
     <Dialog open={opened !== null} onClose={onClose} title="Screenshot" wide>
       {opened && (
         <div className="att-lightbox shot-lightbox">
-          <img src={api.screenshotUrl(runId, opened.shot.id)} alt={opened.label ? `${opened.label}: ${opened.shot.caption}` : opened.shot.caption} />
+          <ApiImage src={api.screenshotUrl(runId, opened.shot.id)} alt={opened.label ? `${opened.label}: ${opened.shot.caption}` : opened.shot.caption} />
           {opened.label && <p className="shot-side-label">{opened.label}</p>}
           <p className="shot-caption">{opened.shot.caption}</p>
           <p className="muted small">
             {opened.shot.mediaType} · {bytes(opened.shot.size)} · {opened.shot.width}×{opened.shot.height} ·{' '}
-            <a href={api.screenshotUrl(runId, opened.shot.id)} target="_blank" rel="noreferrer">Open full size ↗</a>
+            <ApiImageLink href={api.screenshotUrl(runId, opened.shot.id)}>Open full size ↗</ApiImageLink>
           </p>
         </div>
       )}
@@ -37,7 +38,7 @@ function ShotGrid({ runId, shots, onOpen }: { runId: string; shots: Screenshot[]
         <li key={s.id}>
           <figure className="shot">
             <button type="button" className="shot-thumb" onClick={() => onOpen({ shot: s, label: null })} aria-label={`Open screenshot: ${s.caption}`}>
-              <img src={api.screenshotUrl(runId, s.id)} alt={s.caption} loading="lazy" width={s.width} height={s.height} />
+              <ApiImage src={api.screenshotUrl(runId, s.id)} alt={s.caption} loading="lazy" width={s.width} height={s.height} />
             </button>
             <figcaption>{s.caption}</figcaption>
           </figure>
@@ -58,7 +59,7 @@ function PairSide({ runId, side, shot, caption, onOpen }: {
       <p className="pair-label">{label}</p>
       {shot ? (
         <button type="button" className="pair-img" onClick={() => onOpen({ shot, label })} aria-label={`Open screenshot: ${name} — ${shot.caption}`}>
-          <img src={api.screenshotUrl(runId, shot.id)} alt={`${name}: ${shot.caption}`} loading="lazy" width={shot.width} height={shot.height} />
+          <ApiImage src={api.screenshotUrl(runId, shot.id)} alt={`${name}: ${shot.caption}`} loading="lazy" width={shot.width} height={shot.height} />
         </button>
       ) : (
         <p className="pair-missing muted">Not captured</p>

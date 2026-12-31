@@ -86,10 +86,10 @@ test('opens at the bottom while the images are still loading, and stays there wh
   const box = (await img.boundingBox())!;
   expect(box.width).toBeCloseTo(213, 0);
   expect(box.height).toBeCloseTo(160, 0);
-  expect(await img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(0);
+  await expect(img).toHaveAttribute('aria-busy', 'true');
 
   release();
-  await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+  await expect.poll(() => img.evaluate((el: HTMLImageElement) => !el.hasAttribute('aria-busy') && el.complete && el.naturalWidth > 0)).toBe(true);
   await expect.poll(() => distance(page)).toBeLessThanOrEqual(1);
   await expect(jump(page)).toHaveCount(0);
   expect(await img.boundingBox()).toEqual(box);
@@ -138,7 +138,7 @@ test('a wheel scroll up is respected while content keeps loading; jump to latest
 
   release();
   await growContent(page);
-  await expect.poll(() => thumbs(page).last().evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+  await expect.poll(() => thumbs(page).last().evaluate((el: HTMLImageElement) => !el.hasAttribute('aria-busy') && el.complete && el.naturalWidth > 0)).toBe(true);
   await page.waitForTimeout(300);
   expect(Math.abs((await scroller(page).evaluate((el) => el.scrollTop)) - top)).toBeLessThanOrEqual(1);
   await expect(jump(page)).toBeVisible();
@@ -178,7 +178,7 @@ test('phone: opens at the bottom and stays there when the keyboard shrinks the v
   expect(box.width).toBeCloseTo(160, 0);
   expect(box.height).toBeCloseTo(120, 0);
   release();
-  await expect.poll(() => thumbs(page).last().evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+  await expect.poll(() => thumbs(page).last().evaluate((el: HTMLImageElement) => !el.hasAttribute('aria-busy') && el.complete && el.naturalWidth > 0)).toBe(true);
 
   await page.setViewportSize({ width: 390, height: 500 });
   await expect.poll(() => distance(page)).toBeLessThanOrEqual(1);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../api/api.ts';
-import { guarded, onSignedOut, onStepUp } from './stepUp.ts';
+import { guarded, isUnknown, onSignedOut, onStepUp, putAside, untilKnown } from './stepUp.ts';
 
 const needed = () => Promise.reject(new ApiError(403, 'step_up_required', 'Confirm with your second factor first'));
 
@@ -43,6 +43,40 @@ test('an unknown computer asks for its code and the request is repeated', async 
   known = false;
   onStepUp(() => Promise.resolve(false));
   await assert.rejects(api.sendInput('typed text'), /Not done: Agern does not know this computer/);
+});
+
+const unknownRead = () => Promise.reject(Object.assign(new ApiError(403, 'unknown_device', 'x'), { read: true }));
+
+test('on an unknown computer reads wait for one dialog, also after it was put aside; changes do not', async () => {
+  let known = false;
+  let asked = 0;
+  let calls = 0;
+  let answer = (_: boolean) => {};
+  onStepUp(() => (asked++, new Promise<boolean>((r) => (answer = r))));
+  const changed: string[] = [];
+  const api = guarded({
+    runs: (n: number) => (calls++, known ? Promise.resolve(n) : unknownRead()),
+    start: (what: string) => (known ? Promise.resolve(changed.push(what)) : Promise.reject(new ApiError(403, 'unknown_device', 'x'))),
+  });
+  const first = api.runs(1);
+  const start = api.start('a');
+  await new Promise((r) => setTimeout(r));
+  assert.ok(isUnknown());
+  putAside();
+  await assert.rejects(start, /Not done/);
+  await assert.rejects(api.start('b'), /Not done/);
+  // A page that polls: the same question waits once, and asks neither the server nor the user again.
+  const polls = Array.from({ length: 50 }, () => api.runs(1));
+  const other = api.runs(2);
+  const socket = untilKnown(() => (known ? Promise.resolve('open') : unknownRead()));
+  await new Promise((r) => setTimeout(r));
+  assert.deepEqual([asked, calls], [1, 2]);
+  known = true;
+  answer(true);
+  assert.deepEqual(await Promise.all([first, ...polls, other, socket]), [1, ...polls.map(() => 1), 2, 'open']);
+  assert.equal(calls, 4);
+  assert.deepEqual(changed, [], 'what was put aside is not done later');
+  assert.ok(!isUnknown());
 });
 
 test('other errors pass, and a 401 reports the ended session except while signing in', async () => {

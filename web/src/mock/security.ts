@@ -46,7 +46,7 @@ export function signedIn(username: string) {
   steppedUpAt = Date.now();
   audit(username, 'login');
 }
-/** The mock checks this where work starts or a message is sent; the server does for every change. */
+/** Whatever needs somebody signed in needs this too, reads included. */
 export function needKnownDevice() {
   if (!devices.some((d) => d.current)) throw new MockError(403, 'unknown_device', 'Agern does not know this computer. Type the 6-digit code from your authenticator app.');
 }

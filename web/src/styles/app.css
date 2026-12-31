@@ -667,6 +667,21 @@ input[type='checkbox'] {
   background: rgba(5, 7, 11, 0.72);
   backdrop-filter: blur(3px);
 }
+/* Beside a page that is inert (Dialog's `beside`): the shadow is its backdrop. */
+.dialog[open]:not(:modal) {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  z-index: 100;
+  box-shadow: 0 0 0 100vmax rgba(5, 7, 11, 0.72);
+}
+/* This computer is not known: what the page already holds, typed text too, is kept but not shown. */
+.pages--unknown {
+  visibility: hidden;
+}
 .dialog-inner {
   padding: 20px 22px 22px;
 }

@@ -786,10 +786,10 @@ function KnownComputers() {
   return (
     <>
       <h3 className="sd-h">Known computers</h3>
-      <p className="muted small">Only these browsers can start, write or change anything as you. Any other one is asked for a code from your authenticator app first, even when it is signed in.</p>
+      <p className="muted small">Only these browsers can show or change anything as you. Any other one is asked for a code from your authenticator app first, even when it is signed in.</p>
       {q.loading && !q.data && <Loading />}
       {q.error && <ErrorBox error={q.error} retry={q.reload} />}
-      {q.data?.length === 0 && <p className="muted">None. The next change asks for a code.</p>}
+      {q.data?.length === 0 && <p className="muted">None. The next request asks for a code.</p>}
       {!!q.data?.length && (
         <div className="table-wrap">
           <table className="table web-sessions-table" aria-label="Known computers">

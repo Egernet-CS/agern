@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, type Attachment, type ClientConfig } from '../../api';
 import { bytes } from '../../lib/format';
+import { ApiDownload, ApiImage } from '../ui/ApiFile';
 import { Dialog } from '../ui/ui';
 import { fitWidth } from './model';
 
@@ -203,9 +204,9 @@ export function MessageAttachments({ sessionId, list }: { sessionId: string; lis
             <figure key={a.id} className="t-att-figure">
               <button type="button" className="t-att-img" onClick={() => setOpen(a)} aria-label={`Open image ${a.name}`}>
                 {fitted != null ? (
-                  <img src={api.attachmentUrl(sessionId, a.id, { preview: true })} alt={a.name} loading="lazy" width={a.width ?? undefined} height={a.height ?? undefined} style={{ width: fitted }} />
+                  <ApiImage src={api.attachmentUrl(sessionId, a.id, { preview: true })} alt={a.name} loading="lazy" width={a.width ?? undefined} height={a.height ?? undefined} style={{ width: fitted }} />
                 ) : (
-                  <img src={api.attachmentUrl(sessionId, a.id, { preview: true })} alt={a.name} loading="lazy" />
+                  <ApiImage src={api.attachmentUrl(sessionId, a.id, { preview: true })} alt={a.name} loading="lazy" />
                 )}
               </button>
               <figcaption>
@@ -222,9 +223,9 @@ export function MessageAttachments({ sessionId, list }: { sessionId: string; lis
         <ul className="t-att-files">
           {files.map((a) => (
             <li key={a.id}>
-              <a className="t-att-file" href={api.attachmentUrl(sessionId, a.id)} download={a.name} title={`Download ${a.name}`}>
+              <ApiDownload className="t-att-file" href={api.attachmentUrl(sessionId, a.id)} name={a.name} title={`Download ${a.name}`}>
                 <span aria-hidden>▤</span> <span className="t-att-name">{a.name}</span> <span className="t-att-size">{bytes(a.size)}</span>
-              </a>
+              </ApiDownload>
             </li>
           ))}
         </ul>
@@ -232,11 +233,11 @@ export function MessageAttachments({ sessionId, list }: { sessionId: string; lis
       <Dialog open={open !== null} onClose={() => setOpen(null)} title={open?.name ?? 'Image'} wide>
         {open && (
           <div className="att-lightbox">
-            <img src={api.attachmentUrl(sessionId, open.id)} alt={open.name} />
+            <ApiImage src={api.attachmentUrl(sessionId, open.id)} alt={open.name} />
             <p className="muted small">
               {open.mediaType} · {bytes(open.size)}
               {open.width && open.height ? ` · ${open.width}×${open.height}` : ''}
-              {open.note ? ` · ${open.note}` : ''} · <a href={api.attachmentUrl(sessionId, open.id)} download={open.name}>download</a>
+              {open.note ? ` · ${open.note}` : ''} · <ApiDownload href={api.attachmentUrl(sessionId, open.id)} name={open.name}>download</ApiDownload>
             </p>
           </div>
         )}

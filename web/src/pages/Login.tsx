@@ -8,6 +8,7 @@ import { Art, CopyButton, Logo } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useAuth } from '../lib/auth';
 import { localPath } from '../lib/localPath';
+import { announceKnown } from '../lib/stepUp';
 
 type Step =
   | { k: 'password' }
@@ -53,6 +54,7 @@ export function LoginPage() {
     setCode('');
     setRecovery('');
     setError(null);
+    if (s.next === 'done') announceKnown();
     if (s.next === 'totp') setStep({ k: 'totp', recovery: false });
     else if (s.next === 'enroll') setStep({ k: 'enroll', secret: s.secret, uri: s.otpauthUri });
     else if (s.recoveryCodes?.length) setStep({ k: 'codes', codes: s.recoveryCodes, user: s.user });

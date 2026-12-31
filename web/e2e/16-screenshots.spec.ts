@@ -57,8 +57,13 @@ test('the ux and ui-design reviewers’ screenshots show per round on the run pa
   await expect(dialog).toContainText('image/png');
   const full = dialog.getByRole('link', { name: 'Open full size ↗' });
   await expect(full).toHaveAttribute('target', '_blank');
-  const imageUrl = await full.getAttribute('href');
+  const imageUrl = await full.getAttribute('data-href');
   expect(imageUrl).toMatch(/^\/api\/runs\/[0-9a-f-]+\/screenshots\/[0-9a-f-]+$/);
+  // It opens from memory: an address in the history would be of no use.
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), full.click()]);
+  await expect.poll(() => tab.evaluate(() => document.images[0]?.naturalWidth ?? 0)).toBeGreaterThan(0);
+  expect(tab.url()).toMatch(/^blob:/);
+  await tab.close();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
 
@@ -154,10 +159,10 @@ test('a UI bug’s before/after pair shows side by side at the top of the run pa
   const tabs = card.getByRole('tablist');
   await expect(tabs.getByRole('tab')).toHaveText(['build', 'fix round 1']);
   await expect(tabs.getByRole('tab', { name: 'fix round 1' })).toHaveAttribute('aria-selected', 'true');
-  const afterFix = await card.locator('.pair-side--after img').getAttribute('src');
+  const afterFix = await card.locator('.pair-side--after img').getAttribute('data-src');
   await tabs.getByRole('tab', { name: 'build' }).click();
   await expect(tabs.getByRole('tab', { name: 'build' })).toHaveAttribute('aria-selected', 'true');
-  await expect(card.locator('.pair-side--after img')).not.toHaveAttribute('src', afterFix!);
+  await expect(card.locator('.pair-side--after img')).not.toHaveAttribute('data-src', afterFix!);
 
   // Full size in the lightbox.
   await card.getByRole('button', { name: 'Open screenshot: Before — Fake run page, 1280×800, dark theme' }).click();
@@ -165,7 +170,7 @@ test('a UI bug’s before/after pair shows side by side at the top of the run pa
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('img')).toHaveAttribute('alt', /^Before \(main @ [0-9a-f]{7}\): Fake run page/);
   await expect(dialog).toContainText('image/png');
-  await expect(dialog.getByRole('link', { name: 'Open full size ↗' })).toHaveAttribute('href', /^\/api\/runs\/[0-9a-f-]+\/screenshots\/[0-9a-f-]+$/);
+  await expect(dialog.getByRole('link', { name: 'Open full size ↗' })).toHaveAttribute('data-href', /^\/api\/runs\/[0-9a-f-]+\/screenshots\/[0-9a-f-]+$/);
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
 

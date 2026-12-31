@@ -14,7 +14,8 @@ test('first login enrols TOTP, shows recovery codes, then lets the user in', asy
   writeState({ aliceRecovery: codes });
   await expect(page).toHaveURL(`${BASE()}/`);
   await expect(page.getByText(/Good (morning|afternoon|evening|night), alice/)).toBeVisible();
-  expect((await page.request.get(`${BASE()}/api/me`)).status()).toBe(200);
+  // The cookie alone shows nothing: only the page has this computer's key.
+  expect((await page.request.get(`${BASE()}/api/me`)).status()).toBe(403);
 });
 
 test('logout, then login with a code from the authenticator', async ({ page }) => {

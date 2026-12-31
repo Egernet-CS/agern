@@ -340,6 +340,10 @@ export interface Api {
   deleteProjectFile(repo: string, id: string): Promise<void>;
   /** URL of a file's bytes (only when it is downloadable; 403 `download_disabled` otherwise). */
   projectFileUrl(repo: string, id: string): string;
+  /** Lets the browser save a file, however large. */
+  downloadProjectFile(repo: string, id: string): Promise<void>;
+  /** The bytes behind one of the `…Url`s below or a project's `iconUrl`: the address alone answers nobody (components/ui/ApiFile.tsx). */
+  file(url: string): Promise<Blob>;
   /** Admin: replaces the project's file managers. 400 for unknown usernames. */
   setProjectFileManagers(repo: string, usernames: string[]): Promise<ProjectFiles>;
   /** Admin: the file store's usage per repository. */
@@ -491,6 +495,8 @@ export class ApiError extends Error {
   code: string;
   /** For `locked` (423) and `too_many_attempts` (429): when the lock ends, ISO timestamp. */
   lockedUntil: string | null;
+  /** For `unknown_device`: nothing would have been changed, so the request may wait until the computer is known. */
+  read = false;
   constructor(status: number, code: string, message: string, lockedUntil: string | null = null) {
     super(message);
     this.status = status;

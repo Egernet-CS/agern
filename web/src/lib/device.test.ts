@@ -49,9 +49,12 @@ test('a file is signed too, and requests at the same time ask the server once', 
   assert.equal(asked.length, 1);
 });
 
-test('reading and signing in need no proof', async () => {
+test('a read is signed too; signing in needs no proof', async () => {
   server({});
-  assert.deepEqual(await proven('GET', '/api/x', undefined, async (h) => h), {});
+  const proof = await proven('GET', '/api/x?y=1', undefined, async (h) => h['X-Agern-Proof']);
+  await verified(proof, 'GET', '/api/x?y=1', '', 's-1');
+  asked = [];
+  assert.deepEqual(await proven('GET', '/api/health', undefined, async (h) => h), {});
   assert.deepEqual(await proven('POST', '/api/auth/login', '{}', async (h) => h), {});
   assert.equal(asked.length, 0);
 });
@@ -72,6 +75,9 @@ test('an unknown computer sends nothing, and one the server goes on refusing giv
   server({ known: false });
   let calls = 0;
   await assert.rejects(proven('POST', '/api/x', '', async () => calls++), { code: 'unknown_device' });
+  assert.equal(calls, 0);
+  await assert.rejects(proven('GET', '/api/x', undefined, async () => calls++), { code: 'unknown_device', read: true });
+  await assert.rejects(proven('PUT', '/api/x', '', async () => calls++), { code: 'unknown_device', read: false });
   assert.equal(calls, 0);
   server({});
   await proven('POST', '/api/x', '', async () => null);

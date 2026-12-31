@@ -21,6 +21,7 @@ import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
+import { ApiImage, ApiImageLink } from '../components/ui/ApiFile';
 import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, TokenHelpLink, Verdict } from '../components/ui/ui';
 import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { checkStateWords } from '../lib/releaseGate';
@@ -1267,7 +1268,7 @@ function StageImages({ images }: { images: GeneratedImage[] }) {
           <li key={s.id}>
             <figure className="shot">
               <button type="button" className="shot-thumb" onClick={() => setOpenId(s.id)} aria-label={`Open image: ${s.purpose}`}>
-                <img src={api.imageUrl(s.id)} alt={s.purpose} loading="lazy" width={s.width} height={s.height} />
+                <ApiImage src={api.imageUrl(s.id)} alt={s.purpose} loading="lazy" width={s.width} height={s.height} />
               </button>
               <figcaption>{s.purpose}</figcaption>
               <details className="shot-prompt">
@@ -1281,11 +1282,11 @@ function StageImages({ images }: { images: GeneratedImage[] }) {
       <Dialog open={open !== null} onClose={() => setOpenId(null)} title="Generated image" wide>
         {open && (
           <div className="att-lightbox shot-lightbox">
-            <img src={api.imageUrl(open.id)} alt={open.purpose} />
+            <ApiImage src={api.imageUrl(open.id)} alt={open.purpose} />
             <p className="shot-caption">{open.purpose}</p>
             <p className="muted small">
               {open.mediaType} · {bytes(open.size)} · {open.width}×{open.height} · {open.model} ·{' '}
-              <a href={api.imageUrl(open.id)} target="_blank" rel="noopener noreferrer">Open full size ↗</a>
+              <ApiImageLink href={api.imageUrl(open.id)}>Open full size ↗</ApiImageLink>
             </p>
           </div>
         )}

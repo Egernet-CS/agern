@@ -1,5 +1,5 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from 'playwright/test';
@@ -211,20 +211,21 @@ async function actAsComputerOf(page: Page, user: string) {
     }) as unknown as typeof crypto.subtle.generateKey;
   }, computerKey(user));
   if (signed) return;
-  for (const method of ['post', 'put', 'patch', 'delete'] as const) {
+  const plainGet = request.get.bind(request);
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
     const send = request[method].bind(request);
     request[method] = async (url, options = {}) => {
       const { data } = options;
       const body = data === undefined ? Buffer.alloc(0) : Buffer.isBuffer(data) ? data : Buffer.from(typeof data === 'string' ? data : JSON.stringify(data));
       const type: Record<string, string> = data === undefined || Buffer.isBuffer(data) ? {} : { 'Content-Type': 'application/json' };
-      const proof = await proofFor(request, signing.get(request)!, method.toUpperCase(), url, body);
+      const proof = await proofFor(plainGet, signing.get(request)!, method.toUpperCase(), url, body);
       return send(url, { ...options, ...(data === undefined ? {} : { data: body }), headers: { ...type, ...options.headers, ...proof } });
     };
   }
 }
 
-async function proofFor(request: APIRequestContext, user: string, method: string, url: string, body: Buffer): Promise<Record<string, string>> {
-  const state = await request.get(`${BASE()}/api/auth/device`);
+async function proofFor(get: APIRequestContext['get'], user: string, method: string, url: string, body: Buffer): Promise<Record<string, string>> {
+  const state = await get(`${BASE()}/api/auth/device`);
   if (!state.ok()) return {};
   const { session, time } = (await state.json()) as { session: string; time: number };
   const key = createPrivateKey({ key: computerKey(user), format: 'jwk' });
@@ -250,6 +251,13 @@ export async function userContext(browser: Browser, user: string): Promise<{ con
 /** Calls the API with the page's cookies, the way the frontend does (CSRF header on mutations). */
 export function apiOf(page: Page): APIRequestContext {
   return page.request;
+}
+
+/** Restarts the server: same address, same database; what it kept in memory is gone. */
+export async function restartServer() {
+  const flag = join(process.env.E2E_DATA_DIR!, 'e2e-restart');
+  writeFileSync(flag, '');
+  await expect.poll(() => existsSync(flag), { timeout: 60_000 }).toBe(false);
 }
 
 export const mutate = { 'X-Factory-Request': '1' };

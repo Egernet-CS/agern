@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { useAsync } from '../../lib/async';
 import { bytes } from '../../lib/format';
+import { ApiImage, ApiImageLink } from '../ui/ApiFile';
 import { Dialog, ErrorBox, Loading } from '../ui/ui';
 
 /**
@@ -48,9 +49,9 @@ function IssueImages({ repo, issue, me, onChanged }: { repo: string; issue: numb
             const sel = img.selection;
             return (
               <li key={img.id} className="issue-image">
-                <a className="shot-thumb issue-image-thumb" href={api.imageUrl(img.id)} target="_blank" rel="noopener noreferrer" aria-label={`Open image ${sel?.name ?? img.purpose} full size`}>
-                  <img src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" />
-                </a>
+                <ApiImageLink className="shot-thumb issue-image-thumb" href={api.imageUrl(img.id)} aria-label={`Open image ${sel?.name ?? img.purpose} full size`}>
+                  <ApiImage src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" />
+                </ApiImageLink>
                 <div className="issue-image-text">
                   <strong>{sel?.name ?? img.purpose}</strong>
                   <span className="muted small">purpose: {img.purpose}</span>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { api, isMock, isSessionActive } from './api';
 import { GitHubBanner } from './components/ui/GitHubBanner';
@@ -10,6 +10,7 @@ import { confirmationsBanner } from './lib/confirmations';
 import { AuthProvider, useAuth } from './lib/auth';
 import { menuLabel } from './lib/githubStatus';
 import { FeedProvider, useFeed, useLiveSessions } from './lib/realtime';
+import { isUnknown, watchUnknown } from './lib/stepUp';
 import { AdminPage } from './pages/Admin';
 import { AgentsPage } from './pages/Agents';
 import { ConfirmationsPage } from './pages/Confirmations';
@@ -30,31 +31,40 @@ export function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route element={<Gate />}>
-            <Route element={<Shell />}>
-              <Route index element={<ProjectsPage />} />
-              <Route path="/p/:repo" element={<ProjectPage />} />
-              <Route path="/p/:repo/runs/:runId" element={<RunPage />} />
-              <Route path="/p/:repo/releases/:releaseId" element={<ReleasePage />} />
-              <Route path="/p/:repo/sandbox" element={<SandboxPage />} />
-              <Route path="/p/:repo/deploy" element={<DeployPage />} />
-              <Route path="/p/:repo/sandbox-vm" element={<SandboxVmPage />} />
-              <Route path="/p/:repo/files" element={<FilesPage />} />
-              <Route path="/agents" element={<AgentsPage />} />
-              <Route path="/confirmations" element={<ConfirmationsPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="/github-status" element={<GitHubStatusPage />} />
-              <Route path="/help/github-token" element={<GitHubTokenHelpPage />} />
-              <Route path="*" element={<NotFound />} />
+        <Pages>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route element={<Gate />}>
+              <Route element={<Shell />}>
+                <Route index element={<ProjectsPage />} />
+                <Route path="/p/:repo" element={<ProjectPage />} />
+                <Route path="/p/:repo/runs/:runId" element={<RunPage />} />
+                <Route path="/p/:repo/releases/:releaseId" element={<ReleasePage />} />
+                <Route path="/p/:repo/sandbox" element={<SandboxPage />} />
+                <Route path="/p/:repo/deploy" element={<DeployPage />} />
+                <Route path="/p/:repo/sandbox-vm" element={<SandboxVmPage />} />
+                <Route path="/p/:repo/files" element={<FilesPage />} />
+                <Route path="/agents" element={<AgentsPage />} />
+                <Route path="/confirmations" element={<ConfirmationsPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/admin" element={<AdminPage />} />
+                <Route path="/github-status" element={<GitHubStatusPage />} />
+                <Route path="/help/github-token" element={<GitHubTokenHelpPage />} />
+                <Route path="*" element={<NotFound />} />
+              </Route>
             </Route>
-          </Route>
-        </Routes>
+          </Routes>
+        </Pages>
+        <StepUpDialog />
       </AuthProvider>
     </BrowserRouter>
   );
+}
+
+/** Everything but the dialog that asks for a code, which makes it inert (components/ui/StepUpDialog.tsx). */
+function Pages({ children }: { children: ReactNode }) {
+  const unknown = useSyncExternalStore(watchUnknown, isUnknown);
+  return <div id="pages" className={unknown ? 'pages--unknown' : undefined}>{children}</div>;
 }
 
 function Gate() {
@@ -80,7 +90,6 @@ function Gate() {
   return (
     <FeedProvider enabled>
       <Outlet />
-      <StepUpDialog />
     </FeedProvider>
   );
 }

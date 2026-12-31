@@ -191,12 +191,17 @@ async function ok<T>(fn: () => T): Promise<T> {
   try {
     return clone(fn());
   } catch (e) {
-    if (e instanceof MockError) throw new ApiError(e.status, e.code, e.message, e.lockedUntil);
+    if (e instanceof MockError) throw Object.assign(new ApiError(e.status, e.code, e.message, e.lockedUntil), { read: true });
     throw e;
   }
 }
 
 function me(): User {
+  const u = signedIn();
+  security.needKnownDevice();
+  return u;
+}
+function signedIn(): User {
   if (!db.loggedIn) throw new MockError(401, 'unauthorized', 'Not logged in');
   return db.me;
 }
@@ -482,8 +487,8 @@ export const mockApi: Api = {
     }),
   registerDevice: (code) =>
     ok(() => {
-      secondFactor(me(), code, true);
-      security.registerDevice(me().username);
+      secondFactor(signedIn(), code, true);
+      security.registerDevice(signedIn().username);
     }),
   knownDevices: () => ok(() => (me(), security.knownDevices())),
   removeDevice: (id) => ok(() => security.removeDevice(me().username, id)),
@@ -752,6 +757,12 @@ export const mockApi: Api = {
   updateProjectFile: (repo, id, body) => ok(() => (project(repo), projectFiles.updateFile(repo, id, body, me()))),
   deleteProjectFile: (repo, id) => ok(() => (project(repo), projectFiles.deleteFile(repo, id, me()))),
   projectFileUrl: (repo, id) => projectFiles.fileUrl(repo, id),
+  file: async (url) => (await fetch(url)).blob(),
+  downloadProjectFile: (repo, id) =>
+    ok(() => {
+      me();
+      window.open(projectFiles.fileUrl(repo, id), '_blank');
+    }),
   setProjectFileManagers: (repo, usernames) => ok(() => (project(repo), projectFiles.setManagers(repo, usernames, me()))),
   adminProjectFiles: () => ok(() => projectFiles.adminOverview(me())),
   adminDeleteProjectFiles: (repo) => ok(() => projectFiles.adminDelete(repo, me())),
@@ -766,7 +777,6 @@ export const mockApi: Api = {
   createMemberLabels: (repo) => ok(() => (project(repo), { created: [], missing: [] })),
   startRun: (repo, n) =>
     ok(() => {
-      security.needKnownDevice();
       project(repo);
       needClaude();
       const r = startRun(repo, n, me());
@@ -863,7 +873,6 @@ export const mockApi: Api = {
     ok(() => (project(repo), [...db.sessions.values()].filter((s) => s.repo === repo && (!kind || s.kind === kind)).sort(byNewest))),
   createChat: (repo) =>
     ok(() => {
-      security.needKnownDevice();
       project(repo);
       needClaude();
       return createChat(repo, me());
@@ -874,7 +883,6 @@ export const mockApi: Api = {
   events: (id, after = 0, limit = 1000) => ok(() => (db.events.get(session(id).id) ?? []).filter((e) => e.seq > after).slice(0, limit)),
   sendInput: (id, text, attachmentIds = []) =>
     ok(() => {
-      security.needKnownDevice();
       const s = session(id);
       if (s.owner.username !== me().username) throw new MockError(403, 'forbidden', 'Only the owner can send input.');
       if (s.kind !== 'chat') {

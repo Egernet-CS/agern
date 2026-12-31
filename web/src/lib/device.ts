@@ -2,8 +2,8 @@ import { ApiError } from '../api/api.ts';
 
 /**
  * Proving that a request comes from a computer Agern knows (docs/ARCHITECTURE.md §4 "Known computers"). The browser keeps
- * a private key no script can read out; the server knows its public half once the user typed a code. Every request that
- * changes something is signed with it, so a copied session cookie changes nothing.
+ * a private key no script can read out; the server knows its public half once the user typed a code. Every request is signed
+ * with it, so a copied session cookie neither reads nor changes anything.
  */
 type Key = { id: string; spki: string; privateKey: CryptoKey };
 /** What is signed besides the request; `ahead`: the server's clock minus this one's. */
@@ -99,7 +99,8 @@ function currentSession(): Promise<Session> {
 
 // ---- the proof
 
-async function prove(method: string, path: string, body: string | Blob | undefined): Promise<string> {
+/** The proof of one request; throws `unknown_device` without asking further when the server does not know this computer. */
+export async function prove(method: string, path: string, body?: string | Blob): Promise<string> {
   const s = await currentSession();
   const k = await deviceKey();
   // As the browser sends it.
@@ -112,24 +113,26 @@ async function prove(method: string, path: string, body: string | Blob | undefin
   return [k.id, time, nonce, hash, base64url(signature)].join('.');
 }
 
-/** Signing in and out, and making this computer known: these need no proof, and change the session. */
-const UNPROVED = new Set(['/api/auth/login', '/api/auth/totp', '/api/auth/totp/enroll', '/api/auth/logout', '/api/auth/device']);
+/** Is the server there, signing in and out, and making this computer known: these need no proof. */
+const UNPROVED = new Set([
+  '/api/health', '/api/auth/providers', '/api/auth/login', '/api/auth/totp', '/api/auth/totp/enroll', '/api/auth/logout', '/api/auth/device',
+]);
 
 /**
- * Sends a request with the headers that prove where it comes from. A refused proof is made once more with the server's
+ * Sends a request with the header that proves where it comes from. A refused proof is made once more with the server's
  * session and time as they are now; `unknown_device` then really means that a code is needed (lib/stepUp.ts asks for it).
  */
 export async function proven<T>(method: string, path: string, body: string | Blob | undefined, send: (headers: Record<string, string>) => Promise<T>): Promise<T> {
-  if (method === 'GET') return send({});
-  if (UNPROVED.has(path)) return send({}).finally(forgetDeviceSession);
-  const attempt = async () => send({ 'X-Agern-Proof': await prove(method, path, body) });
-  const cached = session !== null;
-  try {
-    return await attempt();
-  } catch (e) {
-    if (!(e instanceof ApiError) || e.code !== 'unknown_device') throw e;
-    forgetDeviceSession();
-    if (!cached) throw e;
-    return attempt();
+  const read = method === 'GET';
+  // Signing in or out changes the session.
+  if (UNPROVED.has(path)) return read ? send({}) : send({}).finally(forgetDeviceSession);
+  for (let again = session !== null; ; again = false) {
+    try {
+      return await send({ 'X-Agern-Proof': await prove(method, path, body) });
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.code !== 'unknown_device') throw e;
+      forgetDeviceSession();
+      if (!again) throw Object.assign(unknownDevice(), { read });
+    }
   }
 }

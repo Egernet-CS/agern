@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { api, type GeneratedImage, type ImagesPayload } from '../../api';
 import { bytes } from '../../lib/format';
+import { ApiImage, ApiImageLink } from '../ui/ApiFile';
 import { Dialog } from '../ui/ui';
 import { fitWidth } from './model';
 
@@ -115,10 +116,10 @@ export function GeneratedImages({ sessionId, payload, me }: { sessionId: string;
       <Dialog open={open !== null} onClose={() => setOpen(null)} title={open?.purpose || 'Generated image'} wide>
         {open && (
           <div className="att-lightbox">
-            <img src={api.imageUrl(open.id)} alt={open.purpose} />
+            <ApiImage src={api.imageUrl(open.id)} alt={open.purpose} />
             <p className="muted small">
               {open.mediaType} · {open.width}×{open.height} · {bytes(open.size)} ·{' '}
-              <a href={api.imageUrl(open.id)} target="_blank" rel="noopener noreferrer">Open full size ↗</a>
+              <ApiImageLink href={api.imageUrl(open.id)}>Open full size ↗</ApiImageLink>
             </p>
           </div>
         )}
@@ -150,9 +151,9 @@ function Tile({ sessionId, img, n, issueHint, me, onOpen }: { sessionId: string;
     <figure className="t-att-figure t-gen-tile">
       <button type="button" className="t-att-img" onClick={onOpen} aria-label={`Open image ${img.purpose} ${n}`}>
         {fitted != null ? (
-          <img src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" width={img.width} height={img.height} style={{ width: fitted }} />
+          <ApiImage src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" width={img.width} height={img.height} style={{ width: fitted }} />
         ) : (
-          <img src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" />
+          <ApiImage src={api.imageUrl(img.id)} alt={img.purpose} loading="lazy" />
         )}
       </button>
       <figcaption>

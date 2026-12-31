@@ -69,6 +69,18 @@ export function FilesPage() {
     if (!manage || files.length === 0) return;
     setQueue((qs) => [...qs, ...files.map((file) => ({ key: `q${++qseq}`, file, replace, resume }))]);
   };
+  // Asked first: the answer to the download itself replaces the page when it is not a file.
+  const download = async (f: ProjectFile) => {
+    setRowErr(null);
+    try {
+      const now = await api.projectFiles(repo);
+      q.setData(() => now);
+      if (!now.files.find((x) => x.id === f.id)?.downloadable) throw new Error(`${f.name} can no longer be downloaded.`);
+      await api.downloadProjectFile(repo, f.id);
+    } catch (e) {
+      setRowErr((e as Error).message);
+    }
+  };
   const openPicker = () => pickRef.current?.click();
   const onZoneKey = (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -271,7 +283,7 @@ export function FilesPage() {
                     </td>
                     <td data-label="download" className="pf-dl">
                       {f.downloadable ? (
-                        <a href={api.projectFileUrl(repo, f.id)} download aria-label={`Download ${f.name}`}>Download</a>
+                        <a href={api.projectFileUrl(repo, f.id)} download onClick={(e) => (e.preventDefault(), void download(f))} aria-label={`Download ${f.name}`}>Download</a>
                       ) : (
                         <span className="muted">download off</span>
                       )}
