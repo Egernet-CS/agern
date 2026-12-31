@@ -9,6 +9,7 @@ import type {
   Attachment,
   ClaudeUsage,
   Confirmation,
+  ConfirmationDiff,
   ReleaseTotals,
   ReleaseBuilding,
   RunTotals,
@@ -365,7 +366,9 @@ export interface Api {
   approveRun(id: string, closeIssue?: boolean, target?: { headSha: string; base: string }): Promise<Run>;
   /** What waits for the caller, oldest first, then their latest decided ones. */
   confirmations(): Promise<Confirmation[]>;
-  /** Does it, once: 409 `confirmation_decided` / `confirmation_expired`. A deploy answers while it is `running`. */
+  /** The protected files a push changes; 404 when there are none, it is decided or somebody else's. */
+  confirmationDiff(id: string): Promise<ConfirmationDiff>;
+  /** Does it, once: 409 `confirmation_decided` / `confirmation_expired` / `confirmation_not_shown`. A deploy answers while it is `running`. */
   confirm(id: string): Promise<Confirmation>;
   decline(id: string): Promise<Confirmation>;
   /**

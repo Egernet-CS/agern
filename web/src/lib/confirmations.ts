@@ -1,4 +1,4 @@
-import type { Confirmation, ConfirmationStatus } from '../api/types';
+import type { Confirmation, ConfirmationDiff, ConfirmationStatus } from '../api/types';
 
 const STATUS_TEXT: Record<ConfirmationStatus, string> = {
   pending: 'waiting for you',
@@ -15,6 +15,15 @@ export const confirmationStatusText = (s: ConfirmationStatus): string => STATUS_
 /** Who asked, for the line under a request's title. */
 export function confirmationSource(c: Pick<Confirmation, 'source' | 'tokenName'>): string {
   return c.source === 'token' ? `Asked for with your MCP token “${c.tokenName ?? '?'}”` : 'Asked for by the agent in your chat';
+}
+
+/**
+ * Whether Confirm can be used. A request with a difference: only when exactly that is on the page (`wait` until then), and
+ * `never` when a part of it cannot be shown.
+ */
+export function confirmable(c: Pick<Confirmation, 'diffKey' | 'showable'>, diff: ConfirmationDiff | undefined): 'yes' | 'wait' | 'never' {
+  if (c.showable === false || diff?.files.some((f) => f.notShown)) return 'never';
+  return !c.diffKey || diff?.key === c.diffKey ? 'yes' : 'wait';
 }
 
 /** The banner's text; null when nothing waits. */

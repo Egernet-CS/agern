@@ -1727,6 +1727,7 @@ private fun Route.confirmationRoutes(s: Services) {
         return requireUser(s)
     }
     get("/confirmations") { call.respond(s.confirmations.list(call.person())) }
+    get("/confirmations/{id}/diff") { call.respond(s.confirmations.diff(call.person(), uuidParam("id"))) }
     fun ApplicationCall.auditDecision(u: UserRecord, event: String, c: dk.egernet.factory.ConfirmationDto) =
         audit(s, u, event, "${c.kind} in ${c.repo}: ${c.title} (${c.id}, ${c.status})")
     post("/confirmations/{id}/confirm") {

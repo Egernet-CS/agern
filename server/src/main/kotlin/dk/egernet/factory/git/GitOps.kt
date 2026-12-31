@@ -9,6 +9,9 @@ import java.util.concurrent.TimeUnit
 
 open class GitException(message: String) : RuntimeException(message)
 
+/** More output than is read; nothing of it can be used. */
+class GitOutputTooLarge(message: String) : GitException(message)
+
 /** The head commit fetched for a pull request is not the one GitHub reported ([GitOps.createReviewWorktree]). */
 class PullHeadMismatch(message: String) : GitException(message)
 
@@ -116,6 +119,9 @@ data class PushPreview(val paths: List<String>, val remote: String?, val fastFor
 data class WorkflowFile(val path: String, val change: String, val mode: String, val blob: String) {
     companion object { const val CHANGED = "changed"; const val DELETED = "deleted"; const val OUTDATED = "outdated" }
 }
+
+/** What one file differs in ([GitOps.fileDiffs]); a mode is zeros where there is no such file. */
+class FileDiff(val oldMode: String, val newMode: String, val text: String)
 
 /** A blob a branch adds ([GitOps.newBlobs]): its git object id, size in bytes and the first path it was seen under. */
 data class NewBlob(val sha: String, val size: Long, val path: String)
@@ -398,6 +404,10 @@ interface GitOps {
     fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, baseBranch: String, alsoFrom: String?, home: Path): List<WorkflowFile> = emptyList()
     /** The full difference of [paths] from [baseBranch], as [workflowFiles] fetched it, to [sha]; binary files as text. */
     fun workflowDiff(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path): String = ""
+    /** [workflowDiff] by file, for those of [paths] that differ from [baseBranch] as last fetched; null when it is too much to read. */
+    fun fileDiffs(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path): Map<String, FileDiff>? = throw GitException("Not supported")
+    /** Forgets the commit [sha] that a check ([pushPreview], [newBlobsOf]) took into the server's repository; a push takes it again. */
+    fun dropTaken(worktree: Path, sha: String) {}
 
     /** A fresh repository at [copy] with [worktree]'s committed state, for a reviewer (only with isolated work trees). */
     fun reviewCopy(id: AgentIdentity, worktree: Path, copy: Path, home: Path): Unit = throw GitException("Not supported")
@@ -464,6 +474,7 @@ class CliGitOps(
         /** The mode of a gitlink (a submodule pointer) in a tree. */
         const val GITLINK_MODE = "160000"
         val SHA_RE = Regex("[0-9a-f]{40}|[0-9a-f]{64}")
+        private val FILE_START = Regex("(?md)^(?=diff --git )")
         /** A pull request's head ref Agern may look up as a local branch (fake-GitHub mode only). */
         val REVIEW_REF_RE = Regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
         /** The git commands that talk to the remote and are recorded (docs/ARCHITECTURE.md §6 "GitHub status"). */
@@ -706,6 +717,27 @@ class CliGitOps(
         return git(dir, home, null, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--ignore-submodules=none", base, sha, "--",
             *paths.map { ":(literal)$it" }.toTypedArray())
     }
+
+    override fun fileDiffs(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path): Map<String, FileDiff>? {
+        val (dir, base) = comparedAt(worktree, baseBranch)
+        // Without the paths, so that one git cannot find by its name does not pass for one that is the same.
+        val raw = git(dir, home, null, "diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z", base, sha, "--")
+            .split('\u0000').filter { it.isNotEmpty() }.chunked(2).filter { (_, path) -> paths.any { path == it || path.startsWith("$it/") } }
+        if (raw.isEmpty()) return emptyMap()
+        val text = try { workflowDiff(worktree, sha, baseBranch, paths, home) } catch (e: GitOutputTooLarge) { return null }
+        // Only a header starts like this: every line of a file has a character of git's before it. In git's order, as [raw].
+        val parts = text.split(FILE_START).filter { it.isNotEmpty() }.toMutableList()
+        val files = raw.associate { (meta, path) ->
+            val m = meta.removePrefix(":").split(' ')
+            // A file that becomes a link or a submodule is shown as deleted and added.
+            val own = List(if (m[4] == "T") 2 else 1) { parts.removeFirstOrNull() ?: throw GitException("The difference of the protected files could not be read") }
+            path to FileDiff(m[0], m[1], own.joinToString(""))
+        }
+        if (parts.isNotEmpty()) throw GitException("The difference of the protected files could not be read")
+        return files.filterKeys { it in paths }
+    }
+
+    override fun dropTaken(worktree: Path, sha: String) { broker?.let { it.drop(it.of(worktree), sha) } }
 
     /** A fresh repository at [copy] with the committed state of [worktree], checked out as it is there. */
     override fun reviewCopy(id: AgentIdentity, worktree: Path, copy: Path, home: Path) {

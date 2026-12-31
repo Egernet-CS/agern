@@ -13,6 +13,7 @@ import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.pipeline.Orchestrator
+import dk.egernet.factory.pipeline.ProtectedDiff
 import dk.egernet.factory.pipeline.ProtectedPaths
 import dk.egernet.factory.sandbox.SandboxAnswer
 import dk.egernet.factory.security.HiddenText
@@ -228,6 +229,7 @@ class Confirmations(
         val p = git.preview(grant, owner, directory)
         if (p.protectedPaths.isEmpty()) return git.push(grant, owner, directory, p)
         val changed = p.protectedPaths.size - p.outdated.size
+        val showable = p.files.none { it.notShown != null }
         return ask(
             grant, owner, ConfirmationKind.PUSH_BRANCH, grant.repo,
             ConfirmationTarget(
@@ -248,12 +250,15 @@ class Confirmations(
                     hiddenPaths(p.protectedPaths),
                 ),
                 link = "/p/${grant.repo}", headSha = p.sha, base = p.base, branch = p.branch, directory = directory, protectedPaths = p.protectedPaths,
+                diffKey = ProtectedDiff.key(p.files), showable = showable,
             ),
-        )
+            p.files,
+        ) + if (showable) "" else " It cannot be confirmed as it is, because Agern cannot show the person the change of " +
+            "${ProtectedPaths.listed(p.files.filter { it.notShown != null }.map { it.path })}: leave that out or make it smaller, and ask again."
     }
 
     /** Stores the request, or finds the same one still waiting, and answers the agent. */
-    private suspend fun ask(grant: McpGrant, owner: UserRecord, kind: String, repo: String, target: ConfirmationTarget): String {
+    private suspend fun ask(grant: McpGrant, owner: UserRecord, kind: String, repo: String, target: ConfirmationTarget, files: List<ConfirmationFileDto>? = null): String {
         val now = clock.instant()
         val c = withContext(Dispatchers.IO) {
             val waiting = store.pending(owner.id, now)
@@ -261,7 +266,7 @@ class Confirmations(
                 if (waiting.size >= MAX_PENDING) {
                     throw conflict("${waiting.size} requests already wait for @${owner.username} on $pageUrl; ask them to decide those first.", "too_many_confirmations")
                 }
-                store.create(kind, repo, owner.id, grant.sessionId, grant.personal?.name, target, now, now.plus(TTL))
+                store.create(kind, repo, owner.id, grant.sessionId, grant.personal?.name, target, now, now.plus(TTL), files)
             }
         }
         log.info("Confirmation {} ({}) of {} asked for by {} for {}", c.id, kind, repo, grant.personal?.let { "token ${it.id}" } ?: "session ${grant.sessionId}", owner.username)
@@ -303,6 +308,13 @@ class Confirmations(
         return null
     }
 
+    /** The difference [id] asks [user] to read, as the server's own repository had it for exactly that commit. */
+    suspend fun diff(user: UserRecord, id: UUID): ConfirmationDiffDto = withContext(Dispatchers.IO) {
+        val t = own(user, id).target
+        val files = store.diff(id) ?: throw notFound("There is no difference to read")
+        ConfirmationDiffDto(t.diffKey.orEmpty(), t.base.orEmpty(), files)
+    }
+
     private fun lapse(c: ConfirmationRecord, why: String) {
         if (store.take(c.id, c.ownerId, ConfirmationStatus.RUNNING, clock.instant())) store.finish(c.id, ConfirmationStatus.LAPSED, "$why Nothing was done; it must be asked for again.")
     }
@@ -320,7 +332,10 @@ class Confirmations(
      */
     suspend fun confirm(user: UserRecord, id: UUID): ConfirmationDto {
         val c = withContext(Dispatchers.IO) {
-            own(user, id).also { if (!store.take(id, user.id, ConfirmationStatus.RUNNING, clock.instant())) throw decided(id) }
+            own(user, id).also {
+                if (!it.target.showable && it.status == ConfirmationStatus.PENDING) throw conflict("A part of what this changes cannot be shown, so it cannot be confirmed.", "confirmation_not_shown")
+                if (!store.take(id, user.id, ConfirmationStatus.RUNNING, clock.instant())) throw decided(id)
+            }
         }
         log.info("Confirmation {} ({} in {}) confirmed by {}", id, c.kind, c.repo, user.username)
         // On the server's scope: a dropped request neither aborts it nor leaves it without an outcome.
@@ -374,8 +389,8 @@ class Confirmations(
                 val session = c.sessionId ?: throw conflict("The chat that asked for it is gone; nothing was done.", "approval_target_changed")
                 val grant = McpGrant(session, user.id, c.repo, null, emptySet())
                 val p = git.preview(grant, user, t.directory)
-                if (p.sha != t.headSha || p.branch != t.branch || p.base != t.base || !t.protectedPaths.orEmpty().containsAll(p.protectedPaths)) {
-                    throw conflict("The branch changed since this was asked for; nothing was pushed.", "approval_target_changed")
+                if (p.sha != t.headSha || p.branch != t.branch || p.base != t.base || !t.protectedPaths.orEmpty().containsAll(p.protectedPaths) || ProtectedDiff.key(p.files) != t.diffKey) {
+                    throw conflict("The branch, or its difference from the base branch, changed since this was asked for; nothing was pushed.", "approval_target_changed")
                 }
                 ConfirmationStatus.DONE to git.push(grant, user, t.directory, p)
             }

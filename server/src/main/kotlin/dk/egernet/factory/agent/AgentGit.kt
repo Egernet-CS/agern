@@ -2,6 +2,7 @@ package dk.egernet.factory.agent
 
 import dk.egernet.factory.ApiException
 import dk.egernet.factory.Config
+import dk.egernet.factory.ConfirmationFileDto
 import dk.egernet.factory.ProjectBranches
 import dk.egernet.factory.badRequest
 import dk.egernet.factory.conflict
@@ -17,6 +18,7 @@ import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.github.ClaudeCredential
 import dk.egernet.factory.mcp.McpGrant
 import dk.egernet.factory.notFound
+import dk.egernet.factory.pipeline.ProtectedDiff
 import dk.egernet.factory.pipeline.ProtectedPaths
 import dk.egernet.factory.workspace.WorkspaceService
 import kotlinx.coroutines.Dispatchers
@@ -48,8 +50,11 @@ class AgentGit(
     /** A session's checkout: [dir] holds [repo], whose work starts from [base]; [identity] acts there. */
     private class Tree(val dir: Path, val repo: String, val base: String, val identity: AgentIdentity, val home: Path)
 
-    /** What a push would do, checked: [protectedPaths] need a person's confirmation; the branch did not change the [outdated] ones ([PushPreview]). */
-    class Push(val branch: String, val base: String, val repo: String, val sha: String, val protectedPaths: List<String>, val commits: Int, val outdated: List<String>)
+    /** What a push would do, checked: [protectedPaths] need a person's confirmation; the branch did not change the [outdated] ones ([PushPreview]). [files]: what each of them differs in. */
+    class Push(
+        val branch: String, val base: String, val repo: String, val sha: String, val protectedPaths: List<String>, val commits: Int, val outdated: List<String>,
+        val files: List<ConfirmationFileDto>,
+    )
 
     private fun identity(owner: UserRecord) = AgentIdentity(
         owner.username, owner.displayName, owner.githubLogin, access.githubToken(owner), ClaudeCredential("none", ""),
@@ -129,21 +134,28 @@ class AgentGit(
                 val branch = workspaces.git.currentBranch(t.dir, t.home) ?: throw conflict("No branch is checked out (detached HEAD). Make one with git switch -c <name> and ask again.")
                 refusedName(owner, t, branch)?.let { throw conflict("Not pushed: $it", "branch_not_allowed") }
                 val sha = workspaces.git.head(t.dir, t.home)
-                val mine = branches.owner(t.repo, branch) == owner.id
-                val p: PushPreview = workspaces.git.pushPreview(t.identity, t.dir, sha, branch, t.base, t.home)
-                if (!mine && p.remote != null) {
-                    throw conflict("Not pushed: `$branch` exists on GitHub and was not pushed from a chat of yours. Use a new branch name.", "branch_not_allowed")
+                try {
+                    val mine = branches.owner(t.repo, branch) == owner.id
+                    val p: PushPreview = workspaces.git.pushPreview(t.identity, t.dir, sha, branch, t.base, t.home)
+                    if (!mine && p.remote != null) {
+                        throw conflict("Not pushed: `$branch` exists on GitHub and was not pushed from a chat of yours. Use a new branch name.", "branch_not_allowed")
+                    }
+                    val rules = try { client.branchRules(org, t.repo, branch) } catch (e: GitHubException) { throw GitException("GitHub's rules for `$branch` could not be read: ${e.message}") }
+                    if (rules.requiredApprovals > 0 || rules.requiredChecks.isNotEmpty() || rules.mergeQueue) {
+                        throw conflict("Not pushed: the repository's rules protect `$branch`. Use another branch name.", "branch_not_allowed")
+                    }
+                    if (!p.fastForward) throw conflict("Not pushed: `$branch` on GitHub has commits yours lacks. Fetch it with factory_fetch, merge it and ask again; nothing is ever forced.", "push_rejected")
+                    if (p.commits == 0) throw conflict("Nothing to push: `$branch` has no commits that GitHub lacks. Commit your work first.", "nothing_to_push")
+                    for (repo in setOf(grant.repo, t.repo)) {
+                        fileGuard(repo, t.dir, sha, workspaces.git.baseRef(t.base), t.home)?.let { throw conflict(it, "project_file_in_branch") }
+                    }
+                    val guarded = (p.paths + p.outdated).filter { ProtectedPaths.matches(it) }.distinct().sorted()
+                    val files = if (guarded.isEmpty()) emptyList() else ProtectedDiff.files(guarded, p.outdated.toSet()) { workspaces.git.fileDiffs(t.dir, sha, t.base, it, t.home) }
+                    Push(branch, t.base, t.repo, sha, guarded, p.commits, p.outdated.sorted(), files)
+                } finally {
+                    // Nothing that waits for a person needs it: confirming checks the commit again, and a push takes it again.
+                    workspaces.git.dropTaken(t.dir, sha)
                 }
-                val rules = try { client.branchRules(org, t.repo, branch) } catch (e: GitHubException) { throw GitException("GitHub's rules for `$branch` could not be read: ${e.message}") }
-                if (rules.requiredApprovals > 0 || rules.requiredChecks.isNotEmpty() || rules.mergeQueue) {
-                    throw conflict("Not pushed: the repository's rules protect `$branch`. Use another branch name.", "branch_not_allowed")
-                }
-                if (!p.fastForward) throw conflict("Not pushed: `$branch` on GitHub has commits yours lacks. Fetch it with factory_fetch, merge it and ask again; nothing is ever forced.", "push_rejected")
-                if (p.commits == 0) throw conflict("Nothing to push: `$branch` has no commits that GitHub lacks. Commit your work first.", "nothing_to_push")
-                for (repo in setOf(grant.repo, t.repo)) {
-                    fileGuard(repo, t.dir, sha, workspaces.git.baseRef(t.base), t.home)?.let { throw conflict(it, "project_file_in_branch") }
-                }
-                Push(branch, t.base, t.repo, sha, (p.paths + p.outdated).filter { ProtectedPaths.matches(it) }.distinct().sorted(), p.commits, p.outdated.sorted())
             }
         }
     }

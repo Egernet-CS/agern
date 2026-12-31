@@ -369,6 +369,7 @@ const byNewest = <T extends { createdAt: string }>(a: T, b: T) => b.createdAt.lo
 
 function decideConfirmation(id: string, confirm: boolean) {
   const c = confirmations.decide(id, confirm);
+  if (c === 'not_shown') throw new MockError(409, 'confirmation_not_shown', 'A part of what this changes cannot be shown, so it cannot be confirmed.');
   if (c === 'missing') throw new MockError(404, 'not_found', 'Confirmation not found');
   if (c === 'decided') throw new MockError(409, 'confirmation_decided', 'This request was already decided.');
   return c;
@@ -783,6 +784,12 @@ export const mockApi: Api = {
   run: (id) => ok(() => (needGithub(), run(id))),
   runTotals: (id) => ok(() => (needGithub(), runTotalsOf(run(id)))),
   confirmations: () => ok(() => (visible() ? confirmations.all() : [])),
+  confirmationDiff: (id) =>
+    ok(() => {
+      const d = visible() ? confirmations.diff(id) : undefined;
+      if (!d) throw new MockError(404, 'not_found', 'There is no difference to read');
+      return d;
+    }),
   confirm: (id) => ok(() => (security.needStepUp(), decideConfirmation(id, true))),
   decline: (id) => ok(() => decideConfirmation(id, false)),
   approveRun: (id, closeIssue, target) =>

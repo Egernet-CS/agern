@@ -254,7 +254,26 @@ export type Confirmation = {
   expiresAt: string;
   decidedAt?: string | null;
   link?: string | null;
+  /** Names the difference to read before confirming (`confirmationDiff`); null when there is none. */
+  diffKey?: string | null;
+  /** False when a part of that difference cannot be shown; it cannot be confirmed then. */
+  showable?: boolean;
 };
+
+/** A protected file of a chat's push, from the base branch's version now to the commit's. */
+export type ConfirmationFile = {
+  /** Untrusted. */
+  path: string;
+  /** As for a run's workflow files; `same`: changed by the branch, but to what the base branch has now. */
+  change: RunWorkflowReview['files'][number]['change'] | 'same';
+  /** What the difference alone does not say, e.g. that it is a symbolic link. */
+  notes?: string[];
+  /** Untrusted text. Null when `same`, or when `notShown` says why. */
+  diff?: string | null;
+  notShown?: string | null;
+};
+
+export type ConfirmationDiff = { key: string; base: string; files: ConfirmationFile[] };
 
 export type Issue = {
   /** Written by someone who is not a member of the project: read it before starting a run. */

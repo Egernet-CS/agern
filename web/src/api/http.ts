@@ -261,6 +261,7 @@ export const httpApi: Api = {
   approveRun: (id, closeIssue, target) =>
     post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined && !target ? undefined : { ...(closeIssue === undefined ? {} : { closeIssue }), ...target }),
   confirmations: () => get('/api/confirmations'),
+  confirmationDiff: (id) => get(`/api/confirmations/${enc(id)}/diff`),
   confirm: (id) => post(`/api/confirmations/${enc(id)}/confirm`),
   decline: (id) => post(`/api/confirmations/${enc(id)}/decline`),
   setRunPartial: (id, partial) => put(`/api/runs/${enc(id)}/partial`, { partial }),

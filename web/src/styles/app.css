@@ -4979,6 +4979,18 @@ html.app-locked #root {
   border-radius: var(--r-sm);
   font-size: 0.85rem;
 }
+.confirmation-diff {
+  margin: 16px 0;
+}
+.confirmation-diff h3,
+.confirmation-diff h4 {
+  margin: 16px 0 4px;
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+}
+.confirmation-diff p {
+  margin: 0;
+}
 .confirmation-actions {
   display: flex;
   flex-wrap: wrap;
@@ -5043,6 +5055,7 @@ html.app-locked #root {
 }
 /* Commands and paths in the order they are sent, also with letters of right-to-left scripts. */
 .confirmation-code bdi,
+.confirmation-diff h4 bdi,
 .protected-files bdi {
   direction: ltr;
   unicode-bidi: isolate-override;

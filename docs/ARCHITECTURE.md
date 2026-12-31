@@ -4479,6 +4479,16 @@ holds for chat agents and personal tokens. `/factory` commands typed by the pers
   Everywhere else on the page, and in what approving a run or release covers, such characters are written out as `U+…`
   with a warning (`web/src/lib/hiddenText.ts`). Commands and issue text are shown in full with line numbers and their
   size; a shortened title or list says how much is missing. Look-alike letters of other scripts are not detected.
+- **Protected files of a push are read in full.** The request holds, for each protected file, its difference from the base
+  branch's version on GitHub at that moment to the commit's (`pipeline/ProtectedDiff.kt`, `confirmation_diffs`, V59), read in
+  the server's own repository (§9); nothing of it comes from the agent's text. A file that is behind the base branch rather
+  than changed is said to be so, as is a deletion, a changed mode, a symbolic link and a submodule (of which only the commit
+  is shown). It is as for a run's workflow files (§6): at most 300,000 characters and 200 files. What is larger, binary or
+  not UTF-8 is named as not shown, and then the request cannot be confirmed (409 `confirmation_not_shown`, no Confirm on the
+  page). Confirming reads the difference again; another one, also because the base branch moved, makes the request `lapsed`.
+  Only the request's owner can read it, only while it waits; it is not in the list, the audit log or the server log, and
+  like a run's it is not redacted, because it must be what is pushed. The commit is not kept in the server's repository while
+  the request waits: confirming takes it again. The other requests with protected files only list them.
 - **Once.** `pending` becomes `running` in one conditional update, then `done`, `failed` or `lapsed`. A request expires
   after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
   `too_many_confirmations`).
@@ -5709,12 +5719,15 @@ Web session only; any `Authorization` header is refused (401). Only the user's o
 | Route | Body → answer | Notes |
 |---|---|---|
 | `GET /api/confirmations` | → `Confirmation[]` | what waits, oldest first, then the latest decided ones |
-| `POST /api/confirmations/{id}/confirm` | → `Confirmation` | does it, once: 409 `confirmation_decided`, `confirmation_expired`; a deploy answers while `running` |
+| `GET /api/confirmations/{id}/diff` | → `{ key, base, files: ConfirmationFile[] }` | the protected files of a push, untrusted text; 404 unless it waits and has any |
+| `POST /api/confirmations/{id}/confirm` | → `Confirmation` | does it, once: 409 `confirmation_decided`, `confirmation_expired`, `confirmation_not_shown`; a deploy answers while `running` |
 | `POST /api/confirmations/{id}/decline` | → `Confirmation` | 409 `confirmation_decided` |
 
 `Confirmation`: `{ id, kind, repo, title, details: [{ label, value, code }], warnings, source: "chat" | "token",
-sessionId, tokenName, status, result, createdAt, expiresAt, decidedAt, link }`, `status` one of `pending`, `running`,
-`done`, `failed`, `declined`, `expired`, `lapsed`.
+sessionId, tokenName, status, result, createdAt, expiresAt, decidedAt, link, diffKey, showable }`, `status` one of
+`pending`, `running`, `done`, `failed`, `declined`, `expired`, `lapsed`. `diffKey` names the difference to read first (null:
+none); `showable` is false when a part of it cannot be shown. `ConfirmationFile`: `{ path, change: "changed" | "deleted" |
+"outdated" | "same", notes, diff, notShown }`, `notShown` the reason why `diff` is null.
 
 ### New project
 

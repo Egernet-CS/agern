@@ -76,7 +76,7 @@ class RunnerWorkTrees(private val client: RunnerClient) : WorkTrees {
 
     private fun output(args: List<String>, r: RunnerOutput): Pair<Int?, String> {
         // Output beyond the limit would be parsed as if it were complete.
-        if (r.truncated) throw GitException("git ${args.firstOrNull()} wrote too much output")
+        if (r.truncated) throw dk.egernet.factory.git.GitOutputTooLarge("git ${args.firstOrNull()} wrote too much output")
         return (if (r.exit.timedOut) null else r.exit.code) to r.text()
     }
 

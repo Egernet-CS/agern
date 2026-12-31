@@ -275,13 +275,14 @@ class ConfirmationTest {
                 }
                 assertEquals(401, r.status.value, path)
             }
-            assertEquals(401, anonymous.get("/api/confirmations") { header("Authorization", "Bearer $token") }.status.value)
+            for (path in listOf("confirmations", "confirmations/$id/diff")) assertEquals(401, anonymous.get("/api/$path") { header("Authorization", "Bearer $token") }.status.value)
         }
         val c: HttpClient = createClient { install(HttpCookies) }
         c.post("/api/auth/login") {
             header("X-Factory-Request", "1"); contentType(ContentType.Application.Json); setBody("""{"username":"alice","password":"pw-a"}""")
         }
         assertEquals(200, c.get("/api/confirmations").status.value)
+        assertEquals(404, c.get("/api/confirmations/$id/diff").status.value)
         // A bearer next to a web session is refused as well, and so is a request without the CSRF header.
         assertEquals(401, c.post("/api/confirmations/$id/confirm") { header("X-Factory-Request", "1"); header("Authorization", "Bearer $personalToken") }.status.value)
         assertEquals(403, c.post("/api/confirmations/$id/confirm").status.value)

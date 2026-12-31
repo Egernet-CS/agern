@@ -174,6 +174,40 @@ test('a request shows hidden characters, every line and the end of a long comman
   await page.unroute('**/api/confirmations');
 });
 
+test('a push shows the change of its protected files, and one that cannot be shown cannot be confirmed', async ({ page }) => {
+  await login(page, 'alice');
+  // The fake GitHub has no server repository to push from, so the answers are given here; AgentGitTest has the real ones.
+  const request = (n: number, showable: boolean) => ({
+    id: `00000000-0000-4000-8000-00000000000${n}`, kind: 'push_branch', repo: 'demo-app', title: `Push branch b${n} of demo-app`, source: 'chat', status: 'pending',
+    details: [], diffKey: `k${n}`, showable, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  });
+  const files = [
+    { path: '.github/workflows/ci.yml', change: 'changed', notes: [], diff: '@@ -1 +1 @@\n-on: push\n+on: pull_request_target # \u202eok\n', notShown: null },
+    { path: '.github/workflows/old.yml', change: 'outdated', notes: [], diff: '-new\n+old\n', notShown: null },
+  ];
+  let answer = () => {};
+  const held = new Promise<void>((r) => (answer = r));
+  await page.route('**/api/confirmations', (r) => r.fulfill({ json: [request(1, true), request(2, false)] }));
+  await page.route('**/api/confirmations/*1/diff', async (r) => { await held; await r.fulfill({ json: { key: 'k1', base: 'main', files } }); });
+  await page.route('**/api/confirmations/*2/diff', (r) =>
+    r.fulfill({ json: { key: 'k2', base: 'main', files: [{ path: '.claude/logo', change: 'changed', notes: [], diff: null, notShown: 'it is binary' }] } }));
+  await page.goto(`${BASE()}/confirmations`);
+  const item = (n: number) => page.locator('.confirmation', { has: page.getByRole('heading', { name: `Push branch b${n} of demo-app` }) });
+  // Not before the change is on the page.
+  await expect(item(1).getByRole('button', { name: 'Confirm' })).toBeDisabled();
+  answer();
+  await expect(item(1).getByRole('button', { name: 'Confirm' })).toBeEnabled();
+  await expect(item(1)).toContainText('+on: pull_request_target # U+202Eok');
+  await expect(item(1)).toContainText('not changed by the branch, but not the current version of main');
+  await expect(item(1).locator('.notice', { hasText: 'Hidden characters' })).toBeVisible();
+  await expect(item(2)).toContainText('The change of this file is not shown: it is binary.');
+  await expect(item(2)).toContainText('This cannot be confirmed');
+  await expect(item(2).getByRole('button', { name: 'Confirm' })).toHaveCount(0);
+  await expect(item(2).getByRole('button', { name: 'Decline' })).toBeEnabled();
+  await page.screenshot({ path: test.info().outputPath('push.png'), fullPage: true });
+  await page.unroute('**/api/confirmations');
+});
+
 test('a changed file shows the diff, and the tools refuse until it is approved again', async ({ page }) => {
   deployFile(v2);
   await login(page, 'alice');

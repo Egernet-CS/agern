@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Confirmation } from '../api/types';
-import { confirmationSource, confirmationsBanner, headReviewLine, protectedLine } from './confirmations.ts';
+import { confirmable, confirmationSource, confirmationsBanner, headReviewLine, protectedLine } from './confirmations.ts';
 
 const c = (status: Confirmation['status']) => ({ status }) as Confirmation;
 
@@ -27,4 +27,14 @@ test('what a release owner should look at', () => {
 test('who asked', () => {
   assert.equal(confirmationSource({ source: 'token', tokenName: 'laptop' }), 'Asked for with your MCP token “laptop”');
   assert.equal(confirmationSource({ source: 'chat' }), 'Asked for by the agent in your chat');
+});
+
+test('a push is confirmed only with its whole difference on the page', () => {
+  const file = { path: 'CLAUDE.md', change: 'changed' as const, diff: '+a' };
+  assert.equal(confirmable({}, undefined), 'yes');
+  assert.equal(confirmable({ diffKey: 'k', showable: true }, undefined), 'wait');
+  assert.equal(confirmable({ diffKey: 'k', showable: true }, { key: 'other', base: 'main', files: [file] }), 'wait');
+  assert.equal(confirmable({ diffKey: 'k', showable: true }, { key: 'k', base: 'main', files: [file] }), 'yes');
+  assert.equal(confirmable({ diffKey: 'k', showable: false }, undefined), 'never');
+  assert.equal(confirmable({ diffKey: 'k' }, { key: 'k', base: 'main', files: [file, { path: 'x', change: 'changed', notShown: 'it is binary' }] }), 'never');
 });

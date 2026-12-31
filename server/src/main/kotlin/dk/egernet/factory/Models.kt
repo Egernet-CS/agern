@@ -1999,4 +1999,20 @@ data class ConfirmationDto(
     val status: String, val result: String? = null, val createdAt: String, val expiresAt: String, val decidedAt: String? = null,
     /** The page about it in the web UI (a path), when there is one. */
     val link: String? = null,
+    /** Names the difference to read before confirming (`GET /api/confirmations/{id}/diff`); null when there is none. */
+    val diffKey: String? = null,
+    /** False when a part of that difference cannot be shown; it cannot be confirmed then. */
+    val showable: Boolean = true,
 )
+
+/**
+ * A protected file of a chat's push. [change]: as [RunWorkflowFileDto.change], or [SAME] when the branch changed it to what the
+ * base branch has now. [diff] from the base branch's version now to the commit's; null when same, or [notShown] says why.
+ * [path] and [diff] are untrusted text.
+ */
+@Serializable
+data class ConfirmationFileDto(val path: String, val change: String, val notes: List<String> = emptyList(), val diff: String? = null, val notShown: String? = null) {
+    companion object { const val SAME = "same" }
+}
+
+@Serializable data class ConfirmationDiffDto(val key: String, val base: String, val files: List<ConfirmationFileDto>)

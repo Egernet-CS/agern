@@ -21,6 +21,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -76,6 +77,7 @@ class AgentGitTest {
     private fun commit(file: String, text: String = "x"): String { sh("mkdir -p \"$(dirname '$file')\"; printf '%s\\n' '$text' >'$file'; git add -A; git commit -qm 'Change'"); return sh("git rev-parse HEAD") }
     private fun tip(branch: String) = runCatching { remote.tip("test-org/demo-app", branch) }.getOrNull()
     private fun waiting() = runBlocking { s.confirmations.list(alice) }.filter { it.status == ConfirmationStatus.PENDING }
+    private fun diff() = runBlocking { s.confirmations.diff(alice, UUID.fromString(waiting().single().id)) }
     private fun confirm() = runBlocking { s.confirmations.confirm(alice, UUID.fromString(waiting().single().id)) }
 
     @Test
@@ -157,6 +159,91 @@ class AgentGitTest {
         sh("git switch -qc quiet main"); commit("CLAUDE.md", "do this")
         assertContains(ok("factory_push_branch"), "Not done yet")
         assertNull(tip("quiet"))
+    }
+
+    @Test
+    fun `the person reads the change of every protected file, exactly as it would be pushed`() {
+        val files = mapOf(".github/workflows/ci.yml" to "on: push\n", ".claude/run.sh" to "echo hi\n", "AGENTS.md" to "Be nice\n", ".claude/link" to "text\n", "src/a.txt" to "a\n")
+        remote.commit("test-org/demo-app", files)
+        ok("factory_fetch")
+        sh("git switch -qc ci origin/main; git rm -q AGENTS.md; chmod +x .claude/run.sh; ln -sfn ../../etc/passwd .claude/link; mkdir -p .claude/skills; " +
+            "git update-index --add --cacheinfo 160000,$first,.claude/skills/theirs; printf 'secret of the source\\n' >src/a.txt; " +
+            "printf 'on: push\\n# a\\342\\200\\256b\\r\\n# diff --git x\\n' >.github/workflows/ci.yml; echo odd >\"\$(printf '.claude/n\\nl')\"; git add .claude/run.sh .claude/link .claude/n* .github src; git commit -qm Change")
+        assertContains(ok("factory_push_branch"), "Not done yet")
+        val c = waiting().single()
+        assertTrue(c.showable)
+        val d = diff()
+        assertEquals(c.diffKey to "main", d.key to d.base)
+        val by = d.files.associateBy { it.path }
+        assertEquals(setOf(".claude/link", ".claude/n\nl", ".claude/run.sh", ".claude/skills/theirs", ".github/workflows/ci.yml", "AGENTS.md"), by.keys)
+        assertTrue(d.files.none { it.notShown != null } && d.files.none { "secret" in it.diff!! })
+        // Hidden characters arrive as they are, for the page to write out; a carriage return is written out here.
+        assertContains(by.getValue(".github/workflows/ci.yml").diff!!, "\n on: push\n+# a\u202Eb⟨U+000D⟩\n+# diff --git x\n")
+        assertContains(by.getValue(".claude/n\nl").diff!!, "+odd\n")
+        assertEquals("deleted", by.getValue("AGENTS.md").change)
+        assertContains(by.getValue("AGENTS.md").diff!!, "\n-Be nice\n")
+        assertEquals(listOf("It was an ordinary file and becomes an executable file."), by.getValue(".claude/run.sh").notes)
+        val link = by.getValue(".claude/link")
+        assertContains(link.notes.joinToString(" "), "becomes a symbolic link. The difference shows where the link points")
+        assertContains(link.diff!!, "-text\n"); assertContains(link.diff!!, "+../../etc/passwd")
+        assertContains(by.getValue(".claude/skills/theirs").notes.joinToString(" "), "Only the commit the submodule points to is shown")
+        assertContains(by.getValue(".claude/skills/theirs").diff!!, "+Subproject commit $first")
+        // Nobody else reads it, and nobody once it is decided.
+        assertEquals("not_found", assertFailsWith<ApiException> { runBlocking { s.confirmations.diff(bob, UUID.fromString(c.id)) } }.code)
+        assertEquals(ConfirmationStatus.DONE, confirm().status)
+        assertEquals("not_found", assertFailsWith<ApiException> { runBlocking { s.confirmations.diff(alice, UUID.fromString(c.id)) } }.code)
+        runBlocking { s.confirmations.list(alice) }
+        assertEquals(0, s.db.queryOne("SELECT count(*) AS n FROM confirmation_diffs") { it.getInt("n") })
+    }
+
+    @Test
+    fun `what cannot be shown is said, and cannot be confirmed`() {
+        sh("git switch -qc big; mkdir -p .claude; printf 'a\\000b\\n' >.claude/logo; printf 'a\\377b\\n' >.claude/latin; echo fine >.claude/ok; seq 1 100000 >.claude/large; git add -A; git commit -qm Change")
+        assertContains(ok("factory_push_branch"), "cannot be confirmed as it is, because Agern cannot show the person the change of `.claude/large`, `.claude/latin`, `.claude/logo`")
+        val c = waiting().single()
+        assertFalse(c.showable)
+        val by = diff().files.associateBy { it.path }
+        assertEquals("the difference is too large", by.getValue(".claude/large").notShown)
+        for (f in listOf(".claude/logo", ".claude/latin")) assertContains(by.getValue(f).notShown!!, "binary")
+        assertTrue(by.values.all { (it.diff == null) == (it.notShown != null) })
+        assertContains(by.getValue(".claude/ok").diff!!, "+fine\n")
+        assertEquals("confirmation_not_shown", assertFailsWith<ApiException> { confirm() }.code)
+        assertNull(tip("big"))
+        assertEquals(ConfirmationStatus.DECLINED, runBlocking { s.confirmations.decline(alice, UUID.fromString(c.id)) }.status)
+    }
+
+    @Test
+    fun `a confirmation ends when main's version of a file the person compared with changes`() {
+        val old = tightened()
+        sh("git switch -qc late $old")
+        val a = commit("a.txt")
+        ok("factory_push_branch")
+        // Seen from main now: what the branch would bring back.
+        diff().files.single().let {
+            assertEquals("outdated", it.change)
+            assertContains(it.diff!!, "-on: workflow_dispatch\n+on: push\n")
+        }
+        remote.commit("test-org/demo-app", mapOf(".github/workflows/ci.yml" to "on: workflow_call\n"))
+        assertEquals(ConfirmationStatus.LAPSED, confirm().status)
+        assertNull(tip("late"))
+        ok("factory_push_branch")
+        assertEquals(ConfirmationStatus.DONE, confirm().status)
+        assertEquals(a, tip("late"))
+        // Changed by the branch, but main has the same by now.
+        ok("factory_fetch"); sh("git switch -qc same origin/main"); commit(".github/workflows/x.yml", "on: push")
+        remote.commit("test-org/demo-app", mapOf(".github/workflows/x.yml" to "on: push\n"))
+        ok("factory_push_branch")
+        assertEquals("same" to null, diff().files.single().let { it.change to it.diff })
+    }
+
+    @Test
+    fun `no request keeps the commits the server took for it`() {
+        val refs = { runner.sh(WorkPaths.broker("alice", "demo-app"), "git for-each-ref refs/agern/in") }
+        sh("git switch -qc ci"); commit("CLAUDE.md", "do this")
+        ok("factory_push_branch")
+        assertEquals("", refs())
+        assertEquals(ConfirmationStatus.DONE, confirm().status)
+        assertEquals("", refs())
     }
 
     /** main gets a stricter workflow, a new one and an ordinary file; answers the commit before that. */

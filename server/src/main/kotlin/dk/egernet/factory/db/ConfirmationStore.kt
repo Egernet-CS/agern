@@ -3,7 +3,9 @@ package dk.egernet.factory.db
 import dk.egernet.factory.AppJson
 import dk.egernet.factory.ConfirmationDetailDto
 import dk.egernet.factory.ConfirmationDto
+import dk.egernet.factory.ConfirmationFileDto
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import java.sql.ResultSet
 import java.time.Instant
 import java.util.UUID
@@ -26,6 +28,8 @@ data class ConfirmationTarget(
     val path: String? = null, val fileSha: String? = null, val dest: String? = null,
     // A chat's branch: with [headSha] and [base], in the workspace member at [directory]
     val branch: String? = null, val directory: String? = null, val protectedPaths: List<String>? = null,
+    // The difference the person reads ([ConfirmationStore.diff]), and whether all of it can be shown
+    val diffKey: String? = null, val showable: Boolean = true,
 )
 
 data class ConfirmationRecord(
@@ -37,11 +41,14 @@ data class ConfirmationRecord(
         id.toString(), kind, repo, target.title, target.details, target.warnings,
         source = if (tokenName != null) "token" else "chat", sessionId = sessionId?.toString(), tokenName = tokenName,
         status = status, result = result, createdAt = createdAt.iso(), expiresAt = expiresAt.iso(), decidedAt = decidedAt?.iso(), link = target.link,
+        diffKey = target.diffKey, showable = target.showable,
     )
 }
 
 /** Requests that wait for a person (docs/ARCHITECTURE.md §7 "Confirmations"). Every way out of `pending` is taken once. */
 class ConfirmationStore(private val db: Db) {
+    private val filesSer = ListSerializer(ConfirmationFileDto.serializer())
+
     private fun map(rs: ResultSet) = ConfirmationRecord(
         rs.uuid("id"), rs.getString("kind"), rs.getString("repo"), rs.uuid("owner_id"), rs.uuidOrNull("session_id"), rs.getString("token_name"),
         AppJson.decodeFromString(ConfirmationTarget.serializer(), rs.getString("target")), rs.getString("status"), rs.getString("result"),
@@ -50,14 +57,22 @@ class ConfirmationStore(private val db: Db) {
 
     fun create(
         kind: String, repo: String, ownerId: UUID, sessionId: UUID?, tokenName: String?, target: ConfirmationTarget, now: Instant, expiresAt: Instant,
+        files: List<ConfirmationFileDto>? = null,
     ): ConfirmationRecord {
         val id = UUID.randomUUID()
         db.update(
             "INSERT INTO confirmations(id, kind, repo, owner_id, session_id, token_name, target, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             id, kind, repo, ownerId, sessionId, tokenName, JsonbParam(AppJson.encodeToString(ConfirmationTarget.serializer(), target)), now, expiresAt,
         )
+        // Without it the request cannot be confirmed on the page, so a failure in between does no harm.
+        if (files != null) db.update("INSERT INTO confirmation_diffs(confirmation_id, files) VALUES (?, ?)", id, JsonbParam(AppJson.encodeToString(filesSer, files)))
         return get(id)!!
     }
+
+    /** What the person reads before they confirm [id], as long as it waits. */
+    fun diff(id: UUID): List<ConfirmationFileDto>? = db.queryOne(
+        "SELECT d.files FROM confirmation_diffs d JOIN confirmations c ON c.id = d.confirmation_id WHERE c.id = ? AND c.status = 'pending'", id,
+    ) { AppJson.decodeFromString(filesSer, it.getString("files")) }
 
     fun get(id: UUID): ConfirmationRecord? = db.queryOne("SELECT * FROM confirmations WHERE id = ?", id, map = ::map)
 
@@ -79,9 +94,13 @@ class ConfirmationStore(private val db: Db) {
     fun finish(id: UUID, status: String, result: String?) =
         db.update("UPDATE confirmations SET status = ?, result = ? WHERE id = ? AND status = 'running'", status, result, id)
 
-    fun expire(now: Instant) = db.update(
-        "UPDATE confirmations SET status = 'expired', result = 'Nobody confirmed it in time; nothing was done.' WHERE status = 'pending' AND expires_at <= ?", now,
-    )
+    /** Also drops the differences of what is decided: they may be private code, and nobody reads them again. */
+    fun expire(now: Instant) {
+        db.update(
+            "UPDATE confirmations SET status = 'expired', result = 'Nobody confirmed it in time; nothing was done.' WHERE status = 'pending' AND expires_at <= ?", now,
+        )
+        db.update("DELETE FROM confirmation_diffs d USING confirmations c WHERE c.id = d.confirmation_id AND c.status <> 'pending'")
+    }
 
     /** What was at work when the server stopped has an unknown outcome; old decided ones are removed. */
     fun recoverAfterRestart(before: Instant) {
