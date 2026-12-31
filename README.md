@@ -224,7 +224,7 @@ deletes them). Agents can do everything the token permits.
 
 - A login lasts 12 hours without use and 7 days at most. Settings › Sign-in security shows where you are
   signed in and signs any of it out at once.
-- Only a computer Agern knows can start, write or change anything as you; a stolen session cookie can only read. A
+- Only a computer Agern knows can see, start or change anything as you; a stolen session cookie alone shows nothing. A
   computer becomes known with a code from your authenticator app, at login or when Agern asks for it, and is
   forgotten after 30 days without use and after 90 days in any case. Settings lists them and forgets any at once.
 - Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and

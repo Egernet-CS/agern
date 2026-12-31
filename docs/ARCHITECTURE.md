@@ -209,7 +209,7 @@ GitHub token or Claude credential; replacing the authenticator app; and the Admi
 Without it the answer is 403 `step_up_required`; the web UI asks for a code (`POST /api/auth/step-up`) and repeats the
 request. Taking something back (revoke, decline, sign out) never needs it.
 
-**Known computers.** A session cookie alone can read, and nothing else. Every request under `/api` that changes something
+**Known computers.** A session cookie alone can do nothing: not read, not listen, not change. Every request under `/api`
 must also be signed by a key only the browser on a known computer has (`auth/KnownDevices.kt`, `web/src/lib/device.ts`).
 - *The key.* The browser makes an ECDSA P-256 pair whose private half no script can export, and keeps it in IndexedDB. The
   server stores the public half (`known_devices`, V57) only together with a code: at the login's second factor, or later in
@@ -218,18 +218,29 @@ must also be signed by a key only the browser on a known computer has (`auth/Kno
 - *The proof.* `X-Agern-Proof: <key id>.<time in ms>.<nonce>.<SHA-256 of the body, hex>.<signature, base64url>`; the key id
   is the SHA-256 of the public key. Signed are these lines, joined by `\n`: `agern-request-v1`, the method, the path with its
   query as sent, the body's hash, the time, the nonce and the id of the session. The time is the server's, which the browser
-  learns from `GET /api/auth/device`. A proof is accepted once, for five minutes (a proxy may hold an upload back that long),
-  and never from before the server's start: used nonces are in memory. The body is hashed while it is read; an upload that
-  turns out to be another one is thrown away.
+  learns from `GET /api/auth/device`. A proof is accepted once: a read (`GET`) within a minute, anything else within five (a
+  proxy may hold an upload back that long), and never from before the server's start: used nonces are in memory. The body is hashed while it is read; an upload that
+  turns out to be another one is thrown away. Checking one costs a fraction of a millisecond and one indexed query; use is
+  written at most once a minute.
+- *Never in an address*, where proxies would log it and the browser keep it. What cannot send a header of ours: a WebSocket
+  offers the protocols `agern` and the proof (`Sec-WebSocket-Protocol`; the server accepts `agern`); images, screenshots,
+  icons and attachments are fetched and shown from memory (`web/src/components/ui/ApiFile.tsx`); a project file, which may be
+  many gigabytes, is saved by the browser from a form whose field `proof` carries it (`FORM_ROUTES`).
 - *Refused* is 403 `unknown_device`, before the handler runs. The web UI makes one new proof (another tab may have signed in
-  again), then asks for the code and repeats the request; what was typed in a chat stays in its box until it is sent.
-- *Deny by default.* `DeviceGuard` covers every route; the exceptions are named in `UNPROVED_ROUTES`: login, its second
-  factor, logout, registering a computer, and the host-local `/api/internal/upgrade`, which has no session. A test goes
-  through all routes. WebSockets take nothing from the browser, so opening one needs no proof. `/mcp` ignores cookies and is
+  again), then hides the page behind one dialog that asks for the code. Reads and sockets wait for it and go on by
+  themselves; after "Cancel" the dialog rests, nothing asks again, and changes that were waiting are not done. What was typed
+  is kept. The dialog is not modal, so that password managers can put their own buttons beside its fields.
+- *Deny by default.* `DeviceGuard` covers every route; reads included; the exceptions are named in `UNPROVED_ROUTES`:
+  `/api/health`, `/api/auth/providers`, login, its second factor, logout, `/api/auth/device`, and the host-local
+  `/api/internal/…`, which have no session. So a copied cookie learns the id of its session and that the computer is unknown,
+  not even whose it is. A test goes through all routes. `/mcp` ignores cookies and is
   not concerned: agents have their own grants, for personal tokens see §7.
 - *Forgotten* after 30 days without use and 90 days after the last code; at once by "Forget" in Settings, "Sign out
-  everywhere", an admin's 2FA reset and a closed account. A new authenticator app or new recovery codes forget the others.
-- *Browsers that store nothing* (some private windows) keep the key until the page is reloaded and are asked again then.
+  everywhere", an admin's 2FA reset and a closed account. Its WebSockets close with code 4403. A new authenticator app or new recovery codes forget the others.
+- *Browsers that store nothing* (some private windows) keep the key until the page is reloaded and are asked again then, and
+  in every new tab.
+- *Caches.* Answers carry `Cache-Control: private, no-store`, files too; only the frontend itself, which is the same for
+  everybody, may be cached. There is no service worker.
 - There is no setting for it. It is off only where the second factor is: `FACTORY_2FA=off`, which needs `FACTORY_AUTH=dev`
   and which `agern doctor` reports as a fault.
 - What it does not stop: somebody at the unlocked computer, a copy of the whole browser profile, and a script running in
@@ -5515,7 +5526,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `DELETE /api/projects/{repo}/file-uploads/{id}` | → 204 | admin or file manager; discards the upload and its bytes |
 | `PUT /api/projects/{repo}/files/{id}` | `{ note?, downloadable? }` → `ProjectFile` | admin or file manager; an empty `note` removes it, an absent field stays. Audit `project_file_updated` when something changed |
 | `DELETE /api/projects/{repo}/files/{id}` | → 204 | admin or file manager; the row, its `current` link and, when no other file has that content, its bytes. Runs already started keep their snapshot. Audit `project_file_deleted` |
-| `GET /api/projects/{repo}/files/{id}/content` | → bytes | anyone who can see the project, only when the file is `downloadable` (403 `download_disabled`). The only route that returns a project file's bytes: `application/octet-stream`, `Content-Disposition: attachment` with the last segment of the name, `nosniff`, `Cache-Control: private, no-store` and the attachments' sandboxing CSP; streamed from disk. Audit `project_file_downloaded` |
+| `GET`, `POST /api/projects/{repo}/files/{id}/content` | (form: `proof`) → bytes | `POST` is the same as a form the browser saves, without `X-Factory-Request` (§4 "Known computers"); anyone who can see the project, only when the file is `downloadable` (403 `download_disabled`). The only route that returns a project file's bytes: `application/octet-stream`, `Content-Disposition: attachment` with the last segment of the name, `nosniff`, `Cache-Control: private, no-store` and the attachments' sandboxing CSP; streamed from disk. Audit `project_file_downloaded` |
 | `PUT /api/projects/{repo}/file-managers` | `{ usernames: string[] }` → `ProjectFiles` | admin (404 when the admin cannot see the project, then 403). Replaces the repository's file managers list (at most 100; 400 naming unknown usernames). Audit `project_file_managers_changed` |
 | `POST /api/projects/{repo}/deploy/targets/{name}/check` | → `DeployCheck` | admin. Connects, verifies the host key, authenticates and disconnects; runs no command. 409 `deploy_disabled` (`FACTORY_DEPLOY=off`), `deploy_not_approved`, `deploy_key_missing`, `deploy_busy` (an operation runs on the target); 404 unknown target. Connection problems are `200` with `ok: false` |
 | `GET /api/projects/{repo}/runs` | → `Run[]` | newest first; checks the project's runs for pull requests merged or closed on GitHub in the background (the answer does not wait; §6 "Pull requests merged or closed on GitHub") |
@@ -5646,7 +5657,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 - Serving: only the four raster image types are served as what they are, `Content-Disposition: inline`;
   everything else (SVG, HTML, PDF, …) is `application/octet-stream` with `Content-Disposition: attachment`.
   Always `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; img-src 'self';
-  style-src 'unsafe-inline'; sandbox`, `Cross-Origin-Resource-Policy: same-origin`, private immutable caching.
+  style-src 'unsafe-inline'; sandbox`, `Cross-Origin-Resource-Policy: same-origin`, never cached.
 - Uploads never sent are deleted after 24 hours (and right away when the composer removes them or the page
   is left).
 
@@ -5707,8 +5718,8 @@ card and in the project header (§10). Agern stores it, since GitHub has no per-
   headers as attachments (`nosniff`, the script-less CSP, same-origin CORP, `Content-Disposition: inline`, file name
   `<repo>-icon.<ext>`, `svg` for SVG). An SVG gets `Content-Type: image/svg+xml` and the stricter CSP
   `default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`: opened directly in a tab it can run no
-  script and load nothing from any origin, while embedded raster `data:` images still render. `Cache-Control` is
-  `private, max-age=31536000, immutable` only when `v` equals the current version, else `private, no-cache`. The web
+  script and load nothing from any origin, while embedded raster `data:` images still render. It is never cached (`private, no-store`);
+  `v` tells versions apart. The web
   shows icons only through `<img>` (never inline SVG, `<object>`, `<embed>` or `<iframe>`), where browsers run no
   script and load nothing external anyway.
 
@@ -5761,7 +5772,10 @@ On success the caller's visibility cache knows the repository at once (`Access.f
 <t>])`) is written. A failed creation emits and audits nothing. Workspaces are out of scope: a new project is one
 repository. A generated repository's content arrives shortly after GitHub answers; Agern does not wait for it.
 
-### WebSockets (cookie-authenticated)
+### WebSockets (cookie-authenticated, from a known computer)
+
+Both need a proof as their second protocol, `Sec-WebSocket-Protocol: agern, <proof>` (§4 "Known computers"; 403 otherwise), and
+close with 4401 when the session ends and 4403 when the computer is forgotten.
 
 - `GET /api/ws/sessions/{id}?after=<seq>` — replays persisted events with `seq > after`, then
   streams live. Frames are `Event` JSON. Live-only partial deltas are sent as
