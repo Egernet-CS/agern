@@ -465,12 +465,18 @@ class KnownDevicesTest {
     @Test
     fun `a socket closes when its computer runs out or everything is signed out`() = testApplication {
         application { agernModule(s) }
-        val feed = socket("/api/ws/feed", read("/api/ws/feed"))
+        s.users.setGithub(alice.id, "alice", s.box.encrypt("fake-alice", "alice"))
+        val chat = s.sessions.create("demo-app", "chat", "opus", "idle", alice.id, null)
+        s.agents.publish(chat.id, "system", kotlinx.serialization.json.buildJsonObject { })
+        val path = "/api/ws/sessions/${chat.id}?after=0"
+        // The first frame says that the server is past its own check of whether the computer is still known.
+        suspend fun open() = socket(path, read(path)).also { withTimeout(5_000) { it.incoming.receive() } }
+        val feed = open()
         s.db.update("UPDATE known_devices SET proved_at = ?", clock.instant().minus(Duration.ofDays(91)))
         s.accounts.endExpiredSessions()
         assertEquals(4403, withTimeout(5_000) { feed.closeReason.await() }!!.code.toInt())
         restore()
-        val again = socket("/api/ws/feed", read("/api/ws/feed"))
+        val again = open()
         assertEquals(204, createClient { }.signed("DELETE", "/api/me/sessions").status.value)
         assertEquals(4401, withTimeout(5_000) { again.closeReason.await() }!!.code.toInt())
     }
