@@ -320,8 +320,8 @@ class KnownDeviceStore(private val db: Db) {
     fun delete(userId: UUID, id: UUID): KnownDevice? =
         db.queryOne("DELETE FROM known_devices WHERE user_id = ? AND id = ? RETURNING *", userId, id, map = ::map)
 
-    fun deleteAllFor(userId: UUID, keepKey: String?): Int =
-        db.update("DELETE FROM known_devices WHERE user_id = ? AND (?::text IS NULL OR key_id <> ?)", userId, keepKey, keepKey)
+    fun deleteAllFor(userId: UUID, keepKey: String?): List<KnownDevice> =
+        db.query("DELETE FROM known_devices WHERE user_id = ? AND (?::text IS NULL OR key_id <> ?) RETURNING *", userId, keepKey, keepKey, map = ::map)
 
     fun deleteExpired(unusedSince: Instant, provedBefore: Instant): List<KnownDevice> =
         db.query("DELETE FROM known_devices WHERE last_used_at <= ? OR proved_at <= ? RETURNING *", unusedSince, provedBefore, map = ::map)

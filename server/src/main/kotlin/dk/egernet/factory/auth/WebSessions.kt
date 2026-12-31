@@ -8,14 +8,13 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The web sessions (docs/ARCHITECTURE.md §4 "Sessions") and the sockets opened in them. Every way a session ends goes
  * through here, so its sockets always end with it.
  */
 class WebSessions(private val cfg: Config, private val store: WebSessionStore, private val clock: Clock) {
-    private val sockets = ConcurrentHashMap<UUID, MutableSet<() -> Unit>>()
+    private val sockets = EndCalls()
 
     private fun idleSince(now: Instant) = now.minus(Duration.ofMinutes(cfg.sessionIdleMinutes))
 
@@ -44,30 +43,21 @@ class WebSessions(private val cfg: Config, private val store: WebSessionStore, p
     /** Until when [s] needs no further second factor; null when it does now. */
     fun secondFactorUntil(s: WebSession): Instant? = s.secondFactorAt?.plus(FRESH)?.takeIf { it.isAfter(clock.instant()) }
 
-    fun end(id: UUID): Boolean = store.delete(id).also { closeSockets(id) }
+    fun end(id: UUID): Boolean = store.delete(id).also { sockets.ended(id) }
 
-    fun endAll(userId: UUID, keep: UUID? = null): Int = store.deleteAllFor(userId, keep).onEach { closeSockets(it.id) }.size
+    fun endAll(userId: UUID, keep: UUID? = null): Int = store.deleteAllFor(userId, keep).onEach { sockets.ended(it.id) }.size
 
     /** Ends what ran out; returns the full sessions among them. */
     fun endExpired(): List<WebSession> {
         val now = clock.instant()
-        val ended = store.deleteExpired(now, idleSince(now)).onEach { closeSockets(it.id) }
+        val ended = store.deleteExpired(now, idleSince(now)).onEach { sockets.ended(it.id) }
         return ended.filter { it.stage == FULL }
     }
 
     /**
      * Calls [close] when session [id] ends, at once if it already has. Close the answer when the socket is gone.
      */
-    fun onEnd(id: UUID, close: () -> Unit): AutoCloseable {
-        sockets.compute(id) { _, set -> (set ?: ConcurrentHashMap.newKeySet()).also { it += close } }
-        // Ended between the check of the cookie and here: nobody else will call it.
-        if (store.get(id) == null) closeSockets(id)
-        return AutoCloseable { sockets.computeIfPresent(id) { _, set -> set.apply { remove(close) }.takeIf { it.isNotEmpty() } } }
-    }
-
-    private fun closeSockets(id: UUID) {
-        sockets.remove(id)?.forEach { runCatching(it) }
-    }
+    fun onEnd(id: UUID, close: () -> Unit): AutoCloseable = sockets.add(id, { store.get(id) != null }, close)
 
     companion object {
         const val FULL = "full"

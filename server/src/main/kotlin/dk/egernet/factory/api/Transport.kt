@@ -141,6 +141,8 @@ val SecurityHeaders = createApplicationPlugin("AgernSecurityHeaders", ::Security
         default("X-Frame-Options", "DENY")
         default("Referrer-Policy", "same-origin")
         default("Cross-Origin-Opener-Policy", "same-origin")
+        // No cache keeps an answer: a shared one could give it to others, the browser's own to a computer no longer known.
+        default(HttpHeaders.CacheControl, "private, no-store")
         default("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         if (cfg.secureCookies && call.connection(cfg).secure) default(HttpHeaders.StrictTransportSecurity, "max-age=31536000")
     }

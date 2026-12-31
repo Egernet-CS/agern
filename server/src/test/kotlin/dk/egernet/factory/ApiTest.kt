@@ -153,7 +153,7 @@ class TwoFactorApiTest {
     @Test
     fun `session id rotates when the session becomes full`() = testApplication {
         application { agernModule(world.services) }
-        val c = createClient { }
+        val c = createClient { }.known(world.services)
         val r1 = c.postJson("/api/auth/login", """{"username":"bob","password":"pw-b"}""")
         val pending = r1.headers.getAll("Set-Cookie")!!.first { it.startsWith("agern_session=") }.substringBefore(';')
         assertTrue(r1.headers["Set-Cookie"]!!.contains("HttpOnly"))

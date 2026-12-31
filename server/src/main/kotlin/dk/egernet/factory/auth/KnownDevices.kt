@@ -17,14 +17,16 @@ import java.util.UUID
 
 /**
  * The computers Agern knows (docs/ARCHITECTURE.md §4 "Known computers"). A browser keeps a private key it cannot hand out;
- * its public half is stored here together with a second factor, and every request that changes something is signed with it.
- * So a copied session cookie can read, never act.
+ * its public half is stored here together with a second factor, and every request is signed with it. So a copied session
+ * cookie can neither read nor act.
  */
 class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock) {
     /** A proof from before this start is refused: [seen] did not survive it. */
     private val started = clock.instant().toEpochMilli()
-    /** The nonces of accepted proofs, oldest first, for as long as their proofs could be accepted again. */
+    /** The nonces of accepted proofs, oldest first, for as long as their proofs could be accepted again: of reads and of changes. */
+    private val seenReads = LinkedHashMap<String, Instant>()
     private val seen = LinkedHashMap<String, Instant>()
+    private val sockets = EndCalls()
     private val reported = LinkedHashMap<UUID, Instant>()
 
     sealed interface Check
@@ -35,7 +37,7 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
     /** Remembers the browser behind [key], whose user just proved the second factor; true when it was not known before. */
     fun add(userId: UUID, key: Key, remote: String?, userAgent: String?): Boolean {
         val now = clock.instant()
-        store.deleteExpired(now.minus(IDLE), now.minus(MAX_AGE))
+        removeExpired()
         return store.put(KnownDevice(UUID.randomUUID(), userId, key.id, key.encoded, userAgent?.take(300), remote, now, now, now))
     }
 
@@ -45,15 +47,20 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
 
     fun expiresAt(d: KnownDevice): Instant = minOf(d.lastUsedAt.plus(IDLE), d.provedAt.plus(MAX_AGE))
 
-    fun remove(userId: UUID, id: UUID): KnownDevice? = store.delete(userId, id)
+    fun remove(userId: UUID, id: UUID): KnownDevice? = store.delete(userId, id)?.also { sockets.ended(it.id) }
 
     /** Forgets every computer of [userId] except the one with key [keep]; returns how many. */
-    fun removeAll(userId: UUID, keep: String? = null): Int = store.deleteAllFor(userId, keep)
+    fun removeAll(userId: UUID, keep: String? = null): Int = store.deleteAllFor(userId, keep).onEach { sockets.ended(it.id) }.size
 
     /** Forgets and returns those that ran out. */
-    fun removeExpired(): List<KnownDevice> = clock.instant().let { store.deleteExpired(it.minus(IDLE), it.minus(MAX_AGE)) }
+    fun removeExpired(): List<KnownDevice> =
+        clock.instant().let { store.deleteExpired(it.minus(IDLE), it.minus(MAX_AGE)) }.onEach { sockets.ended(it.id) }
 
-    /** Checks [proof], the `X-Agern-Proof` header of a request [method] [uri] made in [session]. */
+    /** Calls [close] when [device] is forgotten, at once if it already is. Close the answer when the socket is gone. */
+    fun onForget(device: KnownDevice, close: () -> Unit): AutoCloseable =
+        sockets.add(device.id, { store.find(device.userId, device.keyId)?.id == device.id }, close)
+
+    /** Checks [proof], sent with a request [method] [uri] made in [session]. */
     fun check(proof: String?, method: String, uri: String, session: WebSession, remote: String?): Check {
         val parts = proof?.take(1000)?.split('.') ?: return Refused("no proof")
         if (parts.size != 5) return Refused("malformed proof")
@@ -61,8 +68,10 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
         val at = time.toLongOrNull() ?: return Refused("malformed proof")
         if (nonce.length !in 16..64) return Refused("malformed proof")
         val now = clock.instant()
+        val read = method == "GET"
+        val valid = if (read) VALID_READ else VALID
         val device = find(session.userId, keyId) ?: return Refused("unknown computer")
-        if (at < maxOf(now.minus(VALID).toEpochMilli(), started) || at > now.plus(AHEAD).toEpochMilli()) return Refused("proof out of date")
+        if (at < maxOf(now.minus(valid).toEpochMilli(), started) || at > now.plus(AHEAD).toEpochMilli()) return Refused("proof out of date")
         val signed = listOf(CONTEXT, method, uri, body, time, nonce, session.id.toString()).joinToString("\n")
         val good = runCatching {
             Signature.getInstance("SHA256withECDSAinP1363Format").run {
@@ -73,13 +82,13 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
         }.getOrDefault(false)
         if (!good) return Refused("wrong signature")
         // Last, so only a holder of a known key can fill the memory.
-        if (!firstUse("$keyId.$nonce", now)) return Refused("proof used before")
+        if (!firstUse(if (read) seenReads else seen, "$nonce.$keyId", now, valid)) return Refused("proof used before")
         if (Duration.between(device.lastUsedAt, now) >= Duration.ofMinutes(1)) store.touch(device.id, now, remote)
         return Proved(device, body)
     }
 
-    private fun firstUse(nonce: String, now: Instant): Boolean = synchronized(seen) {
-        forget(seen, now.minus(VALID).minus(AHEAD))
+    private fun firstUse(seen: LinkedHashMap<String, Instant>, nonce: String, now: Instant, valid: Duration): Boolean = synchronized(seen) {
+        forget(seen, now.minus(valid).minus(AHEAD))
         seen.putIfAbsent(nonce, now) == null
     }
 
@@ -116,6 +125,10 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
 
     companion object {
         const val HEADER = "X-Agern-Proof"
+        /** A browser can send no header of its own with a WebSocket: the proof is the second protocol it offers after this one. */
+        const val PROTOCOL = "agern"
+        /** The field of a form that carries the proof: a download the browser saves itself. */
+        const val FIELD = "proof"
         /** The first line of what is signed (web/src/lib/device.ts): the key signs nothing else. */
         const val CONTEXT = "agern-request-v1"
         /** Forgotten after this long without use, and this long after its code in any case. */
@@ -123,6 +136,8 @@ class KnownDevices(private val store: KnownDeviceStore, private val clock: Clock
         val MAX_AGE: Duration = Duration.ofDays(90)
         /** How old a proof may be: a proxy may hold an upload back until it has all of it. */
         val VALID: Duration = Duration.ofMinutes(5)
+        /** The same for a read, which has no body to wait for. */
+        val VALID_READ: Duration = Duration.ofMinutes(1)
         /** How far a proof may be ahead: the browser counts from the server's time. */
         val AHEAD: Duration = Duration.ofSeconds(10)
     }

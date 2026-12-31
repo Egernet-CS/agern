@@ -8,9 +8,9 @@ import io.ktor.client.plugins.cookies.cookies
 import io.ktor.client.plugins.plugin
 import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.plugins.cookies.HttpCookies
-import io.ktor.http.HttpMethod
 import io.ktor.http.content.OutgoingContent
 import io.ktor.http.encodedPath
+import io.ktor.http.isWebsocket
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
@@ -31,21 +31,23 @@ class ComputerKey {
     }
 }
 
-/** This client is a computer its user made known: every change it sends in a full session is signed. */
+/** This client is a computer its user made known: everything it sends in a full session is signed. */
 fun HttpClient.known(s: Services, key: ComputerKey = ComputerKey()): HttpClient = apply {
     plugin(HttpSend).intercept { r ->
         val value = r.headers["Cookie"]?.substringAfter("agern_session=", "")?.substringBefore(';')?.ifEmpty { null }
             ?: pluginOrNull(HttpCookies)?.let { cookies("http://localhost/").firstOrNull { it.name == "agern_session" }?.value }
         val session = value?.let { s.webSessions.find(it) }?.takeIf { it.stage == "full" }
-        if (session != null && r.method != HttpMethod.Get) {
+        if (session != null) {
             if (s.knownDevices.find(session.userId, key.id) == null) s.knownDevices.add(session.userId, KnownDevices.Key.of(key.spki), null, null)
-            val body = when (val b = r.body) {
+            val socket = r.url.protocol.isWebsocket()
+            val body = if (socket) "" else when (val b = r.body) {
                 is OutgoingContent.ByteArrayContent -> b.bytes().decodeToString()
                 is OutgoingContent.NoContent -> ""
                 else -> error("cannot sign a ${b::class}")
             }
             val query = r.url.encodedParameters.build().let { p -> p.entries().joinToString("&") { (k, v) -> "$k=${v.first()}" } }
-            r.headers.append(KnownDevices.HEADER, key.proof(r.method.value, r.url.encodedPath + if (query.isEmpty()) "" else "?$query", body, session.id, s.clock.millis()))
+            val proof = key.proof(r.method.value, r.url.encodedPath + if (query.isEmpty()) "" else "?$query", body, session.id, s.clock.millis())
+            if (socket) r.headers.append("Sec-WebSocket-Protocol", "agern, $proof") else r.headers.append(KnownDevices.HEADER, proof)
         }
         execute(r)
     }

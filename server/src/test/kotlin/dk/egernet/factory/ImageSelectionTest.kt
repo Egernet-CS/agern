@@ -184,7 +184,7 @@ class ImageSelectionTest {
         assertEquals("nosniff", r.headers["X-Content-Type-Options"])
         assertEquals("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox", r.headers["Content-Security-Policy"])
         assertEquals("same-origin", r.headers["Cross-Origin-Resource-Policy"])
-        assertEquals("private, max-age=31536000, immutable", r.headers["Cache-Control"])
+        assertEquals("private, no-store", r.headers["Cache-Control"])
         assertTrue(r.headers["Content-Disposition"]!!.startsWith("inline; filename=\"app-icon-"))
 
         assertEquals(404, bob.get("/api/images/${privIds[0]}").status.value)

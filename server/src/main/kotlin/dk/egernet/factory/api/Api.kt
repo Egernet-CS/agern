@@ -240,10 +240,10 @@ private fun ApplicationCall.requireAdminStepUp(s: Services): UserRecord =
 private fun ApplicationCall.remote(s: Services): String = connection(s.cfg).address
 
 /** The known computer this request was signed by. */
-private val DeviceKeyId = AttributeKey<String>("agern.device")
+private val DeviceOfCall = AttributeKey<KnownDevice>("agern.device")
 
 /** Refuses a request that is not signed by a computer its user made known (docs/ARCHITECTURE.md §4 "Known computers"). */
-private fun ApplicationCall.requireKnownDevice(s: Services) {
+private fun ApplicationCall.requireKnownDevice(s: Services, proof: String?) {
     // Without a second factor there is no code to type: development only.
     if (!s.cfg.twoFactorRequired) return
     val (ws, u) = requireSession(s)
@@ -251,12 +251,11 @@ private fun ApplicationCall.requireKnownDevice(s: Services) {
         if (s.knownDevices.worthReporting(ws.id)) audit(s, u, "device_refused", "$reason: ${request.httpMethod.value} ${request.path().take(200)}")
         return unknownDevice()
     }
-    val proof = request.headers.getAll(KnownDevices.HEADER)?.singleOrNull()
     when (val c = s.knownDevices.check(proof, request.httpMethod.value, request.uri, ws, remote(s))) {
         is KnownDevices.Refused -> throw refuse(c.reason)
         is KnownDevices.Proved -> {
             attributes.put(ProvedBodyKey, ProvedBody(c.bodySha256) { refuse("another body than was signed") })
-            attributes.put(DeviceKeyId, c.device.keyId)
+            attributes.put(DeviceOfCall, c.device)
         }
     }
 }
@@ -340,7 +339,7 @@ fun Application.installApi(s: Services) {
         route("/api") {
             // On the route, not on the path as it was spelled: the router also accepts `//api/…` and `/%61pi/…`.
             install(CsrfGuard)
-            install(DeviceGuard) { requireKnownDevice = { it.requireKnownDevice(s) } }
+            install(DeviceGuard) { requireKnownDevice = { call, proof -> call.requireKnownDevice(s, proof) } }
             get("/health") { call.respond(HealthDto("ok", BuildInfo.version, "agern")) }
             // Host-local, unauthenticated: is a restart safe now? Read by `agern upgrade` / the upgrade timer
             // (docs/ARCHITECTURE.md §9). Anyone else gets the generic 404.
@@ -608,7 +607,7 @@ private fun ApplicationCall.endOtherSessions(s: Services, why: String) {
     val (ws, u) = requireSession(s)
     val n = s.webSessions.endAll(u.id, keep = ws.id)
     if (n > 0) audit(s, u, "sessions_ended", "$n other(s): $why")
-    forgetDevices(s, u, why, keep = attributes.getOrNull(DeviceKeyId))
+    forgetDevices(s, u, why, keep = attributes.getOrNull(DeviceOfCall)?.keyId)
 }
 
 private fun ApplicationCall.forgetDevices(s: Services, u: UserRecord, why: String, keep: String? = null) {
@@ -987,11 +986,8 @@ private fun Route.projectRoutes(s: Services) {
         val bytes = s.factory.projectIconData(m.repo)
         // Only the four raster types and validated SVGs are ever served; an SVG gets a CSP without any network access.
         if (bytes == null || m.mediaType !in ProjectIcons.STORED_TYPES) throw notFound("Icon not found")
-        // Immutable only for the current version's URL; a stale or missing `v` must revalidate.
-        val current = call.request.queryParameters["v"] == ProjectIcons.version(m.sha256)
         call.respondStoredFile(
             bytes, m.mediaType, "inline", "${m.repo}-icon.${ProjectIcons.extension(m.mediaType)}",
-            cacheControl = if (current) IMMUTABLE else "private, no-cache",
             csp = if (m.mediaType == SvgIcons.MEDIA_TYPE) ProjectIcons.SVG_CSP else STORED_FILE_CSP,
         )
     }
@@ -1060,8 +1056,8 @@ private fun Route.projectFileRoutes(s: Services) {
         withContext(Dispatchers.IO) { pf.delete(u, repo, id, call.remote(s)) }
         call.respond(HttpStatusCode.NoContent)
     }
-    // The only route that returns a project file's bytes: an opaque download, streamed from disk.
-    get("/projects/{repo}/files/{id}/content") {
+    // The only route that returns a project file's bytes: an opaque download, streamed from disk. The web UI sends a form.
+    suspend fun RoutingContext.download() {
         val u = call.requireUser(s)
         val repo = repoParam(s)
         val id = uuidParam("id")
@@ -1076,6 +1072,8 @@ private fun Route.projectFileRoutes(s: Services) {
             }
         }
     }
+    get("/projects/{repo}/files/{id}/content") { download() }
+    post("/projects/{repo}/files/{id}/content") { download() }
     put("/projects/{repo}/file-managers") {
         val u = call.requireUser(s)
         val repo = repoParam(s)
@@ -1531,24 +1529,20 @@ internal suspend fun readLimited(ch: io.ktor.utils.io.ByteReadChannel, max: Long
     return out.toByteArray()
 }
 
-/** Cache-Control for stored bytes that never change under their URL. */
-private const val IMMUTABLE = "private, max-age=31536000, immutable"
-
 /** The CSP of stored files: no script, nothing loaded except images from our origin, sandboxed. */
 private const val STORED_FILE_CSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
 
 /**
  * Sends stored bytes (attachments, screenshots, generated images) with the headers that keep them inert in our origin:
- * no sniffing, a CSP without script, same-origin only, cached privately (the bytes of an id never change).
+ * no sniffing, a CSP without script, same-origin only, kept in no cache.
  */
 private suspend fun ApplicationCall.respondStoredFile(
-    bytes: ByteArray, mediaType: String, disposition: String, name: String, cacheControl: String = IMMUTABLE,
-    csp: String = STORED_FILE_CSP,
+    bytes: ByteArray, mediaType: String, disposition: String, name: String, csp: String = STORED_FILE_CSP,
 ) {
     response.header("X-Content-Type-Options", "nosniff")
     response.header("Content-Security-Policy", csp)
     response.header("Cross-Origin-Resource-Policy", "same-origin")
-    response.header(HttpHeaders.CacheControl, cacheControl)
+    response.header(HttpHeaders.CacheControl, "private, no-store")
     response.header(HttpHeaders.ContentDisposition, contentDisposition(disposition, name))
     respondBytes(bytes, ContentType.parse(mediaType))
 }
@@ -1753,16 +1747,23 @@ private const val SESSION_CLOSED: Short = 4404
 /** WebSocket close code when the login the socket was opened with ended. */
 private const val SIGNED_OUT: Short = 4401
 
-/** Closes this socket the moment the web session it was opened with ends, however that happens. */
+/** WebSocket close code when the computer the socket was opened from was forgotten. */
+private const val UNKNOWN_DEVICE: Short = 4403
+
+/** Closes this socket the moment the web session or the known computer it was opened with ends, however that happens. */
 private fun io.ktor.server.websocket.DefaultWebSocketServerSession.endWithSession(s: Services) {
-    val registration = s.webSessions.onEnd(call.requireSession(s).first.id) {
+    fun end(code: Short, why: String) {
         s.scope.launch {
-            withTimeoutOrNull(2_000) { close(CloseReason(SIGNED_OUT, "signed out")) }
+            withTimeoutOrNull(2_000) { close(CloseReason(code, why)) }
             // A client that does not answer the close gets nothing more either.
             this@endWithSession.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         }
     }
-    coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { registration.close() }
+    val registrations = listOfNotNull(
+        s.webSessions.onEnd(call.requireSession(s).first.id) { end(SIGNED_OUT, "signed out") },
+        call.attributes.getOrNull(DeviceOfCall)?.let { d -> s.knownDevices.onForget(d) { end(UNKNOWN_DEVICE, "unknown computer") } },
+    )
+    coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { registrations.forEach { it.close() } }
 }
 
 private fun Route.wsRoutes(s: Services) {
@@ -1772,6 +1773,8 @@ private fun Route.wsRoutes(s: Services) {
             onCall { call ->
                 try {
                     call.requireUser(s)
+                    // A browser that offers protocols gives up unless one of them is accepted.
+                    if (KnownDevices.PROTOCOL in call.offeredProtocols()) call.response.header(HttpHeaders.SecWebSocketProtocol, KnownDevices.PROTOCOL)
                 } catch (e: ApiException) {
                     call.respond(e.status, ErrorBody(ErrorDetail(e.code, e.message, e.lockedUntil)))
                 }
@@ -1902,5 +1905,6 @@ private fun cacheHeaders(call: ApplicationCall, isIndex: Boolean, rel: String) {
     when {
         isIndex -> call.response.header(HttpHeaders.CacheControl, "no-cache")
         rel.startsWith("assets/") -> call.response.header(HttpHeaders.CacheControl, "public, max-age=31536000, immutable")
+        else -> call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
     }
 }

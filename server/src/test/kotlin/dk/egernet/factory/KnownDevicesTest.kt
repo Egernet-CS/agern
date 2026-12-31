@@ -28,7 +28,9 @@ import io.ktor.server.routing.RoutingRoot
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.ktor.websocket.Frame
+import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -46,7 +48,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** Only a known computer may change anything (docs/ARCHITECTURE.md §4 "Known computers"). */
+/** Only a known computer may read or change anything (docs/ARCHITECTURE.md §4 "Known computers"). */
 class KnownDevicesTest {
     private val clock = MutableClock(Instant.now())
     private val world = TestWorld(twoFactor = true, clock = clock)
@@ -96,32 +98,52 @@ class KnownDevicesTest {
     private fun nodes(n: RoutingNode): List<RoutingNode> = listOf(n) + n.children.flatMap(::nodes)
 
     @Test
-    fun `every route that may change something asks for a known computer`() = testApplication {
+    fun `every route asks for a known computer`() = testApplication {
         val routes = mutableListOf<RoutingNode>()
         application { agernModule(s); routes += nodes(pluginOrNull(RoutingRoot)!!) }
         val c = createClient { }
         startApplication()
-        val reads = setOf(HttpMethod.Get, HttpMethod.Head, HttpMethod.Options)
-        val changing = routes.mapNotNull { n -> (n.selector as? HttpMethodRouteSelector)?.method?.takeIf { it !in reads }?.let { it.value to n.parent.toString() } }.toSet()
-        assertTrue(changing.size > 80, "${changing.size} routes found")
+        val all = routes.mapNotNull { n -> (n.selector as? HttpMethodRouteSelector)?.method?.let { it.value to n.parent.toString() } }.toSet()
+        val (sockets, plain) = all.partition { it.second.startsWith("/api/ws/") }
+        assertTrue(plain.count { it.first != "GET" } > 80 && plain.count { it.first == "GET" } > 50, "${plain.size} routes found")
 
-        // Pinned: whoever adds a route here, or a socket below, has to say why it needs no known computer.
+        // Pinned: whoever adds a route here has to say why it needs no known computer.
         assertEquals(
-            setOf("/api/auth/login", "/api/auth/totp", "/api/auth/totp/enroll", "/api/auth/logout", "/api/auth/device", "/api/internal/upgrade"),
-            UNPROVED_ROUTES,
+            setOf(
+                "GET /api/health", "GET /api/auth/providers", "GET /api/internal/activity", "GET /api/internal/upgrade", "POST /api/internal/upgrade",
+                "POST /api/auth/login", "POST /api/auth/totp", "POST /api/auth/totp/enroll", "POST /api/auth/logout", "GET /api/auth/device", "POST /api/auth/device",
+            ),
+            all.filter { it.second in UNPROVED_ROUTES }.map { "${it.first} ${it.second}" }.toSet(),
         )
-        assertEquals(UNPROVED_ROUTES.map { "POST" to it }.toSet(), changing.filter { it.second in UNPROVED_ROUTES }.toSet())
-        // Takes a bearer, never a cookie.
-        assertEquals(setOf("POST" to "/mcp", "DELETE" to "/mcp"), changing.filter { !it.second.startsWith("/api/") }.toSet())
+        assertEquals(emptySet(), UNPROVED_ROUTES - all.map { it.second }.toSet())
+        // /mcp takes a bearer, never a cookie; the last is the frontend itself.
+        assertEquals(setOf("POST /mcp", "DELETE /mcp", "GET /mcp", "GET /{...}"), all.filter { !it.second.startsWith("/api/") }.map { "${it.first} ${it.second}" }.toSet())
 
-        for ((method, route) in changing.filter { it.second.startsWith("/api/") && it.second !in UNPROVED_ROUTES } + ("PATCH" to "/api/{...}")) {
+        val guarded = plain.filter { it.second.startsWith("/api/") && it.second !in UNPROVED_ROUTES } + listOf("PATCH", "GET", "HEAD", "OPTIONS").map { it to "/api/{...}" }
+        for ((method, route) in guarded) {
             val path = route.replace(Regex("\\{(number|n)}"), "1").replace("{repo}", "demo-app").replace("{...}", "no/such/route")
                 .replace(Regex("\\{[^}]*}"), UUID.randomUUID().toString())
-            assertEquals("unknown_device", c.call(method, path, "{}").code(), "$method $path without a proof")
-            assertNotEquals("unknown_device", c.signed(method, path, "{}").also { if (route == "/api/me/sessions" || "/me/devices" in route) restore() }.code(), "$method $path with one")
+            val body = if (method in setOf("GET", "HEAD", "OPTIONS")) "" else "{}"
+            val refused = c.call(method, path, body)
+            assertEquals(403, refused.status.value, "$method $path without a proof")
+            if (method != "HEAD") assertEquals("unknown_device", refused.code(), "$method $path without a proof")
+            assertNotEquals(403, c.signed(method, path, body).also { if (route == "/api/me/sessions" || "/me/devices" in route) restore() }.let { if (it.code() == "unknown_device") 403 else 0 }, "$method $path with one")
         }
-        assertEquals(setOf("/api/ws/sessions/{id}", "/api/ws/feed"), routes.map { it.toString() }.filter { "/ws/" in it && "(" !in it && it.count { c -> c == '/' } >= 3 && it != "/api/ws/sessions" }.toSet())
+        assertEquals(2, sockets.size, "$sockets")
+        for (path in listOf("/api/ws/feed", "/api/ws/sessions/${UUID.randomUUID()}")) refusedSocket(path, null, "no proof")
     }
+
+    private suspend fun ApplicationTestBuilder.refusedSocket(path: String, proof: String?, why: String) {
+        val opened = runCatching { socket(path, proof) }.getOrNull() ?: return
+        opened.close()
+        error("$path opened: $why")
+    }
+
+    private suspend fun ApplicationTestBuilder.socket(path: String, proof: String?) = createClient { install(WebSockets) }.webSocketSession(path) {
+        header("Cookie", "agern_session=${session.first}")
+        proof?.let { header("Sec-WebSocket-Protocol", "agern, $it") }
+    }
+    private fun read(path: String, by: ComputerKey = key, at: Duration = Duration.ZERO) = by.proof("GET", path, "", session.second.id, clock.instant().plus(at).toEpochMilli())
 
     /** After a call that signed alice out everywhere. */
     private fun restore() {
@@ -135,19 +157,71 @@ class KnownDevicesTest {
     // ---- the proof
 
     @Test
-    fun `a copied session cookie can read and nothing else`() = testApplication {
+    fun `a copied session cookie can neither read nor act`() = testApplication {
         application { agernModule(s) }
         val c = createClient { }
+        s.users.setGithub(alice.id, "alice", s.box.encrypt("fake-alice", "alice"))
         val chat = s.sessions.create("demo-app", "chat", "opus", "idle", alice.id, null)
-        assertEquals(200, c.call("GET", "/api/me").status.value)
-        for ((path, body) in listOf("/api/sessions/${chat.id}/input" to """{"text":"hi"}""", "/api/projects/demo-app/runs" to """{"issueNumber":1}""", "/api/projects/demo-app/sessions" to "{}")) {
-            val r = c.call("POST", path, body)
-            assertEquals(403, r.status.value)
+        assertEquals(201, c.signed("POST", "/api/sessions/${chat.id}/attachments?name=a.txt", "secret").status.value)
+        val file = s.attachments.store.forSession(chat.id, sentOnly = false).single().id
+        for (path in listOf("/api/me", "/api/projects", "/api/sessions/${chat.id}/events", "/api/sessions/${chat.id}/attachments/$file", "/api/config")) {
+            val r = c.call("GET", path)
+            assertEquals(403, r.status.value, path)
             assertEquals("unknown_device", r.code(), path)
+            assertFalse("alice" in r.bodyAsText() || "demo-app" in r.bodyAsText(), "it says nothing more")
+            val known = c.signed("GET", path)
+            assertEquals(200, known.status.value, path)
+            assertEquals("private, no-store", known.headers["Cache-Control"], path)
+        }
+        for ((path, body) in listOf("/api/sessions/${chat.id}/input" to """{"text":"hi"}""", "/api/projects/demo-app/runs" to """{"issueNumber":1}""", "/api/projects/demo-app/sessions" to "{}")) {
+            assertEquals("unknown_device", c.call("POST", path, body).code(), path)
         }
         assertTrue(s.runs.list("demo-app", activeOnly = false).isEmpty())
-        assertTrue(s.events.list(chat.id, 0, 10).isEmpty())
         assertEquals(1, events().count { it == "device_refused" }, "once a minute, however many")
+        // What the cookie still says: which session it is, and that nobody knows this computer.
+        assertEquals(setOf("session", "time", "known"), AppJson.parseToJsonElement(c.call("GET", "/api/auth/device").bodyAsText()).jsonObject.keys)
+    }
+
+    @Test
+    fun `a captured proof of a read is good for that read, once, and for a minute`() = testApplication {
+        application { agernModule(s) }
+        val c = createClient { }
+        suspend fun refused(why: String, path: String, proof: String) = assertEquals("unknown_device", c.call("GET", path, proof = proof).code(), why)
+        val used = read("/api/me")
+        assertEquals(200, c.call("GET", "/api/me", proof = used).status.value)
+        refused("used before", "/api/me", used)
+        refused("another path", "/api/projects", read("/api/me"))
+        refused("another query", "/api/runs?active=true", read("/api/runs"))
+        refused("as a change", "/api/me/sessions", key.proof("DELETE", "/api/me/sessions", "", session.second.id, clock.millis()))
+        clock.advance(Duration.ofMinutes(10))
+        assertEquals(200, c.call("GET", "/api/me", proof = read("/api/me", at = Duration.ofSeconds(-50))).status.value)
+        refused("too old", "/api/me", read("/api/me", at = Duration.ofSeconds(-61)))
+        val kept = read("/api/me")
+        s.knownDevices.removeAll(alice.id)
+        refused("the computer was forgotten", "/api/me", kept)
+    }
+
+    @Test
+    fun `a download sent as a form carries its proof in a field`() = testApplication {
+        application { agernModule(s) }
+        val c = createClient { }
+        val path = "/api/projects/demo-app/files/${UUID.randomUUID()}/content"
+        suspend fun form(at: String, proof: String?, origin: String? = null) = c.request(at) {
+            method = HttpMethod.Post
+            header("Cookie", "agern_session=${session.first}")
+            origin?.let { header("Origin", it) }
+            contentType(ContentType.Application.FormUrlEncoded)
+            setBody(proof?.let { "proof=$it" } ?: "")
+        }.code()
+        fun proof(of: String = path) = key.proof("POST", of, "", session.second.id, clock.millis())
+        s.users.setGithub(alice.id, "alice", s.box.encrypt("fake-alice", "alice"))
+        val good = proof()
+        assertEquals("not_found", form(path, good), "past the check: there is no such file")
+        assertEquals("unknown_device", form(path, good), "used before")
+        assertEquals("unknown_device", form(path, null))
+        assertEquals("unknown_device", form(path, proof("/api/projects/demo-app/files/${UUID.randomUUID()}/content")))
+        assertEquals("bad_origin", form(path, proof(), "https://evil.example"))
+        assertEquals("csrf", form("/api/me/preferences", proof("/api/me/preferences")), "no other route takes a form")
     }
 
     @Test
@@ -275,11 +349,11 @@ class KnownDevicesTest {
     }
 
     @Test
-    fun `a login that sends no key can only read`() = testApplication {
+    fun `a login that sends no key reads nothing`() = testApplication {
         application { agernModule(s) }
         val ws = signIn(null)
         val c = createClient { }
-        assertEquals(200, c.call("GET", "/api/me", cookie = ws.first).status.value)
+        assertEquals("unknown_device", c.call("GET", "/api/me", cookie = ws.first).code())
         assertEquals("unknown_device", c.signed("PUT", prefs, change, ComputerKey(), ws).code())
     }
 
@@ -313,7 +387,7 @@ class KnownDevicesTest {
         val c = createClient { }
         val other = ComputerKey().also { s.knownDevices.add(alice.id, KnownDevices.Key.of(it.spki), "192.0.2.9", "Phone") }
         val bobs = ComputerKey().also { s.knownDevices.add(bob.id, KnownDevices.Key.of(it.spki), null, null) }
-        val listed = AppJson.parseToJsonElement(c.call("GET", "/api/me/devices?key=${key.id}").bodyAsText()).jsonArray.map { it.jsonObject }
+        val listed = AppJson.parseToJsonElement(c.signed("GET", "/api/me/devices?key=${key.id}").bodyAsText()).jsonArray.map { it.jsonObject }
         assertEquals(mapOf("Browser" to "true", "Phone" to "false"), listed.associate { it["userAgent"]!!.jsonPrimitive.content to it["current"]!!.jsonPrimitive.content })
         assertEquals(null, c.signed("PUT", prefs, change, by = other).code())
         assertEquals("not_found", c.signed("DELETE", "/api/me/devices/${s.knownDevices.find(bob.id, bobs.id)!!.id}").code())
@@ -354,11 +428,20 @@ class KnownDevicesTest {
     // ---- what is not a browser's change
 
     @Test
-    fun `a socket only reads - what is sent into it changes nothing`() = testApplication {
+    fun `a socket opens for a known computer only, takes nothing and closes when the computer is forgotten`() = testApplication {
         application { agernModule(s) }
         s.users.setGithub(alice.id, "alice", s.box.encrypt("fake-alice", "alice"))
         val chat = s.sessions.create("demo-app", "chat", "opus", "idle", alice.id, null)
-        val socket = createClient { install(WebSockets) }.webSocketSession("/api/ws/sessions/${chat.id}") { header("Cookie", "agern_session=${session.first}") }
+        val path = "/api/ws/sessions/${chat.id}?after=0"
+        refusedSocket(path, null, "no proof")
+        refusedSocket(path, read(path, ComputerKey()), "an unknown key")
+        refusedSocket(path, read("/api/ws/feed"), "a proof of another path")
+        refusedSocket(path, read(path, at = Duration.ofSeconds(-61)), "too old")
+        val proof = read(path)
+        val socket = socket(path, proof)
+        assertEquals("agern", socket.call.response.headers["Sec-WebSocket-Protocol"], "browsers insist on an answer, and it is not the proof")
+        refusedSocket(path, proof, "used before")
+
         repeat(3) { socket.send(Frame.Text("""{"text":"start something"}""")) }
         s.agents.publish(chat.id, "system", kotlinx.serialization.json.buildJsonObject { })
         val frame = withTimeout(5_000) { socket.incoming.receive() }
@@ -366,6 +449,30 @@ class KnownDevicesTest {
         assertEquals(1, s.events.list(chat.id, 0, 10).size)
         // No socket reads frames. One that ever does must check a proof in them.
         assertFalse(Regex("\\bincoming\\b") in Files.readString(java.nio.file.Path.of("src/main/kotlin/dk/egernet/factory/api/Api.kt")))
+
+        // Another computer of hers is forgotten: this one's sockets stay.
+        val other = ComputerKey().also { s.knownDevices.add(alice.id, KnownDevices.Key.of(it.spki), null, null) }
+        val feed = socket("/api/ws/feed", read("/api/ws/feed", other))
+        val c = createClient { }
+        suspend fun forget(k: ComputerKey) = assertEquals(204, c.signed("DELETE", "/api/me/devices/${s.knownDevices.find(alice.id, k.id)!!.id}").status.value)
+        forget(other)
+        assertEquals(4403, withTimeout(5_000) { feed.closeReason.await() }!!.code.toInt())
+        assertTrue(socket.isActive)
+        forget(key)
+        assertEquals(4403, withTimeout(5_000) { socket.closeReason.await() }!!.code.toInt())
+    }
+
+    @Test
+    fun `a socket closes when its computer runs out or everything is signed out`() = testApplication {
+        application { agernModule(s) }
+        val feed = socket("/api/ws/feed", read("/api/ws/feed"))
+        s.db.update("UPDATE known_devices SET proved_at = ?", clock.instant().minus(Duration.ofDays(91)))
+        s.accounts.endExpiredSessions()
+        assertEquals(4403, withTimeout(5_000) { feed.closeReason.await() }!!.code.toInt())
+        restore()
+        val again = socket("/api/ws/feed", read("/api/ws/feed"))
+        assertEquals(204, createClient { }.signed("DELETE", "/api/me/sessions").status.value)
+        assertEquals(4401, withTimeout(5_000) { again.closeReason.await() }!!.code.toInt())
     }
 
     @Test

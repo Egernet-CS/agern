@@ -218,7 +218,7 @@ class WebSessionTest {
     @Test
     fun `the cookie value is stored only as a hash and a logout ends its sockets`() = testApplication {
         application { agernModule(s) }
-        val c = createClient { install(WebSockets) }
+        val c = createClient { install(WebSockets) }.known(s)
         val key = Base32.decode(c.send("/api/auth/login", ALICE).let { r ->
             pending = r.cookie("agern_session")!!.substringBefore(';'); r.obj()["secret"]!!.jsonPrimitive.content
         })
