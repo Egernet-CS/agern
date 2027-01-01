@@ -1,6 +1,6 @@
 plugins {
-    kotlin("jvm") version "2.1.20"
-    kotlin("plugin.serialization") version "2.1.20"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     application
     id("com.gradleup.shadow") version "8.3.6"
     // Retries a failed test once on CI (tasks.test below). Applied always, so the online and offline Gradle runs
@@ -16,7 +16,7 @@ repositories {
     mavenCentral()
 }
 
-val ktorVersion = "3.1.3"
+val ktorVersion = "3.6.3"
 
 dependencies {
     implementation("io.ktor:ktor-server-core:$ktorVersion")
@@ -27,41 +27,41 @@ dependencies {
     implementation("io.ktor:ktor-server-call-logging:$ktorVersion")
     implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
 
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.zaxxer:HikariCP:6.3.0")
     implementation("org.flywaydb:flyway-core:11.8.2")
     implementation("org.flywaydb:flyway-database-postgresql:11.8.2")
 
-    implementation("com.unboundid:unboundid-ldapsdk:7.0.2")
+    implementation("com.unboundid:unboundid-ldapsdk:7.0.7")
     implementation("org.kohsuke:libpam4j:1.11")
     // libpam4j depends on an old JNA without arm64 (Apple silicon) binaries
-    implementation("net.java.dev.jna:jna:5.17.0")
+    implementation("net.java.dev.jna:jna:5.19.1")
 
-    implementation("ch.qos.logback:logback-classic:1.5.38")
+    implementation("ch.qos.logback:logback-classic:1.6.10")
 
     // YAML for `.agern/sandbox.yml` (Apache-2.0; pulls in snakeyaml-engine-kmp and okio, both Apache-2.0)
-    implementation("com.charleskorn.kaml:kaml:0.67.0")
+    implementation("com.charleskorn.kaml:kaml:0.104.0")
 
     // SSH client for deploy targets, in process so the private key never leaves the JVM (Apache-2.0). Bouncy Castle
     // (MIT-style Bouncy Castle licence) is the provider MINA SSHD uses for ed25519 keys.
-    implementation("org.apache.sshd:sshd-core:2.20.1")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
+    implementation("org.apache.sshd:sshd-core:2.21.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     // Newer than what Ktor (Netty) and Flyway (Jackson) ask for, for their security fixes. Drop a line once the library
     // above asks for the same or a newer version.
-    implementation(platform("io.netty:netty-bom:4.1.142.Final"))
-    implementation(platform("com.fasterxml.jackson:jackson-bom:2.18.13"))
+    implementation(platform("io.netty:netty-bom:4.2.22.Final"))
+    implementation(platform("com.fasterxml.jackson:jackson-bom:2.23.1"))
 
     testImplementation(kotlin("test"))
     testImplementation("io.ktor:ktor-server-test-host:$ktorVersion")
     testImplementation("io.ktor:ktor-client-websockets:$ktorVersion")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     // The embedded SSH server's SCP side in MinaDeployTransportTest (Apache-2.0); the client speaks SCP itself.
-    testImplementation("org.apache.sshd:sshd-scp:2.20.1")
-    testImplementation("io.zonky.test:embedded-postgres:2.1.0")
+    testImplementation("org.apache.sshd:sshd-scp:2.21.0")
+    testImplementation("io.zonky.test:embedded-postgres:2.2.3")
     testImplementation(enforcedPlatform("io.zonky.test.postgres:embedded-postgres-binaries-bom:16.6.0"))
     // Linux on arm64 is not among embedded-postgres' default binaries (e.g. Agern's own sandbox on an arm64 host).
     testImplementation("io.zonky.test.postgres:embedded-postgres-binaries-linux-arm64v8")
