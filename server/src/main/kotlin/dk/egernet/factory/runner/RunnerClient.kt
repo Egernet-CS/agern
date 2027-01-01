@@ -37,8 +37,10 @@ class UnixRunnerTransport(private val socket: Path) : RunnerTransport {
 class RunnerUnavailable(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 /** The result of a streamed command. [exit] is null-safe: a lost connection is a failure, never a success. */
-class RunnerOutput(val exit: ExitInfo, val out: ByteArray, val truncated: Boolean) {
+class RunnerOutput(val exit: ExitInfo, val out: ByteArray, val truncated: Boolean, private val err: ByteArray = ByteArray(0)) {
     fun text() = String(out, Charsets.UTF_8)
+    /** The start of stderr, when it was asked for apart. */
+    fun errors() = String(err, Charsets.UTF_8)
 }
 
 /** A streamed operation in progress. */
@@ -99,7 +101,7 @@ class RunnerClient(private val transport: RunnerTransport) {
     fun stream(r: Request): RunnerStream = open(r) { conn, reader, writer, _ -> RunnerStream(conn, reader, writer) }
 
     /** Runs a streamed operation to its end with [stdin], keeping the last (or, with [head], the first) [limit] bytes. */
-    fun run(r: Request, stdin: InputStream? = null, limit: Int = 64 shl 20, head: Boolean = false): RunnerOutput = stream(r).use { s ->
+    fun run(r: Request, stdin: InputStream? = null, limit: Int = 64 shl 20, head: Boolean = false, splitErrors: Boolean = false): RunnerOutput = stream(r).use { s ->
         val writer = Thread {
             runCatching {
                 stdin?.use { i -> val b = ByteArray(Frame.CHUNK); while (true) { val n = i.read(b); if (n < 0) break; s.stdin(b, 0, n) } }
@@ -107,8 +109,9 @@ class RunnerClient(private val transport: RunnerTransport) {
             }
         }.apply { isDaemon = true; start() }
         var out = ByteArrayOutputStream()
+        val err = ByteArrayOutputStream()
         var truncated = false
-        val exit = s.pump({ d ->
+        val onOut = { d: ByteArray ->
             if (head) {
                 val n = minOf(d.size, limit - out.size())
                 out.write(d, 0, n); if (n < d.size) truncated = true
@@ -116,11 +119,13 @@ class RunnerClient(private val transport: RunnerTransport) {
                 out.write(d)
                 if (out.size() > limit * 2L) { val all = out.toByteArray(); out = ByteArrayOutputStream(); out.write(all, all.size - limit, limit); truncated = true }
             }
-        })
+        }
+        // Apart only when asked: otherwise stderr is in the output, where it came.
+        val exit = s.pump(onOut, if (splitErrors) { d -> err.write(d, 0, minOf(d.size, 16384 - err.size())) } else onOut)
         writer.join(1000)
         var bytes = out.toByteArray()
         if (bytes.size > limit) { bytes = bytes.copyOfRange(bytes.size - limit, bytes.size); truncated = true }
-        RunnerOutput(exit, bytes, truncated)
+        RunnerOutput(exit, bytes, truncated, err.toByteArray())
     }
 
     /** Why agents cannot start, or null. Never throws. */

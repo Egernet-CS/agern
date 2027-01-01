@@ -24,7 +24,7 @@ interface WorkTrees {
     /** The trees are the runner's: a run is a repository of its own instead of a linked worktree. */
     val isolated: Boolean
 
-    /** Exit code (null: timed out) and stdout with stderr of `git <args>` in [cwd]. */
+    /** Exit code (null: timed out) and output of `git <args>` in [cwd]: stdout, and stderr too when git fails (on this host always). */
     fun git(cwd: Path?, args: List<String>, env: Map<String, String>, stdin: String? = null, timeoutSec: Long = 600): Pair<Int?, String>
 
     /** As [git], with stdout written to the server's own file [out]. */

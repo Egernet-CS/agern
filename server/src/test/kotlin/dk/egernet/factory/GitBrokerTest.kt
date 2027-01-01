@@ -199,7 +199,7 @@ class GitBrokerTest {
         fake("\$G update-ref refs/heads/main HEAD; exec \$G bundle create -q - refs/heads/main ^origin/main") { assertEquals("unexpected", assertFailsWith<RunnerException> { take(sha) }.code) }
         fake("\$G bundle create -q - HEAD ^origin/main | head -c 400 | cat; exit 0") { assertFailsWith<RunnerException> { take(sha) } }
         // Another commit than announced.
-        fake("\$G commit -q --allow-empty -m other; exec \$G bundle create -q - HEAD ^origin/main") { assertEquals("unexpected", assertFailsWith<RunnerException> { take(sha) }.code) }
+        fake("\$G -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m other; exec \$G bundle create -q - HEAD ^origin/main") { assertEquals("unexpected", assertFailsWith<RunnerException> { take(sha) }.code) }
         runner.sh(a, "git reset -q --hard $sha")
         assertEquals("", refs())
 
@@ -209,6 +209,21 @@ class GitBrokerTest {
         assertContains(assertFailsWith<RunnerException> { take(bad) }.message!!, "hasDotgit")
         assertEquals("", refs())
         assertNull(remote.tip("org/demo", "factory/one"))
+    }
+
+    @Test
+    fun `git's warnings are not taken for its answer`() {
+        seed(); clone()
+        val a = start()
+        val sha = commit(a, "a.txt")
+        val bin = runner.root.parent.resolve("bin/git")
+        val real = ProcessBuilder("sh", "-c", "command -v git").start().inputStream.bufferedReader().readText().trim()
+        Files.writeString(bin, "#!/bin/sh\necho 'warning: something is odd' >&2\nexec $real \"\$@\"\n"); bin.toFile().setExecutable(true)
+        assertEquals(sha, git.head(a, home))
+        assertEquals(listOf(sha), git.newCommits(a, sha, listOf("origin/main"), home))
+        git.pushCommit(alice, a, "factory/one", sha, home)
+        assertEquals(sha, remote.tip("org/demo", "factory/one"))
+        assertContains(assertFailsWith<GitException> { git.newCommits(a, "nonsense", emptyList(), home) }.message!!, "something is odd", message = "a failure still says why")
     }
 
     @Test

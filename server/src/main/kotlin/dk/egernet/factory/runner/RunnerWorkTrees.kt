@@ -71,7 +71,10 @@ class RunnerWorkTrees(private val client: RunnerClient) : WorkTrees {
 
     override fun git(cwd: Path?, args: List<String>, env: Map<String, String>, stdin: String?, timeoutSec: Long): Pair<Int?, String> {
         if (WorkPaths.isBroker(requireNotNull(cwd))) return broker(cwd, args, null, stdin, timeoutSec)
-        return output(args, client.run(request(cwd, args, env, timeoutSec, true), stdin?.let { ByteArrayInputStream(it.toByteArray()) }))
+        val r = client.run(request(cwd, args, env, timeoutSec, false), stdin?.let { ByteArrayInputStream(it.toByteArray()) }, splitErrors = true)
+        val (code, out) = output(args, r)
+        // What git answers is read as data, so its warnings (an agent's repository can cause any) must not be part of it.
+        return code to if (code == 0) out else out + r.errors()
     }
 
     private fun output(args: List<String>, r: RunnerOutput): Pair<Int?, String> {
