@@ -2,7 +2,7 @@ plugins {
     kotlin("jvm") version "2.1.20"
     kotlin("plugin.serialization") version "2.1.20"
     application
-    id("com.gradleup.shadow") version "8.3.6"
+    id("com.gradleup.shadow") version "9.6.1"
     // Retries a failed test once on CI (tasks.test below). Applied always, so the online and offline Gradle runs
     // of the sandbox job resolve the same plugins (Apache-2.0).
     id("org.gradle.test-retry") version "1.6.6"
