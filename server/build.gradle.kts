@@ -62,7 +62,7 @@ dependencies {
     // The embedded SSH server's SCP side in MinaDeployTransportTest (Apache-2.0); the client speaks SCP itself.
     testImplementation("org.apache.sshd:sshd-scp:2.20.1")
     testImplementation("io.zonky.test:embedded-postgres:2.1.0")
-    testImplementation(enforcedPlatform("io.zonky.test.postgres:embedded-postgres-binaries-bom:16.6.0"))
+    testImplementation(enforcedPlatform("io.zonky.test.postgres:embedded-postgres-binaries-bom:19.0.0"))
     // Linux on arm64 is not among embedded-postgres' default binaries (e.g. Agern's own sandbox on an arm64 host).
     testImplementation("io.zonky.test.postgres:embedded-postgres-binaries-linux-arm64v8")
 }
