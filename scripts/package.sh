@@ -5,11 +5,19 @@
 #   scripts/package.sh [--deb | --no-deb] <version>
 #
 # Output in build/release/:
-#   agern-<version>.tar.gz   agern-<version>/{agern.jar, agern, install.sh, VERSION, .env.example,
+#   agern-<version>.tar.gz   agern-<version>/{agern.jar, agern, install.sh, VERSION, BUILD,
+#                            release-signers, .env.example,
 #                            service/agern.service, service/dk.egernet.agern.plist}
 #   install.sh               the installer on its own (for the one-line bootstrap)
 #   agern_<version>_all.deb  the Debian/Ubuntu package (see below)
-#   SHA256SUMS               checksums of the files above
+#   SHA256SUMS               checksums of the files above (corrupt downloads only: nothing is trusted
+#                            because of it; the signature is made afterwards by scripts/sign-release.sh)
+#
+# BUILD holds the commit and its time (UTC); the signed manifest carries the same date, and an
+# installed Agern refuses a release built before itself.
+#
+# packaging/release-signers must hold at least one release key, or the build fails: a release without
+# one could never be upgraded. Only builds of main (scripts/main-version.sh) may go without.
 #
 # The .deb is built with 'dpkg-deb' (package 'dpkg' on Debian/Ubuntu, 'brew install dpkg' on
 # macOS). Without a flag it is built when dpkg-deb is available and skipped with a note
@@ -42,6 +50,19 @@ for arg in "$@"; do
 done
 [ -n "$VERSION" ] || die "usage: scripts/package.sh [--deb | --no-deb] <version>"
 [[ $VERSION =~ $SEMVER_RE ]] || die "not a semantic version: $VERSION"
+
+SIGNERS_FILE="$(cd -P "$(dirname "$0")/.." && pwd -P)/packaging/release-signers"
+# Bad lines, with the pattern an installed Agern uses.
+eval "$(grep '^RELEASE_SIGNER_RE=' "$(dirname "$SIGNERS_FILE")/agern")"
+if grep -v -e '^#' -e '^$' "$SIGNERS_FILE" | grep -Evq "$RELEASE_SIGNER_RE"; then
+    die "$SIGNERS_FILE has a line that is not a release key"
+fi
+if ! grep -Eq "$RELEASE_SIGNER_RE" "$SIGNERS_FILE"; then
+    case $VERSION in
+        *-main.* | *.main.*) info "warning: $SIGNERS_FILE has no release key; this build will refuse every upgrade" ;;
+        *) die "$SIGNERS_FILE has no release key: a release must ship the public key(s) its successors are signed with" ;;
+    esac
+fi
 
 if [ "$DEB" != no ] && ! command -v dpkg-deb >/dev/null 2>&1; then
     if [ "$DEB" = yes ]; then
@@ -77,6 +98,18 @@ jar_version=$(unzip -p "$JAR" agern-version.txt | tr -d '[:space:]')
 unzip -l "$JAR" 'web/index.html' >/dev/null || die "agern.jar has no embedded frontend (web/index.html)"
 
 # --- tarball ---------------------------------------------------------------------------------
+# The commit and its time; without a git checkout SOURCE_DATE_EPOCH or the current time.
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    BUILD_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+    : "${SOURCE_DATE_EPOCH:=$(git -C "$ROOT" log -1 --format=%ct)}"
+else
+    BUILD_COMMIT=unknown
+    : "${SOURCE_DATE_EPOCH:=$(date +%s)}"
+fi
+export SOURCE_DATE_EPOCH
+BUILD_DATE=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+write_build() { printf 'date=%s\ncommit=%s\n' "$BUILD_DATE" "$BUILD_COMMIT" >"$1"; }
+
 umask 022
 NAME="agern-$VERSION"
 rm -rf "$OUT"
@@ -85,9 +118,11 @@ cp "$JAR" "$OUT/$NAME/agern.jar"
 cp packaging/agern packaging/install.sh "$OUT/$NAME/"
 cp packaging/service/agern.service packaging/service/dk.egernet.agern.plist "$OUT/$NAME/service/"
 cp .env.example "$OUT/$NAME/.env.example"
+cp packaging/release-signers "$OUT/$NAME/release-signers"
 printf '%s\n' "$VERSION" >"$OUT/$NAME/VERSION"
+write_build "$OUT/$NAME/BUILD"
 chmod 0755 "$OUT/$NAME/agern" "$OUT/$NAME/install.sh"
-chmod 0644 "$OUT/$NAME/agern.jar" "$OUT/$NAME/VERSION" "$OUT/$NAME/.env.example" "$OUT/$NAME"/service/*
+chmod 0644 "$OUT/$NAME/agern.jar" "$OUT/$NAME/VERSION" "$OUT/$NAME/BUILD" "$OUT/$NAME/release-signers" "$OUT/$NAME/.env.example" "$OUT/$NAME"/service/*
 
 # Entries owned by root (no build-machine user names); COPYFILE_DISABLE keeps macOS tar from
 # adding ._ metadata files.
@@ -116,24 +151,30 @@ if [ "$DEB" != no ]; then
     DEB_FILE="agern_${VERSION}_all.deb"
     STAGE="$OUT/deb-root"
     rm -rf "$STAGE"
-    mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/agern/podman" "$STAGE/usr/share/doc/agern" \
+    mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/agern/runner" "$STAGE/usr/share/agern/agent-image" "$STAGE/usr/lib/tmpfiles.d" "$STAGE/usr/share/doc/agern" \
         "$STAGE/usr/lib/systemd/system" "$STAGE/usr/lib/agern"
     cp packaging/agern "$STAGE/usr/bin/agern"
     cp "$JAR" "$STAGE/usr/share/agern/agern.jar"
     cp .env.example "$STAGE/usr/share/agern/env.example"
+    cp packaging/release-signers "$STAGE/usr/share/agern/release-signers"
     printf '%s\n' "$VERSION" >"$STAGE/usr/share/agern/VERSION"
+    write_build "$STAGE/usr/share/agern/BUILD"
     cp packaging/deb/README.Debian "$STAGE/usr/share/doc/agern/README.Debian"
     cp packaging/deb/agern.service packaging/deb/agern-upgrade.service packaging/deb/agern-upgrade.timer \
         packaging/deb/agern-upgrade.path \
-        packaging/deb/agern-sandbox.socket packaging/deb/agern-sandbox.service \
-        packaging/deb/agern-sandbox-prune.service packaging/deb/agern-sandbox-prune.timer \
+        packaging/deb/agern-runner.socket packaging/deb/agern-runner.service packaging/deb/agern-agent-image.service \
+        packaging/deb/agern-runner-prune.service packaging/deb/agern-runner-prune.timer \
+        packaging/deb/agern-runner-firewall.service packaging/deb/agern-runner-firewall.path \
+        packaging/deb/agern-agent-image-refresh.service packaging/deb/agern-agent-image-refresh.timer \
         "$STAGE/usr/lib/systemd/system/"
-    cp packaging/deb/sandbox-service "$STAGE/usr/lib/agern/sandbox-service"
-    cp packaging/deb/podman/containers.conf packaging/deb/podman/storage.conf "$STAGE/usr/share/agern/podman/"
+    cp packaging/deb/runner-setup packaging/deb/runner-start packaging/deb/runner-firewall "$STAGE/usr/lib/agern/"
+    cp packaging/deb/runner-podman/containers.conf packaging/deb/runner-podman/storage.conf packaging/deb/runner.env "$STAGE/usr/share/agern/runner/"
+    cp packaging/deb/agern.tmpfiles "$STAGE/usr/lib/tmpfiles.d/agern.conf"
+    cp packaging/agent-image/Containerfile packaging/agent-image/agern-agent "$STAGE/usr/share/agern/agent-image/"
     cp packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm "$STAGE/DEBIAN/"
     find "$STAGE" -type d -exec chmod 0755 {} +
     find "$STAGE" -type f -exec chmod 0644 {} +
-    chmod 0755 "$STAGE/usr/bin/agern" "$STAGE/usr/lib/agern/sandbox-service" "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
+    chmod 0755 "$STAGE/usr/bin/agern" "$STAGE"/usr/lib/agern/* "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
     # DEBIAN/md5sums: lets 'dpkg --verify agern' (and 'agern upgrade', before it rebuilds a copy of the
     # installed package for rollback) detect changed files.
     (
@@ -147,11 +188,7 @@ if [ "$DEB" != no ]; then
     size=$(du -sk "$STAGE/usr" | awk '{print $1}')
     sed -e "s|@VERSION@|$DEB_VERSION|" -e "s|@INSTALLED_SIZE@|$size|" packaging/deb/control >"$STAGE/DEBIAN/control"
     chmod 0644 "$STAGE/DEBIAN/control"
-    # Reproducible timestamps: the commit time, when there is a git checkout.
-    if [ -z "${SOURCE_DATE_EPOCH:-}" ] && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-        SOURCE_DATE_EPOCH=$(git -C "$ROOT" log -1 --format=%ct)
-        export SOURCE_DATE_EPOCH
-    fi
+    # Reproducible timestamps: dpkg-deb uses SOURCE_DATE_EPOCH (the commit time, set above).
     info "building $DEB_FILE (package version $DEB_VERSION)"
     COPYFILE_DISABLE=1 dpkg-deb --build --root-owner-group -Zxz "$STAGE" "$OUT/$DEB_FILE" >/dev/null
     rm -rf "$STAGE"

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { TOKEN_HELP_PATH } from '../../lib/githubTokenHelp';
 import { checkStateWords } from '../../lib/releaseGate';
 import type { IssueKind, ReleaseIssueState, ReleaseStatus, RunCheckItem, RunStatus, SessionKind, SessionStatus } from '../../api/types';
+import { ApiImage } from './ApiFile';
 
 /** Decorative artwork from /art that degrades to a gradient (never a broken-image icon). */
 export function Art({ src, className = '', children }: { src: string; className?: string; children?: ReactNode }) {
@@ -271,7 +272,11 @@ export function ErrorBox({ error, retry }: { error: Error; retry?: () => void })
  * Native <dialog> with focus management and Esc to close. While `locked` (e.g. a request is in flight whose answer
  * must not be lost), Esc and ✕ do nothing.
  */
-export function Dialog({ open, onClose, title, children, wide, locked }: { open: boolean; onClose: () => void; title: string; children: ReactNode; wide?: boolean; locked?: boolean }) {
+/**
+ * [beside]: not modal, so that what a password manager puts next to a field can be clicked; whoever sets it makes the page
+ * behind inert. Over another modal dialog it is modal all the same, or it could not be used itself.
+ */
+export function Dialog({ open, onClose, title, children, wide, locked, beside }: { open: boolean; onClose: () => void; title: string; children: ReactNode; wide?: boolean; locked?: boolean; beside?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
@@ -279,12 +284,13 @@ export function Dialog({ open, onClose, title, children, wide, locked }: { open:
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) {
-      d.showModal();
+      if (beside && !document.querySelector('dialog:modal')) d.show();
+      else d.showModal();
       // showModal focuses the first focusable element (✕); a child marked data-autofocus gets the focus instead.
       d.querySelector<HTMLElement>('[data-autofocus]')?.focus();
     }
     if (!open && d.open) d.close();
-  }, [open]);
+  }, [open, beside]);
   return (
     <dialog
       ref={ref}
@@ -297,6 +303,10 @@ export function Dialog({ open, onClose, title, children, wide, locked }: { open:
       onCancel={(e) => {
         if (lockedRef.current) e.preventDefault();
         else onClose();
+      }}
+      onKeyDown={(e) => {
+        // A modal dialog hears of Esc through onCancel.
+        if (e.key === 'Escape' && !lockedRef.current && !ref.current?.matches(':modal')) onClose();
       }}
       aria-label={title}
     >
@@ -371,7 +381,7 @@ export function ProjectIcon({ name, iconUrl, size }: { name: string; iconUrl: st
   const letter = (Array.from(name)[0] ?? '?').toUpperCase();
   return (
     <span className={`project-icon ${iconUrl && !failed ? 'has-image' : ''}`} style={{ width: size, height: size }} aria-hidden>
-      {iconUrl && !failed ? <img src={iconUrl} alt="" onError={() => setFailed(true)} decoding="async" /> : letter}
+      {iconUrl && !failed ? <ApiImage src={iconUrl} alt="" onMissing={() => setFailed(true)} decoding="async" /> : letter}
     </span>
   );
 }

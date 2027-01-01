@@ -1,0 +1,11 @@
+# Sets the runner's firewall rules again (packaging/deb/runner-firewall), because the host's resolvers changed. Started by
+# agern-runner-firewall.path. The rules are replaced in one step: there is no moment without them.
+[Unit]
+Description=Agern runner - firewall rules for the containers
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/agern/runner.env
+ExecStart=/usr/lib/agern/runner-firewall

@@ -6,7 +6,7 @@ From an empty virtual machine to a running Agern, using the Debian package, on a
 |---|---|
 | **Debian 13 (trixie)** | **Recommended.** Tested on a real machine before each release, including sandboxes. |
 | Ubuntu 24.04 LTS | Supported. Tested by CI on every pull request, including sandboxes. |
-| Debian 12 (bookworm) | Not tested any more. The package installs (CI still checks that), and sandboxes passed on it once (Podman 4.3), but nothing is verified for new releases: use Debian 13 for a new machine. |
+| Debian 12 (bookworm) | **No agents.** The package installs and says so (CI still checks that) and the server runs, but its Podman 4.3 with crun 1.8 cannot start the agents' containers. Upgrade the machine to Debian 13. |
 
 The package is `Architecture: all` (amd64 and arm64 alike). The tarball installer (`install.sh`, also for macOS)
 is described in the [README](../README.md#production-install); do not mix the two on one host.
@@ -15,7 +15,7 @@ is described in the [README](../README.md#production-install); do not mix the tw
 - [2. PostgreSQL](#2-postgresql)
 - [3. Install the package](#3-install-the-package)
 - [4. Database and configuration](#4-database-and-configuration)
-- [5. Claude CLI and gh for the agern user](#5-claude-cli-and-gh-for-the-agern-user)
+- [5. The agent image](#5-the-agent-image)
 - [6. Start](#6-start)
 - [7. Network: firewall and TLS](#7-network-firewall-and-tls)
 - [8. Upgrades, rollback and automatic upgrades](#8-upgrades-rollback-and-automatic-upgrades)
@@ -24,6 +24,7 @@ is described in the [README](../README.md#production-install); do not mix the tw
 - [11. Security boundary](#11-security-boundary)
 - [12. Developing Agern with Agern](#12-developing-agern-with-agern)
 - [13. Sandboxes](#13-sandboxes)
+- [14. Release signatures](#14-release-signatures)
 - [Appendix: Proxmox](#appendix-proxmox)
 
 ## 1. The machine
@@ -57,19 +58,37 @@ it resolves to `chromium-browser`, only a launcher for the chromium snap; `agern
 
 ## 3. Install the package
 
-Download the latest release's package and its checksums, verify and install. `apt` (not `dpkg -i`)
+Download the latest release, check its signature and install it. `apt` (not `dpkg -i`)
 resolves the dependencies: a Java 17+ runtime (`default-jre-headless`: OpenJDK 17 on Debian 12,
-21 on Debian 13 and Ubuntu 24.04), `git`, `curl`, `ca-certificates`.
+21 on Debian 13 and Ubuntu 24.04), `git`, `curl`, `ca-certificates`, `openssh-client`.
+
+This first check is yours to make: the machine has no Agern yet, so nothing on it knows Agern's release
+key. From then on `agern upgrade` checks every release against the key(s) that came with the installed
+package ([section 14](#14-release-signatures)).
 
 ```sh
-cd /tmp
+cd "$(mktemp -d)"
 base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
+curl -fsSLO "$base/MANIFEST" && curl -fsSLO "$base/MANIFEST.sig"
+curl -fsSLO https://raw.githubusercontent.com/Egernet-CS/agern/main/packaging/release-signers
+
+# 1. The key. Compare the fingerprint(s) with the ones you got from the maintainers some other way than
+#    GitHub (in person, by phone, a signed mail). Stop if they differ, or if you have nothing to compare with.
+grep '^agern-release ' release-signers | cut -d' ' -f3- | ssh-keygen -lf -
+
+# 2. The signature. Must print: Good "agern-release-manifest" signature for agern-release ...
+ssh-keygen -Y verify -f release-signers -I agern-release -n agern-release-manifest -s MANIFEST.sig <MANIFEST
+
+# 3. Only now read the manifest (is it the version and date you expect?), get the package and check it.
+cat MANIFEST
+deb=$(sed -n 's/^file=.* \(agern_[^ ]*_all\.deb\)$/\1/p' MANIFEST)
 curl -fsSLO "$base/$deb"
-sha256sum --check --ignore-missing SHA256SUMS
+sed -n 's/^file=\([0-9a-f]*\) [0-9]* /\1  /p' MANIFEST | sha256sum --check --ignore-missing   # agern_…: OK
 sudo apt install "./$deb"
 ```
+
+`SHA256SUMS` in a release only detects a broken download. It comes from the same place as the package and
+proves nothing about who made it.
 
 The package installs:
 
@@ -79,7 +98,8 @@ The package installs:
 | `/usr/share/agern/agern.jar` | the server, frontend embedded |
 | `/etc/agern/agern.env` | configuration, `root:agern 0640`. Created on the first install with a freshly generated `FACTORY_MASTER_KEY` (never printed); **never overwritten** by upgrades |
 | `/var/lib/agern` | data: git workspaces, per-user homes; home of the `agern` user (`agern:agern 0750`) |
-| `/var/cache/agern` | the installed and the previous package, for rollback (root only) |
+| `/usr/share/agern/release-signers` | the public release key(s) this installation trusts ([section 14](#14-release-signatures)) |
+| `/var/cache/agern` | the installed and the previous package with their signed manifests, for rollback (writable by root only) |
 | `agern.service` | the server, as the unprivileged system user `agern`; enabled, but not started until configured |
 | `agern-upgrade.timer`, `agern-upgrade.path` | automatic upgrades, **off** by default (the path unit starts an upgrade check as soon as a release pauses for one) |
 | logs | journald: `agern logs [-f]` or `journalctl -u agern` |
@@ -106,7 +126,7 @@ sudoedit /etc/agern/agern.env
 | Variable | Set it to |
 |---|---|
 | `FACTORY_GITHUB_ORG` | the GitHub organization whose repositories are the projects (for developing Agern itself: the organization that holds the `agern` repository) |
-| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `http://agern.lan:8080`. Browser requests from any other origin are rejected, so `localhost` does not work from the LAN. The session cookie is `Secure` only when this is `https://` |
+| `FACTORY_PUBLIC_URL` | the URL people type, e.g. `https://agern.lan`; `sudo agern https setup agern.lan` sets it (§7). It must be `https://` (§7): nobody can sign in over plain HTTP from another machine. Browser requests from any other origin are rejected |
 | `FACTORY_ADMINS` | comma list of usernames that are admins |
 | `FACTORY_AUTH` | `os` (accounts on this machine, via PAM) and/or `ldap` (see the `FACTORY_LDAP_*` lines) |
 
@@ -118,8 +138,8 @@ login). There is no switch to turn it off in production.
 
 **`os` login and the `shadow` group.** With `FACTORY_AUTH=os`, PAM's `pam_unix` checks passwords
 against `/etc/shadow`, which the `agern` user can only read as a member of the `shadow` group.
-The package does **not** add it, because every agent runs as `agern` too and could then read all
-password hashes on the machine. Your choices:
+The package does **not** add it, because the server could then read all password hashes on the
+machine (agents cannot: they run as `agern-runner`, in containers). Your choices:
 
 - Use LDAP (`FACTORY_AUTH=ldap`) — no shadow access needed. Preferred when you have a directory.
 - Accept it on a machine that has no accounts worth protecting except the Agern users:
@@ -147,38 +167,75 @@ one is enough). The directory must let authenticated users compare or read the m
 these group entries; otherwise every login is refused. A refused user sees "Wrong username or
 password"; the reason is in the log (`journalctl -u agern | grep 'ldap:'`), e.g.
 `ldap: bob is not in cn=agern,ou=groups,dc=example,dc=com`. Membership is checked at every login,
-so removing someone from the group takes effect at their next login (sessions last up to 14 days).
+so removing someone from the group takes effect at their next login; open sessions end after at most 7 days, or at once when an admin closes the account
+(Admin › Users). With `FACTORY_LDAP_BASE_DN` and `FACTORY_LDAP_BIND_DN` Agern also notices within some
+20 minutes that an account is gone from the directory.
 `FACTORY_ADMINS` still decides who is an admin, and admins must be in the group too.
 
-## 5. Claude CLI and gh for the agern user
+## 5. The agent image
 
-Agents are `claude` processes; they use `git` (installed with the package) and `gh`. Install them
-where the service finds them. The service's `PATH` is
-`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/lib/agern/.local/bin`.
+Agents (`claude` and `codex` processes) do not run on the host but each in a container of its own, as the user
+`agern-runner`. The image they start from is built on this machine right after the installation, in the background; it
+downloads about 1 GB and takes some minutes. Until it is there no agent starts.
 
 ```sh
-# Claude Code, native installer, as the agern user (ends up in /var/lib/agern/.local/bin):
-sudo -u agern -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
-# (without sudo: sudo-less systems can use  runuser -u agern -- env HOME=/var/lib/agern bash -c '…')
-
-# GitHub CLI (Debian 12 ships an old 2.23; GitHub's apt repository has current versions:
-# https://github.com/cli/cli/blob/trunk/docs/install_linux.md)
-sudo apt install gh
-
-# A headless browser for the UX and UI design reviewers, who run the app under review and attach
-# screenshots of it to the run (recommended by the package, so usually installed already on Debian;
-# on Ubuntu it is only a launcher for the chromium snap: use Google Chrome's .deb or a project's Playwright):
-sudo apt install chromium fonts-noto-core
+journalctl -fu agern-agent-image       # follow the build
+sudo agern agent-image build           # build it by hand (also to get the distribution's security updates)
+sudo agern agent-image status
 ```
 
-Nobody logs in to `claude` or `gh` as the `agern` user: each person registers their own Claude
-credential and GitHub token in Agern's Settings, and agents run with the credentials of the
-person who started them. `sudo agern doctor` reports what is missing and how to install it.
+A dropped connection does not matter: downloads are tried again, and a build that fails is started again after 2 minutes, then
+with longer pauses, up to 6 times a day. After that `sudo agern doctor` shows the failure and what to run.
+
+Every Sunday night `agern-agent-image-refresh.timer` builds the image again, so that agents get the distribution's security
+updates. Running agents keep the image they started from, and when the build fails the working image stays. It needs 10 GB
+free. `agern doctor` shows the image's age and warns after 21 days;
+`sudo systemctl disable --now agern-agent-image-refresh.timer` turns it off.
+
+It holds Claude Code and Codex in fixed versions, `git`, Node, Python, ripgrep and Chromium (for the
+reviewers' screenshots). Tools a project needs on top belong in its sandbox (section 13). What is installed on the
+host, including a `claude` in `/var/lib/agern/.local/bin` from an earlier version, is not used.
+
+Nobody logs in to `claude` or `gh` on the machine: each person registers their own Claude credential and GitHub token in
+Agern's Settings. Agents get the Claude credential of the person who started them. The GitHub token stays with Agern, which
+fetches, pushes and opens pull requests; agents have no `gh`, and `git push` in one says which tool to use.
+
+**Network of the agents.** Agents, sandboxes and image builds reach the public internet, but neither this machine nor any
+private or special address: your LAN, 100.64.0.0/10, link-local addresses with a cloud's metadata service, IPv6 ULA and
+the forms of IPv6 that carry an IPv4 address (so NAT64 does not work for them). Two exceptions:
+
+- the resolvers in `/etc/resolv.conf`, port 53. Names of your LAN can be looked up there, if the resolver knows them.
+  When the file changes, `agern-runner-firewall.path` sets the rules again.
+- `AGERN_RUNNER_ALLOW` in `/etc/agern/runner.env`, empty by default, for what builds need from your network, e.g. a package
+  mirror, a registry or an HTTP proxy: `AGERN_RUNNER_ALLOW="10.0.0.5:443 [fd00:1::5]:3128"`, TCP, each with its port, also
+  `10.0.0.0/24:443`. Every agent of every project can then reach it. An address of this machine stays closed. After a
+  change `sudo systemctl restart agern-runner`; `sudo agern doctor` shows what is open.
+
+A GitHub Enterprise server or a container registry with a private address needs an entry too. Deploys (docs/DEPLOY.md)
+and sandbox VMs are reached by the server, not by a container, and need none.
+
+The limits of an agent's container (4 GB memory, 2 CPUs, 1024 processes, 20 GB work tree) are in `/etc/agern/runner.env`;
+after a change `sudo systemctl restart agern-runner`, which stops running agents. A machine for four agents at a time
+needs about 16 GB of memory plus what its sandboxes use.
+
+**A file system for the agents.** Give `/var/lib/agern-runner` one of its own (100 GB or more; ext4 or xfs), so that agents
+that fill it do not stop the server and PostgreSQL. `agern doctor` recommends it when there is none. Best before the installation; later, with
+an empty logical volume or disk (here `/dev/vg0/agern-runner`):
+
+```sh
+sudo systemctl stop agern agern-runner.socket agern-runner agern-agent-image
+sudo mkfs.ext4 /dev/vg0/agern-runner && sudo mount /dev/vg0/agern-runner /mnt
+sudo cp -a --sparse=always /var/lib/agern-runner/. /mnt/ && sudo umount /mnt
+echo '/dev/vg0/agern-runner /var/lib/agern-runner ext4 defaults,nodev 0 2' | sudo tee -a /etc/fstab
+sudo mv /var/lib/agern-runner /var/lib/agern-runner.old && sudo mkdir /var/lib/agern-runner
+sudo mount /var/lib/agern-runner && sudo chown agern-runner:agern-runner /var/lib/agern-runner && sudo chmod 0700 /var/lib/agern-runner
+sudo systemctl start agern-runner.socket agern && sudo agern doctor     # then delete /var/lib/agern-runner.old
+```
 
 ## 6. Start
 
 ```sh
-sudo agern doctor     # configuration, Java, PostgreSQL login, claude/git/gh, headless browser, privileges, …
+sudo agern doctor     # configuration, Java, PostgreSQL login, the runner and the agent image, privileges, …
 sudo agern start      # waits until /api/health answers
 agern status
 ```
@@ -188,24 +245,115 @@ credential and GitHub token under Settings.
 
 ## 7. Network: firewall and TLS
 
-Agern is made for a **trusted LAN**. Do not expose it to the internet. Allow port 8080 (and SSH)
+Agern is made for a **trusted LAN**. Do not expose it to the internet. Allow port 443 (and SSH)
 from your LAN only, e.g. with `ufw`:
 
 ```sh
 sudo apt install ufw
 sudo ufw default deny incoming
 sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp
-sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 443 proto tcp
 sudo ufw enable
 ```
 
-**TLS.** Plain HTTP works on a LAN (the second factor is TOTP, which does not need HTTPS). For
-HTTPS put a reverse proxy (Caddy, nginx) on the same machine in front of it, set
-`FACTORY_PUBLIC_URL=https://agern.lan` (this also makes the session cookie `Secure`) and
-`FACTORY_HOST=127.0.0.1` so only the proxy reaches the server. The proxy must pass WebSockets
-(`/api/ws/…`) and should send `X-Forwarded-For` (Caddy does by default; nginx:
-`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) — besides logging, that header is
-what keeps the host-local endpoint `/api/internal/activity` from answering through the proxy.
+**TLS is required.** Agern refuses logins and session cookies over plain HTTP from any other machine.
+A reverse proxy on the same machine terminates TLS; Agern listens on loopback behind it. In
+`/etc/agern/agern.env`:
+
+```sh
+FACTORY_HOST=127.0.0.1
+FACTORY_PUBLIC_URL=https://agern.lan      # exactly what people type
+```
+
+**The short way: Caddy on this machine, set up by Agern.**
+
+```sh
+sudo agern https setup agern.lan       # the name people will type
+```
+
+This installs Caddy from Debian, writes `/etc/caddy/Caddyfile`, sets the two variables above and `FACTORY_PROXY_SECRET` (what
+Caddy proves itself with, so that no other local user can pass for the proxy), restarts Agern when it is idle and checks the
+address. It refuses when something else uses port 80 or 443, or when you have a Caddyfile of your own; nothing is set
+up unless you run it. The certificate comes from a certificate authority Caddy makes on this machine, so:
+
+```sh
+sudo agern https ca >agern-ca.crt      # its root certificate; prints the fingerprint
+```
+
+Give that file to people to trust (see "The certificate" below), and let the name lead to this machine in your DNS. With a
+certificate you got elsewhere: `sudo agern https setup agern.example.com --cert /path/fullchain.pem --key /path/privkey.pem`
+(files the user `caddy` can read). Caddy's admin endpoint is off, because it would show the secret to every local user: after a
+change by hand, or a new certificate file, use `systemctl restart caddy`, not `reload`.
+
+**By hand.** The proxy must set `X-Forwarded-Proto` and `X-Forwarded-For` itself (not pass on what the browser
+sent) and pass WebSockets (`/api/ws/…`). Give it a secret as well: put the same 32 or more random characters
+(`openssl rand -hex 32`) in `FACTORY_PROXY_SECRET` and in its configuration, which other users must not be able to read. With a
+Caddy of your own:
+
+```
+agern.lan {
+    tls internal
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Agern-Proxy THE-SECRET
+    }
+}
+```
+
+With nginx:
+
+```
+server {
+    listen 443 ssl;
+    server_name agern.lan;
+    ssl_certificate     /etc/ssl/agern/fullchain.pem;
+    ssl_certificate_key /etc/ssl/agern/privkey.pem;
+    client_max_body_size 0;                      # Agern has its own limits
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Agern-Proxy THE-SECRET;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 30m;
+    }
+}
+```
+
+A request must reach Agern within five minutes of being sent (docs/ARCHITECTURE.md §4 "Known computers"). nginx keeps
+uploads back until they are complete; for large files over slow lines add `proxy_request_buffering off;`.
+Live updates need the header `Sec-WebSocket-Protocol` in both directions; nginx passes it on by itself.
+
+`X-Forwarded-For` is also what login limits count by, and what keeps the host-local endpoint
+`/api/internal/activity` from answering through the proxy.
+
+**The certificate, without a public address.** No machine on the internet has to reach Agern:
+
+- *A name of your own domain and a DNS-01 certificate* (nothing to install on people's computers).
+  Point e.g. `agern.example.com` at the private address in your DNS (public or internal), and let
+  Caddy (with your DNS provider's module), `certbot` or `lego` prove the domain by a DNS record
+  instead of a connection. The API token for the DNS zone lies on the machine: allow it only the
+  `_acme-challenge` record when your provider can. Debian's Caddy has no DNS modules; with `certbot` and the plugin of your
+  provider (e.g. `python3-certbot-dns-rfc2136`) run `certbot certonly` with a deploy hook that copies the two files to where
+  `caddy` can read them and restarts it, then `agern https setup … --cert … --key …`.
+- *Your own certificate authority* (any name, such as `agern.lan`). If your organisation has one, let it
+  issue the certificate. Otherwise `tls internal` makes Caddy its own: give people its root
+  certificate (`sudo agern https ca`; it lies in `/var/lib/caddy/.local/share/caddy/pki/authorities/local/`), to add to the trusted
+  authorities of their system or browser. Hand it over by a way they trust, and keep the `root.key` beside
+  it private: whoever has it can impersonate any site to them. Do not teach people to click past the
+  warning; with HSTS the browser does not let them after the first visit.
+  Claude Code on their computers (personal MCP tokens) needs `NODE_EXTRA_CA_CERTS=<root.crt>` set.
+
+**A proxy on another machine** needs `FACTORY_HOST` set to an address it can reach, a firewall that lets
+only the proxy reach port 8080, and `FACTORY_TRUSTED_PROXIES=<its address>`; the part between the two
+machines is then plain HTTP, so it must not cross a network others can listen on.
+
+**After switching to HTTPS** everybody signs in again. Check that `https://…/api/auth/providers` answers
+`"insecure":null`; otherwise it says what is missing.
+
 The proxy must also pass `POST /mcp` (personal MCP tokens: Claude Code on users' own computers reaches
 Agern's factory tools through `FACTORY_PUBLIC_URL`, docs/ARCHITECTURE.md §7 "Personal tokens") and must not
 buffer its responses: slow tool calls are answered as an event stream that can run for minutes (Caddy
@@ -218,47 +366,70 @@ headers) is summarised in [README.md, "Security: read this first"](../README.md#
 ## 8. Upgrades, rollback and automatic upgrades
 
 ```sh
-sudo agern upgrade                       # latest release (stable channel)
+sudo agern upgrade                       # latest release
 sudo agern upgrade --version 1.4.0       # a specific release
-sudo agern upgrade --channel main        # the newest build of main (see §12)
-sudo agern upgrade --file ./agern_1.4.0_all.deb   # a package you have (no checksum check)
+sudo agern upgrade --file ./agern_1.4.0_all.deb   # a downloaded release, with MANIFEST and MANIFEST.sig next to it
 sudo agern rollback                      # reinstall the previous package
 agern version
 ```
 
-`agern upgrade` downloads `SHA256SUMS` and the package from the GitHub release (anonymously; the
-repository is public), verifies the SHA-256 (refusing on a mismatch before anything changes),
-installs with `apt-get install`, so new dependencies resolve, and waits until `/api/health`
-reports the new version — reinstalling the previous package automatically if it does not come up.
-It refuses while pipeline runs or agents are active (a restart fails runs in progress); `--force`
-overrides that, reinstalls the installed version and allows a downgrade. The installed package and
-the one before it are kept in `/var/cache/agern` for `agern rollback`. When the version being
-replaced was installed some other way (the first `apt install`, a main build that has since moved
-on), `agern upgrade` downloads it again from its release if it can, and otherwise rebuilds the
-package from the installed files (only when `dpkg --verify agern` finds them unchanged). If neither
-works it says that no rollback copy could be kept, and `agern rollback` then refuses and points to
-`agern upgrade --version X.Y.Z --force`. Database migrations run on startup and are not undone by a
-rollback.
+`agern upgrade` downloads the release's `MANIFEST` and `MANIFEST.sig` (anonymously; the repository is
+public) and checks the signature with the installed release keys before it looks at anything else
+([section 14](#14-release-signatures)). The manifest must be for the version asked for (without one: a
+stable release), and not older, by version or build date, than what is installed. Then it downloads the
+package into a root-only directory, checks its size and SHA-256 against the manifest, installs that
+same file with `apt-get install`, so new dependencies resolve, and waits until `/api/health` reports the
+new version. Any mismatch stops it before `dpkg` or `apt` has read the package. Without a trusted
+release key it refuses every release.
 
-You can also upgrade with plain `apt install ./agern_….deb`; the configuration is never touched
-either way.
+It also refuses while pipeline runs or agents are active (a restart fails runs in progress); `--force`
+overrides that and reinstalls the installed version. A **downgrade** needs `--force` *and* typing the version
+on the terminal: an old release stays validly signed, so going back to its known holes must be a person's
+decision. (Before, `--force` alone was enough; scripts that downgrade no longer work unattended.)
+
+**Rollback.** The installed package and the one before it are kept in `/var/cache/agern` with their signed
+manifests, and `agern rollback` verifies them again before it reinstalls. Only a version that was seen running
+healthy here is kept; one that did not come up after its installation is replaced by the version
+before it at once, never becomes the rollback target, and is not installed automatically again. When the
+version being replaced was installed some other way (the first `apt install`), `agern upgrade` downloads
+its signed release again. If there is none (an unsigned build), it says so: then neither `agern rollback`
+nor the automatic rollback can return to it, and the way back is `agern upgrade --version X.Y.Z --force`.
+After `agern rollback` the timer does not bring the version you left back; a newer release it installs.
+Database migrations run on startup and are not undone by a rollback.
+
+**A package that is not signed**, such as a build of `main` or your own, is only installed from a local
+file and only when you say so:
+
+```sh
+sudo agern upgrade --file ./agern_….deb --allow-unsigned
+```
+
+Its maintainer scripts run as root, so do this only with a package you built or checked. There is no such option
+for downloads or automatic upgrades, and unsigned packages are not kept for a rollback.
+
+You can also upgrade with plain `apt install ./agern_….deb` (`apt` checks no signature: do steps 1–3 of
+[section 3](#3-install-the-package) yourself); the configuration is never touched either way.
 
 **Automatic upgrades** (opt-in):
 
 ```sh
-sudo agern auto-upgrade on                  # channel from AGERN_UPGRADE_CHANNEL (default stable)
-sudo agern auto-upgrade on --channel main   # also stores the channel in agern.env
+sudo agern auto-upgrade on                  # signed stable releases, the only channel
 agern auto-upgrade status                   # channel, next check, waiting/given up, the server's view, recent log
 sudo agern auto-upgrade off
 ```
 
-`agern-upgrade.timer` runs every 15 minutes (as root). When the channel has a newer version, it
-asks the server (on loopback) whether anybody's work is in progress: runs in `queued`, `spec`,
+`agern-upgrade.timer` runs every 15 minutes (as root). It installs only the latest signed
+stable release, never a pre-release, a downgrade or a build of `main`; with `AGERN_UPGRADE_CHANNEL=main`
+left from an earlier version it installs nothing and fails with a message
+(`sudo agern auto-upgrade on --channel stable`). When there is a newer version, it asks the server (on loopback) whether anybody's work is in progress: runs in `queued`, `spec`,
 `building`, `reviewing` or `approving`, or agents that are starting or mid-turn. Runs waiting for a
 human and chats between turns survive a restart and do not count. While busy it postpones to the
 next tick; after `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24) of waiting for the same version it
 gives up on that version with a warning in the journal (`journalctl -u agern-upgrade -p warning`)
 — a newer version starts a new wait, and `sudo agern upgrade` installs it whenever you like.
+A version that did not come up is not tried again automatically. A failed download or `apt` run is tried
+again after 30 minutes, then an hour, and so on (at most 4 hours apart); after three failed `apt` runs that
+version is left alone too. `agern auto-upgrade status` as root lists these versions.
 
 A building release is never idle at a timer tick, so the timer also reports what it found to the
 server (`POST /api/internal/upgrade` on loopback). When a newer version is waiting and no other run
@@ -314,11 +485,12 @@ and an empty database), then
 
 ```sh
 sudo apt remove agern    # stops and disables the service and timer; keeps config, data, user, database
-sudo apt purge agern     # also removes /etc/agern/agern.env, /var/cache/agern and the agern user/group
+sudo apt purge agern     # also removes /etc/agern, /var/cache/agern, /var/lib/agern-runner and both users
 ```
 
 Purge first saves a root-only copy of `agern.env` in `/var/backups/agern.env.purged-<time>`
-(the master key is needed to use the database again). It never deletes `/var/lib/agern` or the
+(the master key is needed to use the database again). `/var/lib/agern-runner` holds the work trees: commits agents had not pushed are gone
+after a purge. It never deletes `/var/lib/agern` or the
 database; it prints what it left behind:
 
 ```sh
@@ -331,26 +503,34 @@ sudo -u postgres dropdb factory && sudo -u postgres dropuser factory
 The overview (trust model, what is merged without a human, personal MCP tokens) is in
 [README.md, "Security: read this first"](../README.md#security-read-this-first); the GitHub token scopes
 and permissions each feature needs are in [GITHUB-TOKEN.md](GITHUB-TOKEN.md). This section
-covers the machine. Agents can read `/etc/agern/agern.env` and other users' workspaces, so the users
-of one instance must trust each other.
+covers the machine.
 
-Agents run as the unprivileged `agern` user with Claude Code's permission prompts bypassed: treat
-everything the `agern` user can do as something an agent can do. The design keeps root out of
-reach:
+Agents run with Claude Code's permission prompts bypassed: treat an agent as hostile. Two users keep it from the rest:
+
+- **`agern` runs the server** and holds the secrets: `/etc/agern/agern.env`, the database login, `/var/lib/agern`. It runs
+  no agent and has no Podman.
+- **`agern-runner` runs the containers** and owns work trees and images (`/var/lib/agern-runner`). It cannot read anything
+  of `agern`'s. The server asks it for named operations over `/run/agern-runner/runner.sock`, which only `agern` can open.
+- **An agent sees its container:** its own work tree, a home of its own, the tools of the agent image; no capabilities, a
+  read-only system, limits. It cannot open connections to this machine or to private addresses (nftables rules the runner
+  depends on, section 5), only to Agern's tools through a socket that offers nothing else.
+- **The GitHub token** is only ever given to a container that runs one git command in a repository of the server's, which
+  no agent's container mounts.
+- **What an agent still has:** its owner's Claude credential, the public internet, and what the resolver answers.
+
+The design also keeps root out of reach of both users:
 
 - **No way up.** The `agern` user has no sudo rules and no login shell; the unit sets
   `NoNewPrivileges`, an empty capability bounding set and `RestrictSUIDSGID`, so setuid programs
   (`sudo`, `su`) cannot elevate from inside the service. `agern doctor` fails when `agern` is in
   `sudo`/`wheel`/`admin`/`root` and warns about root-equivalent groups (`docker`, `lxd`, `incus`,
-  `libvirt`, `disk`). Adding `agern` to `docker` gives every agent root on the host: use rootless
-  Docker or Podman for agents instead.
-- **Sandboxes add no privilege.** The optional sandbox unit (§13) runs rootless Podman as `agern`
-  without `NoNewPrivileges`, so that `newuidmap`/`newgidmap` can map the subordinate ids root gave
-  `agern` — ids that belong to no account. Its socket is `agern`'s alone. No rootful Podman, no
-  `docker` group, no privileged helper, no sudo rule.
-- **Only root installs packages**, by hand or through the root-owned timer, and only an
-  `agern_*.deb` from a GitHub release whose SHA-256 matches the release's `SHA256SUMS`, or a file
-  the administrator names with `--file`. An agent can build a `.deb` but cannot get it installed.
+  `libvirt`, `disk`), and when `agern-runner` is in any group but its own.
+- **The runner's unit** has no `NoNewPrivileges`, so that `newuidmap`/`newgidmap` can map the subordinate ids root gave
+  `agern-runner` — ids that belong to no account. No rootful Podman, no `docker` group, no privileged helper, no sudo rule.
+- **Only root installs packages**, by hand or through the root-owned timer, and only the package of a
+  release whose manifest is signed by a key in the root-owned `release-signers` file (section 14), or a
+  file the administrator names with `--file … --allow-unsigned`. An agent can build a `.deb`, and even
+  someone who can edit the GitHub release cannot get another one installed.
 - **Nothing the `agern` user can write is executed or sourced by root** on the upgrade path: the
   units and `/usr/bin/agern` are root-owned package files; `/etc/agern/agern.env` is
   `root:agern 0640` (readable by the service, which has these values in its environment anyway)
@@ -358,12 +538,16 @@ reach:
   writable; downloads and state live in root-only `/var/cache/agern`; the maintainer scripts never
   follow paths inside `/var/lib/agern`.
 - **The idle signal is advisory.** `/api/internal/activity` only decides *when* the restart
-  happens. An agent that fakes it can at most get its own work interrupted; it cannot choose what
-  is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
+  happens; it never chooses what is installed. The same holds for the upgrade protocol (`/api/internal/upgrade`): its reports are
   validated (strict version pattern, bounded message) and can at most pause or delay work on this
   host. Root never reads `/var/lib/agern/upgrade-request` or anything else the server writes;
   `agern-upgrade.path` only lets the `agern` user cause an extra run of the check the timer runs,
-  at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted).
+  at most 3 per 10 minutes (`TriggerLimitBurst=`; the timer's own runs are not counted). That run takes no
+  version, channel, URL, force or rollback from anywhere the `agern` user can write.
+- **What remains:** somebody who takes over the server's process can claim to be busy (delaying an
+  upgrade until `AGERN_UPGRADE_MAX_WAIT_HOURS`, after which that version waits for you) or break the server
+  right after an upgrade (the previous healthy version is then reinstalled, once per version), but not
+  choose what is installed. Watch `agern auto-upgrade status` and `journalctl -u agern-upgrade`.
 
 ## 12. Developing Agern with Agern
 
@@ -375,26 +559,18 @@ organization that contains the `agern` repository, and the loop is:
 2. **CI** on `main` builds, tests and smoke-tests a `.deb` on Debian 12, Debian 13 and Ubuntu 24.04
    and publishes it as the rolling pre-release **`main-latest`**, versioned
    `<next>-main.<commit time UTC>.g<sha>` (package version `<next>~main.<time>.g<sha>`, so it sorts
-   after the last release, before the next one, and in commit order).
-3. With `sudo agern auto-upgrade on --channel main`, the **timer** notices the new build within
-   15 minutes and installs it **as soon as no run or agent is busy** — including the run that
-   produced it, which has finished by then.
-4. A tag `v1.5.0` (`scripts/release.sh 1.5.0`) publishes a normal release; the main channel moves
-   on to `1.5.1~main.…`, and a stable host upgrades to `1.5.0`.
+   after the last release, before the next one, and in commit order). These builds are **not signed**:
+   everything merged to `main` ends up there without a person looking at the result, so no Agern
+   installs them by itself. To try one, on a machine you can afford to lose: download it and
+   `sudo agern upgrade --file <package> --allow-unsigned`.
+3. A release is a decision of a person: `scripts/release.sh 1.5.0` pushes the tag `v1.5.0`, the release
+   workflow builds a **draft**, and whoever holds a release key checks and signs it on their own machine
+   (section 14) and publishes it.
+4. Hosts with `sudo agern auto-upgrade on` install it within 15 minutes, **as soon as no run or agent is
+   busy**. A host on a `main` build takes the next release too: it sorts after the builds before it.
 
-**`main` or `stable`?**
-
-| | `main` | `stable` |
-|---|---|---|
-| What you run | every merged change, minutes after the merge | tagged releases only |
-| Risk | a bad merge reaches the factory itself; it may break the very runs that would fix it | releases are cut deliberately |
-| Recovery | `sudo agern rollback` (the previous build is kept), or `agern upgrade --version <last release> --force` | `sudo agern rollback` |
-| Good for | a factory dedicated to developing Agern, watched by its developers | a factory others depend on |
-
-Practical advice for `main`: keep at least one person able to reach the machine over SSH (the
-web UI may be what broke), keep `AGERN_UPGRADE_MAX_WAIT_HOURS` moderate so long runs are not
-interrupted, and remember that database migrations are not undone by a rollback — a migration
-merged to `main` is effectively released on this machine.
+Keep at least one person able to reach the machine over SSH (the web UI may be what broke), and remember
+that database migrations are not undone by a rollback.
 
 ## 13. Sandboxes
 
@@ -408,64 +584,27 @@ taking the machine down. How a project writes its `.agern/sandbox.yml` (platform
 readiness checks, a non-root user, caches, examples) is in [SANDBOXES.md](SANDBOXES.md); the server's
 side is in [ARCHITECTURE.md §5](ARCHITECTURE.md#sandboxes).
 
-**What they are not, in this release.** The agent itself still runs on the host as the `agern`
-user, with its permissions bypassed. It can reach everything that user can — including Podman and
-the other runs' worktrees. A sandbox is a toolchain, sidecar and resource boundary, **not** a
-security boundary against the agent; containing the agent is a later release. What does hold: the
-containers are rootless (they belong to `agern`, never to root), never privileged, and Agern — not
-the project — decides their mounts, network, capabilities and limits. See also
-[README.md, "Security: read this first"](../README.md#security-read-this-first).
-
-**How it runs.** Podman runs as the `agern` user in a unit of its own,
-`agern-sandbox.service`, started through `agern-sandbox.socket` (`/run/agern-podman/podman.sock`,
-which only `agern` can open). `agern.service` keeps its hardening (`NoNewPrivileges`, no
-capabilities): rootless Podman cannot start under it, so the server talks to the sandbox service
-over that socket instead. The sandbox unit gives Podman only what rootless containers need, and its
-cgroup is delegated to `agern` so per-container limits work. Images, containers and volumes are
-stored in `/var/lib/agern/containers`.
+**How they run.** The runner starts them like the agents (section 5), in containers of `agern-runner`. The agent itself
+is in another container and reaches its sandbox only through Agern's tools. Sandboxes are never privileged, and Agern — not
+the project — decides their mounts, network, capabilities and limits.
 
 ### Enabling
 
-Sandboxes are off after installing the package. Install rootless Podman (the package only
-*suggests* it), then enable:
+Everything they need is installed with the package. They are off until you enable them:
 
 ```sh
-sudo apt install podman uidmap netavark aardvark-dns crun slirp4netns
 sudo agern sandbox enable
 ```
 
-The same package names exist on Debian 13, Ubuntu 24.04 and Debian 12 (the last one is no longer tested, see the top of this guide):
+It runs a **self-test as the `agern` user through the runner**: pulls a small image (`docker.io/library/busybox`; set
+`AGERN_SANDBOX_TEST_IMAGE` in `agern.env` when that registry is not allowed or not reachable), starts a service and a sandbox
+on a private network exactly as the server does, checks that the service is reachable by name, that the limits are in the
+container's cgroup, that the work tree is shared, and that a process over the memory limit is killed — then removes
+everything again. Only if all of that passed it sets `FACTORY_SANDBOX=podman` in `/etc/agern/agern.env`, enables the daily
+clean-up timer and restarts Agern, if nobody's work is in progress; otherwise it tells you to `sudo agern restart` later.
 
-| | Podman | crun | netavark / aardvark-dns | rootless network |
-|---|---|---|---|---|
-| Debian 12 | 4.3.1 | 1.8.1 | 1.4.0 | `slirp4netns` 1.2.0 |
-| Ubuntu 24.04 | 4.9.3 | 1.14.1 | 1.4.0 | `slirp4netns` 1.2.1 |
-| Debian 13 | 5.4.2 | 1.21 | 1.14.0 | `slirp4netns` 1.2.1 (not Podman 5's default pasta, see below) |
-
-`agern sandbox enable` never installs packages itself: if one is missing it prints the exact
-`apt install` line and changes nothing. Then it
-
-1. gives the `agern` user a range of 65536 subordinate uids and gids (`usermod --add-subuids
-   --add-subgids`), choosing a block that overlaps no other user's range and no uid or gid the
-   system knows; an existing range is kept. If your directory (LDAP, SSSD) has uids ≥ 100000 that
-   `getent passwd` does not list, give `agern` a range yourself first (`usermod --add-subuids
-   FIRST-LAST --add-subgids FIRST-LAST agern`) — a range that maps onto real accounts would let
-   container files belong to them;
-2. enables `agern-sandbox.socket` and starts the service;
-3. runs a **self-test as the `agern` user through the socket**: pulls a small image
-   (`docker.io/library/busybox`; set `AGERN_SANDBOX_TEST_IMAGE` in `agern.env` when that registry is
-   not allowed or not reachable), starts a sidecar and a sandbox on a private network exactly as the
-   server does, checks that the sidecar is reachable by name, that the limits are in the container's
-   cgroup, that a file written in `/workspace` belongs to `agern`, and that a process allocating more
-   than the memory limit is killed — then removes everything again;
-4. only if all of that passed, sets `FACTORY_SANDBOX=podman`, `FACTORY_SANDBOX_PODMAN_URL` and
-   `FACTORY_SANDBOX_CGROUP_PARENT` in `/etc/agern/agern.env`, enables the daily clean-up timer and
-   restarts Agern — if nobody's work is in progress; otherwise it tells you to `sudo agern restart`
-   later.
-
-Running it again is harmless (it re-runs the self-test). `sudo agern sandbox selftest` runs only
-the self-test. Then approve a project's `.agern/sandbox.yml` in the web UI; runs of that project use
-its sandbox from then on.
+Running it again is harmless. `sudo agern sandbox selftest` runs only the self-test. Then approve a project's
+`.agern/sandbox.yml` in the web UI; runs of that project use its sandbox from then on.
 
 ### Limits and settings
 
@@ -488,7 +627,7 @@ it also tests on a platform. Sidecars do not take a slot of `FACTORY_SANDBOX_MAX
 the machine for about `(FACTORY_SANDBOX_MAX_CONCURRENT + concurrent runs × sidecars) ×
 FACTORY_SANDBOX_MAX_MEMORY` on top of the agents. The admin page shows, per run, its containers and
 the memory they may use together.
-To cap all sandboxes together, give their unit a limit, e.g. `sudo systemctl edit agern-sandbox`:
+To cap all agents and sandboxes together, give the runner a limit, e.g. `sudo systemctl edit agern-runner`:
 
 ```ini
 [Service]
@@ -496,60 +635,52 @@ MemoryMax=12G
 CPUQuota=400%
 ```
 
-Under memory pressure the kernel kills sandbox processes before the server and PostgreSQL, and the
+Under memory pressure the kernel kills agents and sandboxes before the server and PostgreSQL, and the
 server gets the CPU first.
 
 ### Disk use
 
-Images, per-project cache volumes (e.g. Gradle or npm caches) and prepared images (each project's
-sandbox image after its setup script ran, reused by later runs so setup does not run every time) live
-in `/var/lib/agern/containers`; plan several GB per project image, and about as much again per prepared
-image (one per project, platform and approved definition). The admin page lists the prepared images
-with their sizes. `agern sandbox status` shows the
-sandboxes that exist, the cache volumes and Podman's disk use; `agern doctor` warns below 10 GB free
-and fails below 2 GB.
+Everything is in `/var/lib/agern-runner`: work trees with their homes and caches (`works`), agent images (`images`, about
+2.5 GB each, two during and after an upgrade) and sandbox images (`storage`). Plan several GB per project image, and about
+as much again per prepared image (one per project, platform and approved definition). Podman keeps an image once more for
+each work tree that uses it at the time, in that work tree's ids, so four runs with a 2 GB image use about 8 GB while they
+run. Every run is a full copy of its repository, and starts with empty caches.
 
-`agern-sandbox-prune.timer` runs daily (as `agern`) and removes images no container uses that were
-*built* more than `AGERN_SANDBOX_PRUNE_HOURS` ago — Podman does not record when an image was last
-used, so an idle old base image is removed and simply pulled again on the next run — plus unused
-prepared images older than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` (the shorter of the two ages wins)
-and unused volumes of that age that are not caches. Cache volumes are kept until you remove them:
+There is no hard quota: the runner measures every 15 seconds and stops the agent and sandbox of a work tree above its limit
+(`AGERN_RUNNER_WORK_MAX_MB`), and starts nothing with less than `AGERN_RUNNER_MIN_FREE_MB` free. A program that writes very
+fast can fill the disk in between, so give `/var/lib/agern-runner` a file system of its own if the server's disk must never
+fill.
+
+`agern-runner-prune.timer` runs daily and removes images no container uses that were *built* more than
+`AGERN_SANDBOX_PRUNE_HOURS` ago — Podman does not record when an image was last used, so an idle old base image is removed and
+simply pulled again on the next run — and unused prepared images older than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS`.
 
 ```sh
+sudo agern sandbox status             # containers, Podman's disk use, work trees
 sudo agern sandbox prune              # what the timer does
 sudo agern sandbox prune --prepared   # also every unused prepared image (setup runs again next time)
-sudo agern sandbox prune --caches     # also unused cache volumes and prepared images
-sudo agern sandbox prune --all        # every unused image and volume, regardless of age
+sudo agern sandbox prune --all        # every unused image, regardless of age
 ```
 
-### Troubleshooting
+### Troubleshooting agents and sandboxes
 
 ```sh
-sudo agern sandbox status
-sudo agern doctor                     # section "sandboxes"
+sudo agern doctor                     # section "agents and sandboxes"
 sudo agern sandbox selftest
-journalctl -u agern-sandbox -n 100
+journalctl -u agern-runner -n 100
 ```
 
-- *"packages … not installed"*: install exactly the packages named.
-- *The self-test cannot create a user namespace*: `sysctl user.max_user_namespaces` must be above 0
-  and, on Debian, `kernel.unprivileged_userns_clone` 1. On Ubuntu,
-  `kernel.apparmor_restrict_unprivileged_userns=1` (the default) needs the AppArmor profiles that come
-  with Ubuntu's Podman and crun packages.
-- *"limits not applied"* / doctor: *controllers not enabled*: the unit's cgroup is not delegated
-  (a local override removed `Delegate=yes`?) or the host boots with cgroups v1; sandboxes need
-  cgroups v2, the default on all supported releases.
-- *"setting up Pasta … Permission denied"*, or an `apparmor="DENIED"` line that `agern sandbox
-  selftest` or `agern doctor` shows: a distribution AppArmor profile refuses one of the sandbox
-  service's paths. Debian 13 confines pasta (Podman 5's default network helper) to `/run/user/<uid>`
-  and `/tmp`, and its profile has no `local/` include to extend it, so Agern's Podman configuration
-  uses slirp4netns instead (`default_rootless_network_cmd` in `/usr/share/agern/podman/containers.conf`).
-  If you see it, check that the package's copy of that file is unmodified (`dpkg --verify agern`) and
-  that `slirp4netns` is installed.
+- *"The runner … is not available"* in a chat or run: `systemctl status agern-runner.socket agern-runner`.
+- *"There is no agent image"*: section 5.
+- *A user namespace cannot be created*: `sysctl user.max_user_namespaces` must be above 0 and, on Debian,
+  `kernel.unprivileged_userns_clone` 1. On Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=1` (the default) needs the
+  AppArmor profiles that come with Ubuntu's Podman and crun packages.
+- *Limits*: they need cgroups v2, the default on all supported releases, and the unit's `Delegate=yes`.
+- *The firewall rules are missing*: `sudo systemctl restart agern-runner` sets them again. A firewall of yours that flushes the
+  whole ruleset (`flush ruleset` in `/etc/nftables.conf`) removes them; the runner then stops what runs and starts nothing.
+- *"Connection refused" from an agent or a build to a machine on your network*: private addresses are closed (section 5).
 - *An image cannot be pulled*: the registry must be in `FACTORY_SANDBOX_REGISTRIES` and reachable
   from the machine; Docker Hub limits anonymous pulls per address.
-- *After changing the subordinate ids by hand*: `sudo systemctl restart agern-sandbox` (this stops
-  running sandboxes).
 
 ### Disabling
 
@@ -557,12 +688,22 @@ journalctl -u agern-sandbox -n 100
 sudo agern sandbox disable            # refuses while runs or agents are busy; --force overrides
 ```
 
-It sets `FACTORY_SANDBOX=off`, restarts Agern, removes all sandbox containers and networks, and
-stops and disables the sandbox units. Images, cache volumes and the subordinate ids are kept, so
-enabling again is quick. To free the space as well: `sudo rm -rf /var/lib/agern/containers`
-after disabling (the files belong to `agern`'s subordinate ids, so only root can delete them).
-`apt purge agern` removes that directory too (and says so), and deleting the `agern` user drops its
-subordinate ids.
+It sets `FACTORY_SANDBOX=off`, restarts Agern and removes all sandbox containers. The runner stays on, since agents need
+it. Images are kept; `sudo agern sandbox prune --all` frees them.
+
+### Upgrading from a version without the runner
+
+Earlier versions ran agents on the host as `agern`, with work trees in `/var/lib/agern/workspaces` and sandboxes' storage in
+`/var/lib/agern/containers`. **Finish or cancel all runs before the upgrade**: nothing is moved, and a run in progress cannot
+continue. The main checkouts are cloned again from GitHub. Commits in a chat's local branch that were never pushed exist
+only in the old directory. When you are sure you need nothing from there:
+
+```sh
+sudo rm -rf /var/lib/agern/workspaces /var/lib/agern/containers
+```
+
+Old agents could read this machine's secrets. If you do not trust everything they were given to read, change the
+credentials after the upgrade: the database password, users' GitHub tokens and Claude credentials.
 
 ### Testing a host
 
@@ -571,13 +712,92 @@ Debian 13 is verified before a release. On a **throwaway** VM — it installs pa
 end — from a checkout of the repository:
 
 ```sh
-sudo bash packaging/deb/sandbox-host-test.sh ./agern_<version>_all.deb --it .
+sudo bash packaging/deb/runner-host-test.sh ./agern_<version>_all.deb
 ```
 
-It prints `PASS`/`FAIL` per check: enabling and the self-test, `agern doctor`, the server (under its
-hardened unit) reaching the sandbox service, the Podman integration test run as `agern` inside
-`agern.service` (needs a JDK; one is installed if missing), an upgrade keeping sandboxes on,
-pruning, disabling and purging.
+It prints `PASS`/`FAIL` per check: the agent image, `agern doctor`, a hostile agent whose every attempt must fail, chats, a
+run and sandboxes with a fake CLI, automatic upgrades, an upgrade, pruning, disabling and purging.
+
+## 14. Release signatures
+
+A release on GitHub can be changed by everyone, and every token, that may write to the repository. So
+Agern does not trust GitHub for what it installs as root. Every release carries
+
+- `MANIFEST`: format, product, version, channel (`stable`, or `prerelease` for versions with a suffix), build
+  date (the time of the commit), commit, whether the signer's own build of the server was `identical`
+  (`control-build=`), and SHA-256 and size of every file;
+- `MANIFEST.sig`: a signature of that file made with `ssh-keygen -Y sign` (namespace
+  `agern-release-manifest`) by a person, on their own machine, with a key that is not on GitHub or in CI.
+
+The public keys an installation accepts are in its own `/usr/share/agern/release-signers` (tarball installs:
+`/opt/agern/current/release-signers`), root-owned, installed with the package. Keys in a download are never
+used to check that download. `sudo agern doctor` prints their fingerprints. With no key in the file, or with a
+file others can write, every upgrade and download is refused.
+
+### Moving an existing installation to signed releases
+
+An Agern from before signatures has no key and does not check any. Bring it over **once, by hand**:
+
+1. `sudo agern auto-upgrade off`: the old version would install whatever the release holds.
+2. Get the fingerprint of the release key from the maintainers some other way than GitHub.
+3. Do steps 1–3 of [section 3](#3-install-the-package) on the machine, comparing the fingerprint, down to
+   `sudo apt install "./$deb"`. This replaces the package and keeps the configuration and data. (It restarts
+   the server: pick a quiet moment.)
+4. `sudo agern doctor` must list the same fingerprint(s) under "trusted release keys".
+5. `sudo agern auto-upgrade on --channel stable`, if you want automatic upgrades.
+
+The version you came from has no signed package, so `agern rollback` cannot return to it; keep its `.deb` if
+you may need it (`agern upgrade --file … --allow-unsigned --force`).
+
+Tarball installs: put the checked `release-signers` file in a root-owned directory and run the new
+`install.sh` (checked against the manifest like the package above) with it, once:
+
+```sh
+sudo install -m 0600 -o root release-signers /root/agern-release-signers
+sudo bash install.sh --signers /root/agern-release-signers
+```
+
+### Signing a release (maintainers)
+
+Create the key once, preferably on a FIDO security key, where it cannot be copied. Make a second one as a
+backup, kept somewhere else, and add both:
+
+```sh
+ssh-keygen -t ed25519-sk -O verify-required -C "agern release key 1" -f ~/.ssh/agern-release-1
+# packaging/release-signers, one line per key:
+printf 'agern-release namespaces="agern-release-manifest" %s\n' "$(cat ~/.ssh/agern-release-1.pub)"
+ssh-keygen -lf ~/.ssh/agern-release-1.pub    # the fingerprint to give to administrators, not only on GitHub
+```
+
+Then for every release:
+
+```sh
+scripts/release.sh 1.5.0                                          # tag; the workflow builds a draft
+git fetch origin --tags && git switch main && git pull            # the scripts and the tag, up to date
+scripts/sign-release.sh --key ~/.ssh/agern-release-1 1.5.0        # download, check, build, compare, sign, upload
+gh release edit v1.5.0 --draft=false                              # publish
+```
+
+`sign-release.sh` compares every script, unit and key file in the packages with the tag. `agern.jar` it builds again
+from the tag (`scripts/control-build.sh`, a few minutes) and refuses to sign unless CI's is the same file, byte for
+byte; if not, it lists the entries that differ. So a release made by a tampered CI run does not get a signature. This needs
+Docker (on a Mac: Docker Desktop, running) and the network. The build runs in containers that see no file and no
+credential of your machine, and no network once everything is downloaded.
+
+What the signature does not say is that the source is good: a harmful commit, or a harmful dependency that is pinned with its
+checksum, gives the same jar twice. Look at what changed since the last release before you sign
+(`git log v1.4.0..v1.5.0`), also in `gradle/verification-metadata.xml`, `web/package-lock.json` and
+`scripts/control-build/`. The manual's PDF is not compared with anything.
+
+**Without a control build**, in an emergency: `--without-control-build "<reason>"`. It asks for another confirmation, the
+signed `MANIFEST` says `control-build=skipped (<reason>)`, and every host that installs the release prints that. Do not use
+it because the jars differ: find out why first.
+
+**Rotation.** Hosts check with the keys of the version they run. Add the new key next to the old one, publish at
+least one release signed with the **old** key, then sign with the new one, and remove the old line later. A host
+that skipped that release needs the manual step above. **A lost or stolen key:** publish a release without its
+line, signed with the backup key, and tell administrators to install it at once; a host accepts the stolen key
+until it runs that release.
 
 ## Appendix: Proxmox
 

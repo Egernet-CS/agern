@@ -1,11 +1,21 @@
 import { ApiError, type Api, type Channel, type ChannelHandlers } from './api';
+import { recentlyActive } from '../lib/activity';
+import { deviceKeyId, forgetDeviceSession, prove, proven, publicKey } from '../lib/device';
+import { untilKnown } from '../lib/stepUp';
 import type { FactoryEvent, FeedFrame } from './types';
 
-/** Real backend client. Cookie auth; every mutating request carries the CSRF header. */
+/** Real backend client. Cookie auth; every request carries a proof of this computer, a mutating one the CSRF header too. */
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
+  return proven(method, path, text, (proof) => send<T>(method, path, text, proof));
+}
+
+async function send<T>(method: string, path: string, body: string | undefined, proof: Record<string, string>, as: 'json' | 'blob' = 'json'): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json', ...proof };
   if (method !== 'GET') headers['X-Factory-Request'] = '1';
+  // Polling of a page nobody uses must not keep the session alive.
+  if (!recentlyActive()) headers['X-Agern-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
@@ -13,12 +23,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       method,
       headers,
       credentials: 'include',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body,
     });
   } catch {
     throw new ApiError(0, 'network', 'The factory server could not be reached.');
   }
   if (res.status === 204 || res.status === 202) return undefined as T;
+  if (as === 'blob' && res.ok) return (await res.blob()) as T;
   const text = await res.text();
   let data: unknown = undefined;
   if (text) {
@@ -38,16 +49,17 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 const enc = encodeURIComponent;
 
 /** Raw-body upload with progress (fetch cannot report upload progress). [body]: a file or a slice of one. */
-function upload<T>(
-  path: string,
-  body: Blob,
-  opts?: { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal; method?: 'POST' | 'PUT' },
-): Promise<T> {
+type UploadOptions = { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal; method?: 'POST' | 'PUT' };
+const upload = <T>(path: string, body: Blob, opts?: UploadOptions): Promise<T> =>
+  proven(opts?.method ?? 'POST', path, body, (proof) => sendUpload<T>(path, body, proof, opts));
+
+function sendUpload<T>(path: string, body: Blob, proof: Record<string, string>, opts?: UploadOptions): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(opts?.method ?? 'POST', path);
     xhr.withCredentials = true;
     xhr.setRequestHeader('X-Factory-Request', '1');
+    for (const [name, value] of Object.entries(proof)) xhr.setRequestHeader(name, value);
     xhr.setRequestHeader('Accept', 'application/json');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (e) => opts?.onProgress?.(e.loaded, e.lengthComputable ? e.total : body.size);
@@ -84,26 +96,52 @@ function wsUrl(path: string): string {
   return `${proto}//${location.host}${path}`;
 }
 
+/** Opens a socket. No header of ours goes with it, so the proof is offered as its second protocol; never in the address. */
 function openSocket<T>(path: string, handlers: ChannelHandlers<T>): Channel {
+  let ws: WebSocket | null = null;
   let closedByUs = false;
-  const ws = new WebSocket(wsUrl(path));
-  ws.onopen = () => handlers.onOpen?.();
-  ws.onmessage = (m) => {
-    try {
-      handlers.onFrame(JSON.parse(typeof m.data === 'string' ? m.data : '') as T);
-    } catch {
-      // ignore malformed frames
-    }
+  const open = async () => {
+    const proof = await untilKnown(() => prove('GET', path));
+    if (closedByUs) return;
+    ws = new WebSocket(wsUrl(path), ['agern', proof]);
+    ws.onopen = () => handlers.onOpen?.();
+    ws.onmessage = (m) => {
+      try {
+        handlers.onFrame(JSON.parse(typeof m.data === 'string' ? m.data : '') as T);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    ws.onclose = (e) => {
+      // A browser does not say why: the next attempt asks the server which session this is and whether it knows us.
+      forgetDeviceSession();
+      if (!closedByUs) handlers.onClose?.({ code: e.code, reason: e.reason });
+    };
   };
-  ws.onclose = (e) => {
-    if (!closedByUs) handlers.onClose?.({ code: e.code, reason: e.reason });
-  };
+  open().catch((e: unknown) => {
+    if (!closedByUs) handlers.onClose?.({ code: e instanceof ApiError && e.status === 401 ? 4401 : 1006, reason: (e as Error).message });
+  });
   return {
     close() {
       closedByUs = true;
-      ws.close();
+      ws?.close();
     },
   };
+}
+
+/** A download the browser saves itself, as it arrives. The answer is an attachment, so the page stays. */
+function submitForm(path: string, proof: string) {
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = path;
+  const field = document.createElement('input');
+  field.type = 'hidden';
+  field.name = 'proof';
+  field.value = proof;
+  form.append(field);
+  document.body.append(form);
+  form.submit();
+  form.remove();
 }
 
 export const httpApi: Api = {
@@ -111,8 +149,8 @@ export const httpApi: Api = {
   githubStatus: (opts) => get('/api/github/status' + (opts?.brief ? '?brief=1' : '')),
   providers: () => get('/api/auth/providers'),
   login: (username, password) => post('/api/auth/login', { username, password }),
-  totp: (code) => post('/api/auth/totp', { code }),
-  totpEnroll: (code) => post('/api/auth/totp/enroll', { code }),
+  totp: async (code) => post('/api/auth/totp', { code, deviceKey: await publicKey() }),
+  totpEnroll: async (code) => post('/api/auth/totp/enroll', { code, deviceKey: await publicKey() }),
   regenerateRecoveryCodes: (code) => post('/api/me/recovery-codes', { code }),
   resetTwoFactor: (id) => post(`/api/admin/users/${enc(id)}/reset-2fa`),
   mcpTokens: () => get('/api/me/mcp-tokens'),
@@ -121,6 +159,29 @@ export const httpApi: Api = {
   adminMcpTokens: () => get('/api/admin/mcp-tokens'),
   adminRevokeMcpToken: (id) => del(`/api/admin/mcp-tokens/${enc(id)}`),
   logout: () => post('/api/auth/logout'),
+  stepUp: (code) => post('/api/auth/step-up', { code }),
+  registerDevice: async (code) => {
+    const deviceKey = await publicKey();
+    if (!deviceKey) throw new ApiError(0, 'no_device_key', 'This browser cannot make a key for this computer. Use another browser.');
+    await post('/api/auth/device', { code, deviceKey });
+  },
+  knownDevices: async () => get(`/api/me/devices?key=${await deviceKeyId()}`),
+  removeDevice: (id) => del(`/api/me/devices/${enc(id)}`),
+  webSessions: () => get('/api/me/sessions'),
+  endWebSession: (id) => del(`/api/me/sessions/${enc(id)}`),
+  endAllWebSessions: () => del('/api/me/sessions'),
+  replaceTwoFactor: () => post('/api/me/two-factor'),
+  confirmTwoFactor: (code) => post('/api/me/two-factor/confirm', { code }),
+  setUserDisabled: (id, disabled) => post(`/api/admin/users/${enc(id)}/${disabled ? 'disable' : 'enable'}`),
+  auditLog: (q) => {
+    const p = new URLSearchParams();
+    if (q.before !== undefined) p.set('before', String(q.before));
+    if (q.user) p.set('user', q.user);
+    if (q.event) p.set('event', q.event);
+    return get(`/api/admin/audit?${p}`);
+  },
+  blockedRepositories: () => get('/api/admin/repositories'),
+  decideRepository: (name, githubId, decision) => post(`/api/admin/repositories/${enc(name)}`, { githubId, decision }),
   me: () => get('/api/me'),
   putClaudeCredential: (kind, value) => put('/api/me/claude-credential', { kind, value }),
   deleteClaudeCredential: () => del('/api/me/claude-credential'),
@@ -164,7 +225,8 @@ export const httpApi: Api = {
   cancelRelease: (id) => post(`/api/releases/${enc(id)}/cancel`),
   retryReleaseIssue: (id, issueNumber, mode) => post(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`, mode ? { mode } : {}),
   releaseIssueRetryOptions: (id, issueNumber) => get(`/api/releases/${enc(id)}/issues/${issueNumber}/retry`),
-  approveRelease: (id, despiteChecks) => post(`/api/releases/${enc(id)}/approve`, despiteChecks ? { despiteChecks: true } : {}),
+  approveRelease: (id, despiteChecks, approvalKey) =>
+    post(`/api/releases/${enc(id)}/approve`, { ...(despiteChecks ? { despiteChecks: true } : {}), ...(approvalKey ? { approvalKey } : {}) }),
   withdrawReleaseApproval: (id) => del(`/api/releases/${enc(id)}/approval`),
   checkRelease: (id) => post(`/api/releases/${enc(id)}/check`),
   retryReleaseTag: (id) => post(`/api/releases/${enc(id)}/tag`),
@@ -206,6 +268,11 @@ export const httpApi: Api = {
   cancelProjectFileUpload: (repo, id) => del(`/api/projects/${enc(repo)}/file-uploads/${enc(id)}`),
   updateProjectFile: (repo, id, body) => put(`/api/projects/${enc(repo)}/files/${enc(id)}`, body),
   deleteProjectFile: (repo, id) => del(`/api/projects/${enc(repo)}/files/${enc(id)}`),
+  file: (url) => proven('GET', url, undefined, (proof) => send<Blob>('GET', url, undefined, proof, 'blob')),
+  downloadProjectFile: (repo, id) => {
+    const path = `/api/projects/${enc(repo)}/files/${enc(id)}/content`;
+    return proven('POST', path, undefined, async (proof) => submitForm(path, proof['X-Agern-Proof']));
+  },
   projectFileUrl: (repo, id) => `/api/projects/${enc(repo)}/files/${enc(id)}/content`,
   setProjectFileManagers: (repo, usernames) => put(`/api/projects/${enc(repo)}/file-managers`, { usernames }),
   adminProjectFiles: () => get('/api/admin/project-files'),
@@ -224,7 +291,12 @@ export const httpApi: Api = {
   },
   run: (id) => get(`/api/runs/${enc(id)}`),
   runTotals: (id) => get(`/api/runs/${enc(id)}/totals`),
-  approveRun: (id, closeIssue) => post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined ? undefined : { closeIssue }),
+  approveRun: (id, closeIssue, target) =>
+    post(`/api/runs/${enc(id)}/approve`, closeIssue === undefined && !target ? undefined : { ...(closeIssue === undefined ? {} : { closeIssue }), ...target }),
+  confirmations: () => get('/api/confirmations'),
+  confirmationDiff: (id) => get(`/api/confirmations/${enc(id)}/diff`),
+  confirm: (id) => post(`/api/confirmations/${enc(id)}/confirm`),
+  decline: (id) => post(`/api/confirmations/${enc(id)}/decline`),
   setRunPartial: (id, partial) => put(`/api/runs/${enc(id)}/partial`, { partial }),
   setBlocker: (id, n, state, note) => put(`/api/runs/${enc(id)}/blockers/${n}`, note === undefined ? { state } : { state, note }),
   // 202 Accepted: request() drops that body, so the run is read again (it shows the check running).
@@ -235,6 +307,8 @@ export const httpApi: Api = {
   stopBlockerCheck: (id, n) => del(`/api/runs/${enc(id)}/blockers/${n}/check`),
   updateRun: (id) => post(`/api/runs/${enc(id)}/update`),
   mergeAnywayRun: (id, headSha) => post(`/api/runs/${enc(id)}/merge-anyway`, { headSha }),
+  runWorkflowDiff: (id) => get(`/api/runs/${enc(id)}/workflow-review`),
+  decideRunWorkflows: (id, key, allow) => post(`/api/runs/${enc(id)}/workflow-review/${allow ? 'approve' : 'reject'}`, { key }),
   cancelRun: (id) => post(`/api/runs/${enc(id)}/cancel`),
   retryRunNow: (id) => post(`/api/runs/${enc(id)}/network/retry`),
   giveUpRun: (id) => post(`/api/runs/${enc(id)}/network/give-up`),

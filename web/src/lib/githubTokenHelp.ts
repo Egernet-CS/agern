@@ -25,8 +25,8 @@ export const INTRO =
 
 export const SUMMARY = {
   classic: {
-    scopes: [{ name: 'repo' }, { name: 'workflow' }, { name: 'read:org', recommended: true }],
-    url: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:org&description=Agern',
+    scopes: [{ name: 'repo' }, { name: 'workflow' }],
+    url: 'https://github.com/settings/tokens/new?scopes=repo,workflow&description=Agern',
   },
   fineGrained: {
     resourceOwner: 'the organization',
@@ -44,7 +44,7 @@ export const SUMMARY = {
     url: 'https://github.com/settings/personal-access-tokens/new',
   },
   note:
-    'The organization may have to approve a fine-grained token, or you may have to authorise a classic token for its single sign-on (SSO). An agent can do everything the token allows, so limiting a fine-grained token to selected repositories is the way to narrow what Agern and its agents can touch.',
+    'The organization may have to approve a fine-grained token, or you may have to authorise a classic token for its single sign-on (SSO). Agents never get the token: Agern uses it for them, for what its tools offer. Limiting a fine-grained token to selected repositories narrows what Agern can touch.',
 };
 
 export const FEATURES: TokenFeature[] = [
@@ -54,8 +54,6 @@ export const FEATURES: TokenFeature[] = [
     what: 'Agern lists the repositories of the organization that your token can see as projects; private repositories only when the token may read them.',
     classic: {
       required: ['repo'],
-      recommended: ['read:org'],
-      note: 'Agern itself does not need `read:org`; the `gh` CLI the agents use expects it.',
     },
     fineGrained: {
       repository: [{ name: 'Metadata', access: 'read' }],
@@ -68,18 +66,19 @@ export const FEATURES: TokenFeature[] = [
   {
     id: 'chat',
     title: 'Chat, issues and labels',
-    what: 'The chat agent reads the project’s code and creates, comments on and labels issues; a workspace project also creates its member labels.',
+    what: 'The chat agent reads the project’s code, issues and pull requests and creates issues; when you ask for it, Agern pushes the chat’s branch and opens a pull request. A workspace project also creates its member labels.',
     classic: { required: ['repo'] },
     fineGrained: {
       repository: [
-        { name: 'Contents', access: 'read' },
+        { name: 'Contents', access: 'write' },
         { name: 'Issues', access: 'write' },
         { name: 'Metadata', access: 'read' },
+        { name: 'Pull requests', access: 'write' },
       ],
       organization: [],
     },
     ifMissing:
-      'The chat agent cannot read the code or create, comment on or label issues; GitHub’s refusal is shown in the chat. Creating a workspace’s member labels fails with `labels_forbidden` ("Your GitHub token cannot create labels in …").',
+      'The chat agent cannot read the code, create issues or have its branch pushed; GitHub’s refusal is shown in the chat. Creating a workspace’s member labels fails with `labels_forbidden` ("Your GitHub token cannot create labels in …").',
   },
   {
     id: 'runs',

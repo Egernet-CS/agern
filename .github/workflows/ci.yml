@@ -20,8 +20,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -46,7 +46,7 @@ jobs:
     # a fresh database per run in this PostgreSQL service, through psql on the runner.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_USER: factory
           POSTGRES_PASSWORD: factory
@@ -65,24 +65,24 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
       - run: npm ci
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
       - name: Playwright version
         id: playwright
         run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ steps.playwright.outputs.version }}
@@ -101,14 +101,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: .
         run: node scripts/flaky-report.mjs report --suite e2e --playwright web/e2e-results.json --json build/flaky/e2e.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
           name: flaky-e2e
           path: build/flaky/e2e.json
           if-no-files-found: ignore
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: playwright-report
@@ -122,14 +122,14 @@ jobs:
     name: Server (build and tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
       # Node only for the flaky test report below (no npm packages).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       # The tests start their own embedded PostgreSQL (io.zonky embedded-postgres) and use fakes
@@ -141,7 +141,7 @@ jobs:
       - name: Flaky tests
         if: ${{ !cancelled() }}
         run: node scripts/flaky-report.mjs report --suite server --junit server/build/test-results/test --json build/flaky/server.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
           name: flaky-server
@@ -149,7 +149,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       # The test report and XML results hold the suppressed exceptions and stderr that the log omits.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: server-test-report
@@ -171,9 +171,9 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # A job that never got to its report has no artifact: nothing to file for it.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true
         with:
           pattern: flaky-*
@@ -187,23 +187,31 @@ jobs:
     name: Packaging scripts (shellcheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: shellcheck
         run: |
           shellcheck packaging/agern packaging/install.sh scripts/*.sh \
             packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm packaging/deb/smoke-test.sh \
-            packaging/deb/sandbox-host-test.sh packaging/deb/sandbox-service \
+            packaging/deb/runner-setup packaging/deb/runner-start packaging/deb/runner-firewall packaging/agent-image/agern-agent \
+            packaging/deb/runner-host-test.sh packaging/deb/isolation-test.sh packaging/deb/isolation-e2e.sh packaging/deb/isolation-git.sh packaging/deb/isolation-net.sh \
             server/src/main/resources/sandbox/prepare-user.sh
+      - name: Retries of the agent image's downloads (tests)
+        run: scripts/agent-image-test.sh
       # The manual's TeX image script against a fake docker (no Docker, no network).
       - name: TeX image script (tests)
         run: scripts/manual-tex-image-test.sh
+      # Signing, 'agern upgrade', automatic upgrades, rollback and install.sh with throwaway keys, against
+      # fake apt, dpkg and systemd (no root, no network).
+      - name: Signed releases (tests)
+        timeout-minutes: 10
+        run: scripts/signed-release-test.sh
 
   migrations:
     name: Database migrations (versions)
     runs-on: ubuntu-latest
     steps:
       # On a pull request the checkout is its merge result: HEAD^1 is the tip of the base branch.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
       - run: scripts/check-migrations-test.sh
@@ -223,45 +231,56 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # tags: the main-build version is derived from the latest release tag
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
       - name: Version
         id: version
         run: echo "version=$(scripts/main-version.sh)" >> "$GITHUB_OUTPUT"
+      # As in release.yml: agern.jar comes from the pinned build containers.
+      - name: Build agern.jar
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/control-build.sh --version "$VERSION" --out server/build/libs/agern.jar HEAD
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          AGERN_SKIP_JAR: "1"
         run: scripts/package.sh --deb "$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deb
           path: build/release/agern_${{ steps.version.outputs.version }}_all.deb
           if-no-files-found: error
           retention-days: 7
 
+  control-build:
+    name: Control build (the same agern.jar twice)
+    # A release is signed only when the signer's own build gives CI's agern.jar, byte for byte: found here when it would not.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: scripts/control-build-test.sh
+
   deb-smoke:
-    name: Debian package (install smoke test, ${{ matrix.image }})
+    name: Debian package (install smoke test, ${{ matrix.system }})
     needs: deb
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        image: ["debian:12", "debian:13", "ubuntu:24.04"]
+        include:
+          - system: Debian 13
+            image: debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+          - system: Ubuntu 24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          # The package installs and the server runs, but no agents (Podman is too old); the test checks that it says so.
+          - system: Debian 12, no agents
+            image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deb
           path: dist
@@ -279,52 +298,26 @@ jobs:
             bash /src/packaging/deb/smoke-test.sh "/src/dist/agern_${VERSION}_all.deb" --server
 
   sandbox:
-    name: Sandboxes (rootless Podman under systemd, Ubuntu 24.04 VM)
+    name: Runner, agents and sandboxes in containers (Ubuntu 24.04 VM)
     needs: deb
     # A hosted runner is a VM with systemd, sudo and a real kernel: the package, its units and
     # rootless Podman run as they do on a server. Debian 12/13 need a VM of their own: run the same
-    # script there by hand (docs/INSTALL-LINUX.md, "Sandboxes").
+    # script there by hand (docs/INSTALL-LINUX.md, "Agents run in containers").
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deb
           path: dist
-      # The integration test runs Gradle as the agern user inside agern.service, offline: resolve
-      # everything it needs here first (the same task selection; without AGERN_PODMAN_IT its tests skip),
-      # into the runner's ~/.gradle, which setup-gradle caches between runs. The host test seeds the
-      # agern user's Gradle home from it and runs that Gradle with --offline.
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-      # The only step that may download. Maven Central sometimes answers 429/404 to hosted runners:
-      # up to 4 attempts, 30/60/120 s apart, the last with --refresh-dependencies (past a cached 404).
-      - name: Resolve Gradle dependencies (for the offline run as agern)
-        run: |
-          cmd=(./gradlew --no-daemon :server:test --tests dk.egernet.factory.PodmanIntegrationTest)
-          delays=(30 60 120)
-          for attempt in 1 2 3 4; do
-            extra=()
-            [ "$attempt" -eq 4 ] && extra=(--refresh-dependencies)
-            if "${cmd[@]}" "${extra[@]}"; then exit 0; fi
-            [ "$attempt" -eq 4 ] && break
-            echo "Gradle attempt $attempt failed; retrying in ${delays[$((attempt - 1))]}s"
-            sleep "${delays[$((attempt - 1))]}"
-          done
-          echo "Gradle failed after 4 attempts" >&2
-          exit 1
-      # Installs the package, PostgreSQL and Podman with apt; 'agern sandbox enable' and its
-      # self-test; doctor; the server under the hardened unit reaping a leftover sandbox through the
-      # socket; PodmanIntegrationTest as the agern user inside agern.service; agern-upgrade.path
-      # started by the agern user and its trigger limit; upgrade, prune, disable, purge. Prints PASS/FAIL per check and fails the job on any FAIL.
-      - name: Sandbox host test
+      # Installs the package with apt, builds the agent image, tries a hostile agent, runs the server with agents and
+      # sandboxes in containers, the upgrade units, an upgrade and the purge. Prints PASS/FAIL per check and fails the
+      # job on any FAIL.
+      - name: Runner host test
         env:
           VERSION: ${{ needs.deb.outputs.version }}
-        run: sudo AGERN_IT_GRADLE_CACHE="$HOME/.gradle" bash packaging/deb/sandbox-host-test.sh "dist/agern_${VERSION}_all.deb" --it .
+        run: sudo bash packaging/deb/runner-host-test.sh "dist/agern_${VERSION}_all.deb"
 
   manual:
     name: Manual (screenshots and PDF)
@@ -339,7 +332,7 @@ jobs:
     steps:
       # fetch-depth 0: the tags for the version (scripts/main-version.sh); on a pull request the
       # checkout is its merge result, so HEAD^1 is the tip of the base branch.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Does this change touch the manual?
@@ -358,7 +351,7 @@ jobs:
             echo "No change to docs/manual/, web/, the workflows or the manual's scripts: not building the manual"
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.changes.outputs.build == 'true'
         with:
           node-version: 24
@@ -375,7 +368,7 @@ jobs:
         id: playwright
         working-directory: web
         run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.changes.outputs.build == 'true'
         with:
           path: ~/.cache/ms-playwright
@@ -403,14 +396,14 @@ jobs:
       - name: Build the manual
         if: steps.changes.outputs.build == 'true'
         run: scripts/manual.sh --tex-container "$(scripts/main-version.sh)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.changes.outputs.build == 'true'
         with:
           name: manual
           path: build/manual/agern-manual-*.pdf
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() && steps.changes.outputs.build == 'true'
         with:
           name: manual-logs
@@ -434,7 +427,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Log in to ghcr.io
         env:
           GH_TOKEN: ${{ github.token }}
@@ -444,7 +437,8 @@ jobs:
         run: scripts/manual-tex-image.sh --push
 
   publish-main:
-    name: Publish the rolling main pre-release
+    name: Publish the rolling main pre-release (unsigned, for testing)
+    # Never installed by 'agern upgrade' or automatic upgrades: those take signed releases only.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [web, e2e, server, packaging, migrations, deb, deb-smoke, sandbox, manual]
     runs-on: ubuntu-latest
@@ -454,12 +448,12 @@ jobs:
       group: publish-main
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deb
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: manual
           path: manual
@@ -482,11 +476,11 @@ jobs:
           (cd dist && sha256sum "$deb" > SHA256SUMS)
           git tag -f main-latest "$GITHUB_SHA"
           git push -f origin refs/tags/main-latest
-          notes="Rolling build of main (${GITHUB_SHA}), version ${VERSION}. Replaced on every push to main; for 'agern upgrade --channel main' and 'agern auto-upgrade on --channel main'. Not a release."
+          notes="Rolling build of main (${GITHUB_SHA}), version ${VERSION}. UNSIGNED, for testing only: replaced on every push to main, reviewed and signed by nobody, never installed by 'agern upgrade' or automatic upgrades. Not a release."
           if gh release view main-latest >/dev/null 2>&1; then
-            gh release edit main-latest --prerelease --latest=false --title "Agern main (rolling)" --notes "$notes"
+            gh release edit main-latest --prerelease --latest=false --title "Agern main (rolling, UNSIGNED test build)" --notes "$notes"
           else
-            gh release create main-latest --verify-tag --prerelease --latest=false --title "Agern main (rolling)" --notes "$notes"
+            gh release create main-latest --verify-tag --prerelease --latest=false --title "Agern main (rolling, UNSIGNED test build)" --notes "$notes"
           fi
           # New package first, then the checksums that point at it, then drop the old packages.
           gh release upload main-latest "dist/$deb" --clobber
@@ -494,7 +488,7 @@ jobs:
           gh release view main-latest --json assets --jq '.assets[].name' |
             { grep -E '^agern_.*_all\.deb$' || true; } | { grep -vxF "$deb" || true; } |
             while read -r old; do gh release delete-asset main-latest "$old" --yes; done
-          # The manual (not in SHA256SUMS: 'agern upgrade' and install.sh parse that file), then drop older ones.
+          # The manual (not in SHA256SUMS: older versions of 'agern upgrade' parse that file), then drop older ones.
           gh release upload main-latest "manual/$pdf" --clobber
           gh release view main-latest --json assets --jq '.assets[].name' |
             { grep -E '^agern-manual-.*\.pdf$' || true; } | { grep -vxF "$pdf" || true; } |

@@ -1,9 +1,15 @@
 import type {
   AdminProjectFiles,
+  AuditEntry,
+  BlockedRepository,
+  KnownDevice,
+  WebSession,
   AgentMessage,
   AgentSession,
   Attachment,
   ClaudeUsage,
+  Confirmation,
+  ConfirmationDiff,
   ReleaseTotals,
   ReleaseBuilding,
   RunTotals,
@@ -63,7 +69,8 @@ export interface Api {
   health(): Promise<{ status: 'ok'; version: string; name: string }>;
   /** GitHub as Agern sees it (any logged-in user). `brief`: verdict and official status only (kinds [], rateLimits null). */
   githubStatus(opts?: { brief?: boolean }): Promise<GitHubStatus>;
-  providers(): Promise<{ providers: string[]; org: string; twoFactor: boolean }>;
+  /** `insecure`: why nobody can sign in over this connection (no HTTPS), else null. */
+  providers(): Promise<{ providers: string[]; org: string; twoFactor: boolean; insecure?: string | null }>;
   login(username: string, password: string): Promise<LoginStep>;
   totp(code: string): Promise<LoginStep>;
   totpEnroll(code: string): Promise<LoginStep>;
@@ -72,7 +79,7 @@ export interface Api {
   /** The caller's personal MCP tokens (not revoked), newest first. */
   mcpTokens(): Promise<McpToken[]>;
   /** 400 bad name or expiry, 404 project not visible, 409 `mcp_token_name_taken` / `too_many_mcp_tokens`. */
-  createMcpToken(body: { name: string; repo: string; expiresInDays: number | null }): Promise<CreatedMcpToken>;
+  createMcpToken(body: { name: string; repo: string; expiresInDays: number; mayStartWork: boolean }): Promise<CreatedMcpToken>;
   /** Revokes one of the caller's tokens; answers the updated list. */
   revokeMcpToken(id: string): Promise<McpToken[]>;
   /** Admin: every user's personal MCP tokens. */
@@ -80,6 +87,26 @@ export interface Api {
   /** Admin: revokes any token; answers the updated full list. */
   adminRevokeMcpToken(id: string): Promise<McpToken[]>;
   logout(): Promise<void>;
+  /** Proves the second factor again; sensitive requests answer 403 `step_up_required` without a fresh one (see lib/stepUp.ts). */
+  stepUp(code: string): Promise<void>;
+  /** Makes this computer known; changes from an unknown one answer 403 `unknown_device` (see lib/device.ts). */
+  registerDevice(code: string): Promise<void>;
+  knownDevices(): Promise<KnownDevice[]>;
+  removeDevice(id: string): Promise<void>;
+  webSessions(): Promise<WebSession[]>;
+  endWebSession(id: string): Promise<void>;
+  /** Signs out everywhere, here too, and forgets every known computer. */
+  endAllWebSessions(): Promise<void>;
+  /** A secret for a new authenticator app; the old one works until [confirmTwoFactor]. */
+  replaceTwoFactor(): Promise<{ secret: string; otpauthUri: string }>;
+  confirmTwoFactor(code: string): Promise<{ recoveryCodes: string[] }>;
+  /** Admin: closes an account (its sessions, agents and tokens end) or opens it again. */
+  setUserDisabled(id: string, disabled: boolean): Promise<User>;
+  /** Admin: 100 rows older than `before`, newest first. */
+  auditLog(q: { before?: number; user?: string; event?: string }): Promise<AuditEntry[]>;
+  blockedRepositories(): Promise<BlockedRepository[]>;
+  /** `same`: the repository was replaced on purpose and keeps everything; `different`: it starts empty. Answers what is left. */
+  decideRepository(name: string, githubId: number, decision: 'same' | 'different'): Promise<BlockedRepository[]>;
   me(): Promise<User>;
   putClaudeCredential(kind: CredentialKind, value: string): Promise<User>;
   deleteClaudeCredential(): Promise<User>;
@@ -183,7 +210,7 @@ export interface Api {
    * 409 `release_not_ready` / `release_incomplete` / `release_empty` / `release_conflict` / `release_migration_conflict` /
    * `release_merge_failed` / `release_merge_method_unavailable` / `release_checks_blocking` / `release_rules_blocking`.
    */
-  approveRelease(id: string, despiteChecks?: boolean): Promise<Release>;
+  approveRelease(id: string, despiteChecks?: boolean, approvalKey?: string | null): Promise<Release>;
   /** Owner or admin: withdraws an approval that waits for checks. 409 `release_not_approved` when there is none. */
   withdrawReleaseApproval(id: string): Promise<Release>;
   /** Owner only: "Check again" — re-reads (or opens) the release pull request and its mergeability. 409 `release_not_ready`. */
@@ -313,6 +340,10 @@ export interface Api {
   deleteProjectFile(repo: string, id: string): Promise<void>;
   /** URL of a file's bytes (only when it is downloadable; 403 `download_disabled` otherwise). */
   projectFileUrl(repo: string, id: string): string;
+  /** Lets the browser save a file, however large. */
+  downloadProjectFile(repo: string, id: string): Promise<void>;
+  /** The bytes behind one of the `…Url`s below or a project's `iconUrl`: the address alone answers nobody (components/ui/ApiFile.tsx). */
+  file(url: string): Promise<Blob>;
   /** Admin: replaces the project's file managers. 400 for unknown usernames. */
   setProjectFileManagers(repo: string, usernames: string[]): Promise<ProjectFiles>;
   /** Admin: the file store's usage per repository. */
@@ -335,7 +366,15 @@ export interface Api {
   run(id: string): Promise<Run>;
   /** Time and cost of the run, all stages, rounds and the advisor (404 like `run`). */
   runTotals(id: string): Promise<RunTotals>;
-  approveRun(id: string, closeIssue?: boolean): Promise<Run>;
+  /** [target]: the commit and base branch the owner saw; 409 `approval_target_changed` when the pull request moved since. */
+  approveRun(id: string, closeIssue?: boolean, target?: { headSha: string; base: string }): Promise<Run>;
+  /** What waits for the caller, oldest first, then their latest decided ones. */
+  confirmations(): Promise<Confirmation[]>;
+  /** The protected files a push changes; 404 when there are none, it is decided or somebody else's. */
+  confirmationDiff(id: string): Promise<ConfirmationDiff>;
+  /** Does it, once: 409 `confirmation_decided` / `confirmation_expired` / `confirmation_not_shown`. A deploy answers while it is `running`. */
+  confirm(id: string): Promise<Confirmation>;
+  decline(id: string): Promise<Confirmation>;
   /**
    * Owner only (403, admins included): marks a `needs_human` run as a partial delivery (the issue stays open after the
    * merge) or a complete one; rewrites the pull request's first line. 409 `run_not_waiting` / `partial_not_supported`
@@ -367,6 +406,13 @@ export interface Api {
    * merge"). 409 `run_not_overridable` / `checks_changed` / `review_required` / `review_in_progress` / `agent_busy`.
    */
   mergeAnywayRun(id: string, headSha: string): Promise<Run>;
+  /** What the waiting workflow files change against the base branch; `diff` null = too large. 404 when none wait. */
+  runWorkflowDiff(id: string): Promise<{ key: string; diff: string | null }>;
+  /**
+   * Owner only: allows exactly the files `key` names, so Agern pushes and the run goes on, or rejects them, which ends the
+   * run. 409 `workflow_review_changed` / `workflow_diff_too_large` / `run_not_waiting` / `agent_busy`.
+   */
+  decideRunWorkflows(id: string, key: string, allow: boolean): Promise<Run>;
   cancelRun(id: string): Promise<Run>;
   /** "Retry now" for a run waiting for the network. Owner or admin (403); 409 `run_not_waiting_for_network`. */
   retryRunNow(id: string): Promise<Run>;
@@ -445,13 +491,16 @@ export interface Api {
 }
 
 export class ApiError extends Error {
-  constructor(
-    public status: number,
-    public code: string,
-    message: string,
-    /** For `locked` (423) and `too_many_attempts` (429): when the lock ends, ISO timestamp. */
-    public lockedUntil: string | null = null,
-  ) {
+  status: number;
+  code: string;
+  /** For `locked` (423) and `too_many_attempts` (429): when the lock ends, ISO timestamp. */
+  lockedUntil: string | null;
+  /** For `unknown_device`: nothing would have been changed, so the request may wait until the computer is known. */
+  read = false;
+  constructor(status: number, code: string, message: string, lockedUntil: string | null = null) {
     super(message);
+    this.status = status;
+    this.code = code;
+    this.lockedUntil = lockedUntil;
   }
 }

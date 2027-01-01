@@ -3,10 +3,9 @@
 [Unit]
 Description=Agern - the software factory
 Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
-# agern-sandbox.socket: listening before the server's sandbox reaper runs at startup (ordering
-# only; sandboxes are off unless 'agern sandbox enable' enabled the socket).
-After=network-online.target postgresql.service agern-sandbox.socket
-Wants=network-online.target
+# agern-runner.socket: agents and sandboxes run there, as another user. Without it the server works but starts none.
+After=network-online.target postgresql.service agern-runner.socket systemd-tmpfiles-setup.service
+Wants=network-online.target agern-runner.socket
 
 [Service]
 Type=simple
@@ -14,12 +13,11 @@ User=agern
 Group=agern
 # FACTORY_* configuration: root:agern 0640, never writable by the service user.
 EnvironmentFile=/etc/agern/agern.env
-# The service user's ~/.local/bin is last, for a 'claude' installed with the native installer.
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/lib/agern/.local/bin
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOME=/var/lib/agern
 WorkingDirectory=/var/lib/agern
 ExecStart=/usr/bin/agern run
-# SIGTERM to the server first (it stops its agents), then everything left in the cgroup.
+# SIGTERM to the server first (its agents end with its connections to the runner), then what is left in the cgroup.
 KillMode=mixed
 TimeoutStopSec=30
 Restart=on-failure
@@ -30,26 +28,21 @@ RestartPreventExitStatus=2
 UMask=0027
 LimitNOFILE=65536
 
-# Hardening that leaves agents able to work. Agents are child processes of the server and get
-# exactly these restrictions. They build and test software, so they need: the network (git,
-# package registries, the Claude API), a writable home and workspaces (/var/lib/agern, which
-# holds the per-user homes with their tool caches), /tmp, and possibly device nodes (emulators)
-# and a Docker socket to test what they build. Hence no PrivateNetwork, IPAddressDeny,
-# ProtectSystem=strict, PrivateDevices, MemoryDenyWriteExecute (the JVM and other JITs need W+X
-# memory), SystemCallFilter or RestrictNamespaces (sandboxing tools and browsers use namespaces).
-#
-# What is restricted is the way to root: no new privileges (setuid binaries such as sudo or su
-# do not elevate), an empty capability bounding set, no SUID/SGID files can be created.
+# The server starts no agent and no build itself (agern-runner.service does), so it needs the network, its data
+# directory and the MCP socket's directory, and nothing else. No MemoryDenyWriteExecute (the JVM's JIT needs W+X memory)
+# and no SystemCallFilter.
 NoNewPrivileges=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictSUIDSGID=true
 # A private /tmp and /var/tmp, removed when the service stops.
 PrivateTmp=true
-# /usr, /boot and /etc are read-only (they are not writable by the agern user anyway; this
-# also covers a misconfigured permission).
-ProtectSystem=full
-# /home, /root and /run/user are invisible: agents have no business in people's home directories.
+# Everything but ReadWritePaths= is read-only (this also covers a misconfigured permission).
+ProtectSystem=strict
+PrivateDevices=true
+RestrictNamespaces=true
+InaccessiblePaths=-/var/lib/agern-runner
+# /home, /root and /run/user are invisible.
 ProtectHome=true
 # Other users' processes (and their command lines and environments) are invisible in /proc.
 ProtectProc=invisible
@@ -61,7 +54,7 @@ ProtectClock=true
 ProtectHostname=true
 RestrictRealtime=true
 LockPersonality=true
-ReadWritePaths=/var/lib/agern
+ReadWritePaths=/var/lib/agern /run/agern-mcp
 
 [Install]
 WantedBy=multi-user.target

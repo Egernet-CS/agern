@@ -65,8 +65,7 @@ class LocalLauncherTest {
         val names = text.substringAfter("ENV: ").trim().split(',').toSet()
         val allowed = setOf(
             "PATH", "HOME", "LANG", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME",
-            "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GH_TOKEN",
-            "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2",
+            "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL",
             "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
             "__CF_USER_TEXT_ENCODING", // added by macOS to every process
         )

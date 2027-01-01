@@ -50,8 +50,6 @@ data class LaunchSpec(
     val disallowedTools: List<String> = emptyList(),
     /** Full JSON for `--mcp-config` (contains the per-process bearer token). */
     val mcpConfigJson: String,
-    /** Host prefix for git's http.extraheader, e.g. `https://github.com/`. */
-    val gitHost: String = "https://github.com/",
     /**
      * The CLI's MCP tool-call and idle timeouts in milliseconds ([dk.egernet.factory.Config.mcpToolTimeoutMs]), so a
      * long sandbox command is not abandoned by the client (docs/ARCHITECTURE.md §6 "Agent environment").
@@ -59,6 +57,10 @@ data class LaunchSpec(
     val mcpToolTimeoutMs: Long = DEFAULT_MCP_TOOL_TIMEOUT_MS,
     /** More environment variables for the agent, e.g. `AGERN_PROJECT_FILES` (docs/ARCHITECTURE.md §5 "Project files"). */
     val extraEnv: Map<String, String> = emptyMap(),
+    /** The first session of the conversation that is resumed: its home holds the CLI's session files (null: a new home). */
+    val homeSession: UUID? = null,
+    /** A reviewer's own copy of [workDir] (isolated work trees only); the agent sees it at [workDir]. */
+    val tree: Path? = null,
 ) {
     companion object {
         /** What `Config()` with its defaults gives: the 60-minute stage limit plus one minute. */
@@ -79,12 +81,14 @@ interface AgentProcess {
     fun stderrTail(): String
 }
 
-/** Starts agent processes. The local launcher can later be replaced by a container- or sudo-based one. */
+/** Starts agent processes: [dk.egernet.factory.runner.RunnerLauncher], or [LocalProcessLauncher] for development. */
 interface AgentLauncher {
     fun launch(spec: LaunchSpec): AgentProcess
 }
 
 object AgentCommand {
+    const val READ_CLAUDE_MD = "If your working directory has a file `CLAUDE.md` (or `.claude/CLAUDE.md`), read it before you start: it holds the project's own notes."
+
     /** Command line for the Claude CLI. The MCP config is passed as a file path so the token is not in argv. */
     fun args(claudeBin: String, spec: LaunchSpec, mcpConfigPath: String): List<String> {
         val a = mutableListOf(
@@ -94,11 +98,15 @@ object AgentCommand {
             "--permission-mode", "bypassPermissions",
             "--strict-mcp-config",
             "--mcp-config", mcpConfigPath,
+            // Settings in the repository (`.claude/settings*.json`) can run commands: hooks, an API key helper, a status
+            // line. Print mode asks nobody whether to trust them, so they are not loaded (checked against 2.1.358).
+            "--setting-sources", "user",
         )
         if (spec.interactive) a += listOf("--input-format", "stream-json", "--include-partial-messages")
         else if (spec.steerable) a += listOf("--input-format", "stream-json", "--replay-user-messages")
         spec.resumeClaudeSessionId?.let { a += listOf("--resume", it) }
-        spec.appendSystemPrompt?.let { a += listOf("--append-system-prompt", it) }
+        // Without the project's settings the CLI does not load its CLAUDE.md either.
+        a += listOf("--append-system-prompt", listOfNotNull(spec.appendSystemPrompt, READ_CLAUDE_MD).joinToString("\n\n"))
         spec.jsonSchema?.let { a += listOf("--json-schema", it) }
         if (spec.disallowedTools.isNotEmpty()) a += listOf("--disallowedTools", spec.disallowedTools.joinToString(","))
         return a
@@ -123,27 +131,24 @@ object AgentCommand {
             "api_key" -> env["ANTHROPIC_API_KEY"] = spec.identity.claude.value
             else -> env["CLAUDE_CODE_OAUTH_TOKEN"] = spec.identity.claude.value
         }
-        env += gitEnvironment(spec.identity, spec.gitHost)
+        // No credential for GitHub: only the server talks to it (docs/ARCHITECTURE.md §9 "Repositories of the server").
+        env += gitEnvironment(spec.identity)
         // Never overrides what the launcher itself sets (credentials, PATH, HOME).
         for ((k, v) in spec.extraEnv) env.putIfAbsent(k, v)
         return env
     }
 
-    /** Git authentication through environment-only config; nothing is written to .git/config or URLs. */
-    fun gitEnvironment(id: AgentIdentity, gitHost: String): Map<String, String> {
-        val env = linkedMapOf(
-            "GIT_TERMINAL_PROMPT" to "0",
-            "GIT_AUTHOR_NAME" to id.displayName,
-            "GIT_COMMITTER_NAME" to id.displayName,
-            "GIT_AUTHOR_EMAIL" to authorEmail(id),
-            "GIT_COMMITTER_EMAIL" to authorEmail(id),
-        )
-        env.putAll(gitAuthEnvironment(id.githubToken, gitHost))
-        return env
-    }
+    /** Who commits; nothing secret. */
+    fun gitEnvironment(id: AgentIdentity): Map<String, String> = linkedMapOf(
+        "GIT_TERMINAL_PROMPT" to "0",
+        "GIT_AUTHOR_NAME" to id.displayName,
+        "GIT_COMMITTER_NAME" to id.displayName,
+        "GIT_AUTHOR_EMAIL" to authorEmail(id),
+        "GIT_COMMITTER_EMAIL" to authorEmail(id),
+    )
 
     /**
-     * The part of [gitEnvironment] that sets up git's access to [gitHost] (also used without an agent identity):
+     * Git's access to [gitHost] for the server's own commands when the trees are on this host (development only):
      * SSH URLs of that host (`git@<host>:…`, `ssh://git@<host>/…`, common in `.gitmodules`) are rewritten to HTTPS,
      * since Agern has no SSH key, and with a GitHub [token] HTTPS requests authenticate with it. The rewrite applies
      * without a token too, so public repositories still work.
@@ -166,7 +171,6 @@ object AgentCommand {
             env["GIT_CONFIG_KEY_$i"] = key
             env["GIT_CONFIG_VALUE_$i"] = value
         }
-        if (token != null) env["GH_TOKEN"] = token
         return env
     }
 
@@ -174,7 +178,10 @@ object AgentCommand {
         if (id.githubLogin != null) "${id.githubLogin}@users.noreply.github.com" else "${id.username}@agern.local"
 }
 
-/** Runs the Claude CLI as a child process of the server. */
+/**
+ * Runs the Claude CLI as a child process of the server, with everything the server's user can read. Development only
+ * (`FACTORY_DEV_HOST_AGENTS`), refused by an installed package.
+ */
 class LocalProcessLauncher(private val claudeBin: String, private val agentPath: String) : AgentLauncher {
     private val log = LoggerFactory.getLogger(LocalProcessLauncher::class.java)
 
@@ -198,11 +205,12 @@ class LocalProcessLauncher(private val claudeBin: String, private val agentPath:
             Files.deleteIfExists(mcpFile)
             throw e
         }
-        return LocalAgentProcess(proc, spec.prompt.takeUnless { spec.interactive || spec.steerable }, mcpFile)
+        return StreamAgentProcess(proc, spec.prompt.takeUnless { spec.interactive || spec.steerable }) { Files.deleteIfExists(mcpFile) }
     }
 }
 
-private class LocalAgentProcess(private val proc: Process, prompt: String?, private val mcpFile: Path) : AgentProcess {
+/** An agent behind the three streams of [proc]; [onEnd] runs when it has ended. */
+class StreamAgentProcess(private val proc: Process, prompt: String?, private val onEnd: () -> Unit) : AgentProcess {
     private val out = Channel<String>(Channel.UNLIMITED)
     private val stdin: BufferedWriter = proc.outputStream.bufferedWriter(Charsets.UTF_8)
     private val stderr = StringBuilder()
@@ -229,7 +237,7 @@ private class LocalAgentProcess(private val proc: Process, prompt: String?, priv
             } catch (_: Exception) {
             }
         }, "agent-stderr-${proc.pid()}").apply { isDaemon = true }.start()
-        proc.onExit().thenRun { runCatching { Files.deleteIfExists(mcpFile) } }
+        proc.onExit().thenRun { runCatching { onEnd() } }
         if (prompt != null) {
             try {
                 stdin.write(prompt)
@@ -267,7 +275,7 @@ private class LocalAgentProcess(private val proc: Process, prompt: String?, priv
 
     override suspend fun awaitExit(): Int = withContext(Dispatchers.IO) {
         val code = proc.waitFor()
-        runCatching { Files.deleteIfExists(mcpFile) }
+        runCatching { onEnd() }
         code
     }
 

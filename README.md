@@ -45,7 +45,7 @@ first project, chat, pipeline run and release, and on to upgrades, backups and t
 Download `agern-manual-<version>.pdf` from the assets of the
 [latest release](https://github.com/Egernet-CS/agern/releases/latest), or from the
 [`main-latest`](https://github.com/Egernet-CS/agern/releases/tag/main-latest) pre-release for the
-`main` channel.
+unsigned test builds of `main`.
 
 Its LaTeX sources are in [`docs/manual/`](docs/manual/); the screenshots are taken from the mock app
 by `web/scripts/screenshots.mjs`, never committed. To build it yourself you need Node.js (24), the
@@ -75,7 +75,7 @@ The PDF lands in `build/manual/agern-manual-<version>.pdf`, the screenshots in
   a session or run (input, interrupt, approve); admins can stop or cancel but never drive.
 - **Mandatory two-factor authentication.** Login is a password (OS account via PAM, LDAP) followed by
   a TOTP code from an authenticator app, enrolled on first login, with single-use recovery codes.
-  TOTP works over plain HTTP on a LAN. It cannot be switched off outside the development login mode.
+  It cannot be switched off outside the development login mode.
 - **GitHub is the source of truth.** Projects and issues come from the organization. You see a
   project only if your own GitHub token can read the repository, and every GitHub call made for you
   uses your token, so GitHub enforces access.
@@ -136,35 +136,35 @@ network.
 - *Agents* act with their owner's GitHub token and Claude credential. They can do whatever that token
   allows, not only what Agern's pipeline does. Issue text, comments and repository content are input
   to agents, so anyone who can write them can influence an agent.
-- The limit: credentials are stored encrypted (AES-256-GCM under `FACTORY_MASTER_KEY`) and never
-  returned by the API. But all agents run as the same OS user as the server, so an agent can read
-  other users' workspaces and anything the service user can read, including Agern's configuration
-  (on `.deb` installs `/etc/agern/agern.env`). The separation between users is enforced by Agern's
-  server, not by the operating system.
+- Credentials are stored encrypted (AES-256-GCM under `FACTORY_MASTER_KEY`) and never returned by the API. An
+  agent gets its own owner's Claude credential, and nothing of other users or of the server.
 
 **What runs where.**
 
-- Agent processes (chat, spec-writer, builder, reviewers, approver) run on the host as the
-  unprivileged service user, with Claude Code's permission checks bypassed
-  (`--permission-mode bypassPermissions`).
+- Every agent process (chat, spec-writer, builder, reviewers, approver) runs in a rootless Podman container of
+  its own, as another OS user (`agern-runner`) than the server, with Claude Code's permission checks bypassed.
+  It sees its own work tree and an empty home, and reaches Agern only through its tools endpoint. Without the
+  container nothing starts. This needs the `.deb` package on Debian or Ubuntu
+  ([docs/ARCHITECTURE.md §9](docs/ARCHITECTURE.md#9-deployment-and-release), "Isolation").
 - The installer and package never run Agern as root and keep the program files read-only to the
   service user; the service user has no sudo and the systemd unit adds hardening
-  ([docs/INSTALL-LINUX.md §11](docs/INSTALL-LINUX.md#11-security-boundary)). That does not change the
-  point above. Never add the service user to `sudo` or `docker`.
+  ([docs/INSTALL-LINUX.md §11](docs/INSTALL-LINUX.md#11-security-boundary)). Never add the service users to
+  `sudo` or `docker`.
 - Sandboxes are optional and off by default. With them, the builder's builds and tests run in a
   per-run rootless Podman container ([docs/SANDBOXES.md](docs/SANDBOXES.md)). They isolate the
   project's toolchain and sidecar services from the host: only the run's worktree is mounted, no
   credentials are passed in, CPU and memory are limited, the definition must be approved by an admin,
   and the containers are never root or privileged.
-- Sandboxes do not isolate the agent itself, which still runs on the host and can reach Podman. The
-  network is not restricted: containers can reach the internet and the host's LAN. The spec-writer,
-  reviewers and approver always run on the host.
+- Agents, sandboxes and image builds reach the public internet, but not the host and no private address (your LAN, a
+  cloud's metadata service), except what the owner lists in `/etc/agern/runner.env`.
+- No agent has the GitHub token. Agern's own git uses it in repositories no agent can write to; agents ask through
+  tools for a fetch, and chats for a push of their own branch and a pull request.
 
 **GitHub token.** A classic token needs `repo`, plus `workflow` when runs change files under
-`.github/workflows/`, and `read:org` (recommended: the `gh` CLI that agents use expects it). A
+`.github/workflows/`. A
 fine-grained token works too: resource owner the organization, limited to the repositories Agern
 should work on; the organization may have to approve it. Limiting it to selected repositories is the
-way to narrow what Agern and its agents can touch. What each feature needs (runs, checks before a
+way to narrow what Agern can touch. What each feature needs (runs, checks before a
 merge, re-running checks, releases, new projects), for both kinds of token, and what happens when a
 permission is missing: [docs/GITHUB-TOKEN.md](docs/GITHUB-TOKEN.md), also shown in Agern at
 `/help/github-token` (linked from Settings › GitHub).
@@ -194,14 +194,17 @@ deletes them). Agents can do everything the token permits.
 **Personal MCP tokens** ([below](#use-agern-from-claude-code-on-your-computer)).
 
 - Created in Settings › Claude on your computer. One token acts as you in one project with the chat
-  agent's factory tools except image generation: creating issues, starting and cancelling runs,
-  approving your own runs and releases, messaging running agents. It can therefore cause merges.
-- It is shown once and stored only as a hash. Expiry is 30 days, 90 days, 1 year or never; prefer an
-  expiring one.
+  agent's factory tools except image generation: reading, creating issues, cancelling runs, and asking for
+  approvals, which you confirm in the web UI.
+- Only a token created with "May start work" can start runs, message running agents and change what a release
+  builds. It can therefore cause merges, from any computer it is copied to. Tokens from before this right
+  existed do not have it: create a new one.
+- It is shown once and stored only as a hash. It expires after 30 days, 90 days or 1 year; Settings
+  shows when it was last used.
 - Revoke it in Settings (admins can revoke anyone's under Admin); revocation takes effect at once. A
-  token also stops working when you lose access to the repository.
+  token also stops working when you lose access to the repository or your account is closed.
 - Treat it like a password: do not commit it or paste it into chats or issues. It is sent as a bearer
-  header to `<FACTORY_PUBLIC_URL>/mcp`, so use HTTPS wherever the network is not fully trusted.
+  header to `<FACTORY_PUBLIC_URL>/mcp`, and is refused over plain HTTP from another machine.
 
 **Network exposure.**
 
@@ -210,12 +213,27 @@ deletes them). Agents can do everything the token permits.
   connections from a browser with any other `Origin` are rejected with 403 (`FACTORY_ALLOWED_ORIGINS`
   adds exceptions), and every mutating request needs a custom header. This stops other web pages
   from acting as you.
-- The server itself speaks plain HTTP. For HTTPS put a reverse proxy in front, set
-  `FACTORY_HOST=127.0.0.1` and an `https://` public URL; the session cookie is then `Secure`
+- The server itself speaks plain HTTP and refuses logins that did not come over HTTPS, except on the machine
+  itself. A reverse proxy goes in front: `sudo agern https setup <hostname>`, or your own
   ([docs/INSTALL-LINUX.md §7](docs/INSTALL-LINUX.md#7-network-firewall-and-tls)).
 - `/mcp` is the tool endpoint for agents (over loopback, with per-process tokens) and for personal
   tokens (through the public URL). It ignores cookies, refuses browser requests (any `Origin` header)
   and throttles guessed tokens.
+
+**Sessions, approvals and what is recorded.**
+
+- A login lasts 12 hours without use and 7 days at most. Settings › Sign-in security shows where you are
+  signed in and signs any of it out at once.
+- Only a computer Agern knows can see, start or change anything as you; a stolen session cookie alone shows nothing. A
+  computer becomes known with a code from your authenticator app, at login or when Agern asks for it, and is
+  forgotten after 30 days without use and after 90 days in any case. Settings lists them and forgets any at once.
+- Approving what an agent asked for, merging protected files, deploy settings, credentials, tokens and
+  accounts need a code from your authenticator app from the last ten minutes.
+- Secrets Agern knows are taken out of agent output before it is stored or shown. That is a safety net, not a
+  boundary: an agent that has a secret can write it in a form nothing recognises.
+- Security events are in an append-only audit log (Admin) and in the server log.
+- A repository name that comes to belong to another repository on GitHub is blocked until an admin decides
+  what happens to the old project's data and deploy access.
 
 To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
@@ -234,6 +252,7 @@ export FACTORY_ALLOWED_ORIGINS=http://localhost:5173
 # No GitHub and no tokens spent: an in-memory GitHub org and a stand-in for the claude CLI
 export FACTORY_DEV_FAKE_GITHUB=true
 export FACTORY_CLAUDE_BIN=$PWD/server/src/test/resources/fake-claude
+export FACTORY_DEV_HOST_AGENTS=true                     # agents as child processes, with your rights: development only
 ./gradlew :server:run                                   # API on :8080
 
 cd web && npm ci && npm run dev                         # UI on http://localhost:5173
@@ -284,25 +303,22 @@ develops Agern with Agern is set up. Step by step, from an empty VM (Proxmox not
 
 ```sh
 sudo apt install postgresql
-base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS" && deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
-curl -fsSLO "$base/$deb" && sha256sum --check --ignore-missing SHA256SUMS
+# download the latest release, check the release key's fingerprint and the signature, then install:
+#   docs/INSTALL-LINUX.md, section 3
 sudo apt install "./$deb"
 sudo agern setup-db                 # role, database, FACTORY_DB_* in /etc/agern/agern.env
 sudoedit /etc/agern/agern.env       # FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL, FACTORY_ADMINS, FACTORY_AUTH
 sudo agern doctor && sudo agern start
 ```
 
-**Other Linux distributions and macOS: the tarball installer** below. The host needs:
+**Other Linux distributions and macOS: the tarball installer** below. It installs the server only: agents run in
+containers that the Debian package sets up (another user, systemd units, a firewall rule), so on these systems
+**no agent starts**, and Agern says so. The host needs:
 
 - Java 17 or newer
 - PostgreSQL 16, installed natively
-- `claude`, `git` and `gh` on the service's `PATH` (agents are `claude` processes started by the
-  server; they use `git` and `gh`)
-- Recommended: a headless browser (`chromium`, `chromium-browser`, `google-chrome`) on that `PATH`, so the
-  UX and UI design reviewers can run the app under review and attach screenshots (`agern doctor` checks it)
-- Optional: the OpenAI `codex` CLI, for users who generate images with their ChatGPT login (`FACTORY_CODEX_BIN`)
-- `curl`, `tar` and `openssl` for the installer
+- `git` on the service's `PATH`
+- `curl`, `tar`, `openssl` and `ssh-keygen` (OpenSSH) for the installer
 
 **1. Database.** Create a role and a database (Flyway creates and migrates the schema on startup):
 
@@ -311,17 +327,19 @@ sudo -u postgres createuser --pwprompt factory
 sudo -u postgres createdb --owner=factory factory
 ```
 
-**2. Install** the latest release (the installer downloads the release tarball and verifies it
-against the release's `SHA256SUMS`):
+**2. Install** the latest release (the installer downloads the release tarball and verifies its
+signature). It needs the public release key(s) in a root-owned file, whose fingerprint you checked with the
+maintainers some other way than GitHub, and `install.sh` itself must match the signed manifest: steps 1–3 of
+[docs/INSTALL-LINUX.md §3](docs/INSTALL-LINUX.md#3-install-the-package) show how to check both.
 
 ```sh
 curl -fsSLO https://github.com/Egernet-CS/agern/releases/latest/download/install.sh
-sudo bash install.sh                    # or: sudo bash install.sh --version 1.2.3
+sudo bash install.sh --signers /root/agern-release-signers      # and optionally: --version 1.2.3
 ```
 
 This creates the unprivileged service user `agern`, installs to `/opt/agern`, links
 `/usr/local/bin/agern` (when that directory exists), writes `/etc/agern/agern.env` with a freshly generated
-`FACTORY_MASTER_KEY` (mode `0600`, never overwritten by later installs, the key is never printed)
+`FACTORY_MASTER_KEY` (not readable by other users, never overwritten by later installs, the key is never printed)
 and registers the service (`agern.service`, or `dk.egernet.agern` in `/Library/LaunchDaemons`).
 It does not start Agern on a first install.
 
@@ -333,7 +351,7 @@ credential and 2FA secret is unreadable.
 **4. Check and start:**
 
 ```sh
-sudo agern doctor     # Java, PostgreSQL login, claude/git/gh, data directory, 2FA not disabled, …
+sudo agern doctor     # Java, PostgreSQL login, git, data directory, 2FA not disabled, …
 sudo agern start      # waits until /api/health answers
 ```
 
@@ -419,50 +437,74 @@ agern upgrade                 # latest release      — or: agern upgrade 1.2.3
 agern rollback                # back to the previous version
 agern doctor
 # .deb installs also:
-agern upgrade --channel main  # newest build of main;  --file ./agern_1.2.3_all.deb  installs a file
+agern upgrade --file ./agern_1.2.3_all.deb   # a local file (signed, or with --allow-unsigned)
 agern setup-db                # PostgreSQL role and database on the local server
-agern auto-upgrade on|off|status   # install new versions automatically when no agent is working
+agern auto-upgrade on|off|status   # install new signed releases automatically when no agent is working
 ```
 
-On `.deb` installs `agern upgrade` verifies the package against the release's `SHA256SUMS`,
+On `.deb` installs `agern upgrade` verifies the release's signature and the package,
 installs it with `apt-get` and keeps the previous package for `agern rollback`; it waits while
 runs or agents are active (`--force` overrides). See
 [docs/INSTALL-LINUX.md §8](docs/INSTALL-LINUX.md#8-upgrades-rollback-and-automatic-upgrades).
 For tarball installs:
 
-`agern upgrade` downloads the release tarball from GitHub Releases, verifies its SHA-256 against
-the release's `SHA256SUMS` (refusing on mismatch before anything changes), unpacks it next to the
+`agern upgrade` downloads the release tarball from GitHub Releases, verifies the release's signature and
+the tarball (refusing before anything is unpacked), unpacks it next to the
 current version, switches `current` (the old one becomes `previous`), restarts and waits until
 `/api/health` reports the new version. If it does not, it switches back and restarts the previous
 version automatically. Database migrations run on startup; a rollback does not undo them, so
 rolling back across a schema change is only safe if the older version tolerates the newer schema.
 Unfinished pipeline runs are marked failed when the server restarts (v1).
 
-The checksum protects against corrupted or truncated downloads; it comes from the same GitHub
-release as the tarball, so it is not a signature.
+Releases are signed offline by a maintainer; an installed Agern trusts only the release keys it was
+installed with, not GitHub ([docs/INSTALL-LINUX.md §14](docs/INSTALL-LINUX.md#14-release-signatures), also for
+installations from before signatures). `SHA256SUMS` only detects broken downloads.
 
 ## Releasing
 
 ```sh
-scripts/release.sh 1.2.0              # or --dry-run first
+scripts/release.sh 1.2.0              # or --dry-run first; tags, and GitHub builds a draft
+scripts/sign-release.sh --key <key> 1.2.0    # builds agern.jar again, compares, signs the draft; needs Docker
+gh release edit v1.2.0 --draft=false         # publish
 ```
 
 The script checks that the version is semantic, the tree is clean, you are on `main` and level with
 `origin/main`, and the tag does not exist; then it creates and pushes the annotated tag `v1.2.0`.
 Nothing is built locally. The [release workflow](.github/workflows/release.yml) then runs the
-frontend checks and server tests, builds the jar with that version (`scripts/package.sh`, which you
-can also run locally; `--deb` needs `dpkg-deb`) and publishes a GitHub Release with
+frontend checks and server tests, builds the jar with that version in pinned containers
+(`scripts/control-build.sh`), packs it (`scripts/package.sh`, which you can also run locally, then with a jar built
+without containers; `--deb` needs `dpkg-deb`) and creates a **draft** GitHub Release with
 `agern-1.2.0.tar.gz`, `install.sh`, `agern_1.2.0_all.deb`, `SHA256SUMS` and the manual
-`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). Versions with a suffix
+`agern-manual-1.2.0.pdf` (not in `SHA256SUMS`). `sign-release.sh` builds the jar again from the tag on
+your machine and refuses unless it is the same file, byte for byte
+([docs/INSTALL-LINUX.md §14](docs/INSTALL-LINUX.md#signing-a-release-maintainers)). It adds `MANIFEST` and
+`MANIFEST.sig`; without them no Agern installs the release. The build fails while
+[`packaging/release-signers`](packaging/release-signers) has no key. Versions with a suffix
 (`1.3.0-rc.1`) become pre-releases, which `agern upgrade` without a version ignores. Every push to
-`main` also publishes a `.deb` and the manual as the rolling pre-release `main-latest` (the `main` channel).
+`main` also publishes a `.deb` and the manual as the rolling pre-release `main-latest`: unsigned, for
+testing only, never installed by `agern upgrade`.
+
+## Dependencies
+
+Everything the build downloads is pinned by checksum: Gradle and its wrapper, plugins and libraries
+(`gradle/verification-metadata.xml`), npm packages (`web/package-lock.json`; their install scripts do not
+run, `web/.npmrc`), the containers of a release build (`scripts/control-build/Dockerfile`) and the actions of the workflows
+(by commit). Dependabot proposes updates (`.github/dependabot.yml`).
+
+After a change to a Gradle dependency the build fails with "Dependency verification failed" until the new checksums are
+added. An empty Gradle home, because Gradle does not list what it already knows:
+
+```sh
+GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 build shadowJar installDist -x test
+git diff gradle/verification-metadata.xml     # only what you meant to change? Remove the versions no longer used
+```
 
 ## Repository
 
 ```
 server/      Kotlin + Ktor backend          web/        React + TypeScript frontend
 packaging/   installer, agern CLI, service units, deb/ (Debian package)
-scripts/     release.sh, package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
+scripts/     release.sh, sign-release.sh, control-build.sh (agern.jar in pinned containers), package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
              flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
              manual/ (the getting-started manual, LaTeX)

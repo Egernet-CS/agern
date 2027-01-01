@@ -667,6 +667,21 @@ input[type='checkbox'] {
   background: rgba(5, 7, 11, 0.72);
   backdrop-filter: blur(3px);
 }
+/* Beside a page that is inert (Dialog's `beside`): the shadow is its backdrop. */
+.dialog[open]:not(:modal) {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  z-index: 100;
+  box-shadow: 0 0 0 100vmax rgba(5, 7, 11, 0.72);
+}
+/* This computer is not known: what the page already holds, typed text too, is kept but not shown. */
+.pages--unknown {
+  visibility: hidden;
+}
 .dialog-inner {
   padding: 20px 22px 22px;
 }
@@ -3173,6 +3188,17 @@ html.app-locked #root {
 .users-table .tag {
   margin-left: 8px;
 }
+.users-table td .btn + .btn {
+  margin-left: 8px;
+}
+.settings-card .row + .row,
+.settings-card .table-wrap + .row,
+.settings-card .req-actions + .table-wrap {
+  margin-top: 10px;
+}
+.web-sessions-table td {
+  white-space: nowrap;
+}
 
 /* ------------------------------------------------------------------ login */
 .login {
@@ -4919,4 +4945,133 @@ html.app-locked #root {
 }
 .release-pulls-done .ro-item {
   opacity: 0.75;
+}
+
+/* Requests a person confirms (/confirmations), and what approving a run merges. */
+.confirmations {
+  list-style: none;
+  margin: 16px 0;
+  padding: 0;
+  display: grid;
+  gap: 16px;
+}
+.confirmation {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  min-width: 0;
+}
+.confirmation h2 {
+  margin: 0 0 4px;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+.confirmation--decided p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.confirmation-details {
+  margin: 12px 0;
+  display: grid;
+  gap: 10px;
+}
+.confirmation-details dt {
+  color: var(--text-2);
+  font-size: 0.8rem;
+}
+.confirmation-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.confirmation-code {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  /* Never cut or scrolled: what is confirmed is on the page in full, also after a long run of spaces. */
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  background: var(--surface-3);
+  border-radius: var(--r-sm);
+  font-size: 0.85rem;
+}
+.confirmation-diff {
+  margin: 16px 0;
+}
+.confirmation-diff h3,
+.confirmation-diff h4 {
+  margin: 16px 0 4px;
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+}
+.confirmation-diff p {
+  margin: 0;
+}
+.confirmation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.merge-target {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.merge-target > p {
+  margin: 0;
+}
+.protected-files {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+.workflow-review h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.workflow-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.confirmation-code--result {
+  max-height: 320px;
+  overflow: auto;
+}
+.confirmation-code--lines {
+  counter-reset: line;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding-left: 3.5em;
+}
+.code-line::before {
+  counter-increment: line;
+  content: counter(line);
+  position: absolute;
+  left: 0;
+  width: 2.5em;
+  text-align: right;
+  color: var(--text-2);
+  user-select: none;
+}
+.confirmation-size {
+  margin: 2px 0 0;
+}
+.hidden-char {
+  padding: 0 3px;
+  border: 1px solid var(--fail);
+  border-radius: 3px;
+  background: var(--fail-wash);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+/* Commands and paths in the order they are sent, also with letters of right-to-left scripts. */
+.confirmation-code bdi,
+.confirmation-diff h4 bdi,
+.protected-files bdi {
+  direction: ltr;
+  unicode-bidi: isolate-override;
 }

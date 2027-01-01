@@ -76,12 +76,12 @@ class DeployToolTest {
     }
 
     private fun exec(w: TestWorld, token: String, target: String, command: String, timeout: Int? = null) =
-        Mcp.call(w, token, "factory_deploy_exec", buildJsonObject {
+        Mcp.confirmed(w, Mcp.call(w, token, "factory_deploy_exec", buildJsonObject {
             put("target", target); put("command", command); if (timeout != null) put("timeoutSeconds", timeout)
-        })
+        }))
 
     private fun copy(w: TestWorld, token: String, path: String, dest: String, target: String = "kiosk") =
-        Mcp.call(w, token, "factory_deploy_copy", buildJsonObject { put("target", target); put("path", path); put("dest", dest) })
+        Mcp.confirmed(w, Mcp.call(w, token, "factory_deploy_copy", buildJsonObject { put("target", target); put("path", path); put("dest", dest) }))
 
     private fun targets(w: TestWorld, token: String) = Mcp.call(w, token, "factory_deploy_targets", buildJsonObject {})
 

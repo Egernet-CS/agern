@@ -22,9 +22,9 @@ async function pick(page: Page, item: 'Upload image…' | 'Replace image…', fi
 
 async function expectLoadedIcon(page: Page) {
   const img = headerTile(page).locator('img');
-  await expect(img).toHaveAttribute('src', /\/api\/projects\/demo-app\/icon\?v=[0-9a-f]{16}$/);
+  await expect(img).toHaveAttribute('data-src', /\/api\/projects\/demo-app\/icon\?v=[0-9a-f]{16}$/);
   await expect.poll(() => img.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth)).toBeGreaterThan(0);
-  return (await img.getAttribute('src'))!;
+  return (await img.getAttribute('data-src'))!;
 }
 
 /** The tile of [size] px is filled by its loaded image (the image covers the tile's whole inner box). */
@@ -98,18 +98,18 @@ test('an admin uploads, replaces and fails to upload an icon', async ({ page }) 
   await pick(page, 'Upload image…', { name: 'icon.png', mimeType: 'image/png', buffer: pngBytes(64, 64) });
   const first = await expectLoadedIcon(page);
   await page.goto(`${BASE()}/`);
-  await expect(cardTile(page).locator('img')).toHaveAttribute('src', first);
+  await expect(cardTile(page).locator('img')).toHaveAttribute('data-src', first);
 
   await page.goto(`${BASE()}/p/demo-app`);
   await pick(page, 'Replace image…', { name: 'wide.png', mimeType: 'image/png', buffer: pngBytes(48, 32) });
-  await expect(headerTile(page).locator('img')).not.toHaveAttribute('src', first);
+  await expect(headerTile(page).locator('img')).not.toHaveAttribute('data-src', first);
   const second = await expectLoadedIcon(page);
 
   // SVG icons: one with only a viewBox and one with only width/height fill the header and the card tile.
   for (const [name, svg] of [['viewbox.svg', viewBoxOnly], ['sized.svg', sizeOnly]] as const) {
-    const before = (await headerTile(page).locator('img').getAttribute('src'))!;
+    const before = (await headerTile(page).locator('img').getAttribute('data-src'))!;
     await pick(page, 'Replace image…', svgFile(name, svg));
-    await expect(headerTile(page).locator('img')).not.toHaveAttribute('src', before);
+    await expect(headerTile(page).locator('img')).not.toHaveAttribute('data-src', before);
     await expectLoadedIcon(page);
     await expectFilledTile(headerTile(page), 28);
     await page.goto(`${BASE()}/`);
@@ -123,14 +123,14 @@ test('an admin uploads, replaces and fails to upload an icon', async ({ page }) 
   const alert = page.getByRole('alert').filter({ hasText: 'The SVG cannot be used' });
   await expect(alert).toBeVisible();
   await expect(alert).toContainText('it contains a <script> element');
-  await expect(headerTile(page).locator('img')).toHaveAttribute('src', third);
+  await expect(headerTile(page).locator('img')).toHaveAttribute('data-src', third);
   await alert.getByRole('button', { name: 'Dismiss' }).click();
   await expect(alert).toHaveCount(0);
 
   // So is a text file, as not an image at all.
   await pick(page, 'Replace image…', { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('not an image') });
   await expect(page.getByRole('alert')).toContainText('The icon must be a PNG, JPEG, WebP, GIF or SVG image');
-  await expect(headerTile(page).locator('img')).toHaveAttribute('src', third);
+  await expect(headerTile(page).locator('img')).toHaveAttribute('data-src', third);
   expect(second).not.toBe(third);
 });
 
@@ -162,7 +162,7 @@ test('an admin takes the icon from a file in the repository', async ({ page }) =
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect(iconButton(page)).toBeFocused();
-  await expect(headerTile(page).locator('img')).toHaveAttribute('src', before);
+  await expect(headerTile(page).locator('img')).toHaveAttribute('data-src', before);
 
   await iconButton(page).click();
   await page.getByRole('menuitem', { name: 'Use a file from the repository…' }).click();
@@ -174,13 +174,13 @@ test('an admin takes the icon from a file in the repository', async ({ page }) =
   const error = dialog.getByRole('alert');
   await expect(error).toHaveText('No file `art/missing.svg` on the default branch');
   await expect(path).toHaveValue('art/missing.svg');
-  await expect(headerTile(page).locator('img')).toHaveAttribute('src', before);
+  await expect(headerTile(page).locator('img')).toHaveAttribute('data-src', before);
 
   // The real file: the dialog closes, the icon changes and focus returns to the icon button.
   await path.fill('art/logo.svg');
   await submit.click();
   await expect(dialog).toBeHidden();
-  await expect(headerTile(page).locator('img')).not.toHaveAttribute('src', before);
+  await expect(headerTile(page).locator('img')).not.toHaveAttribute('data-src', before);
   await expectLoadedIcon(page);
   await expectFilledTile(headerTile(page), 28);
   await expect(iconButton(page)).toBeFocused();
@@ -189,10 +189,10 @@ test('an admin takes the icon from a file in the repository', async ({ page }) =
 test('a non-admin sees the icon but cannot change it', async ({ browser }) => {
   const bob = await userContext(browser, 'bob');
   await bob.page.goto(`${BASE()}/p/demo-app`);
-  await expect(headerTile(bob.page).locator('img')).toHaveAttribute('src', /\/api\/projects\/demo-app\/icon\?v=/);
+  await expect(headerTile(bob.page).locator('img')).toHaveAttribute('data-src', /\/api\/projects\/demo-app\/icon\?v=/);
   await expect(iconButton(bob.page)).toHaveCount(0);
   await bob.page.goto(`${BASE()}/`);
-  await expect(cardTile(bob.page).locator('img')).toHaveAttribute('src', /\/api\/projects\/demo-app\/icon\?v=/);
+  await expect(cardTile(bob.page).locator('img')).toHaveAttribute('data-src', /\/api\/projects\/demo-app\/icon\?v=/);
   const put = await bob.page.request.put(`${BASE()}/api/projects/demo-app/icon`, {
     headers: { ...mutate, 'Content-Type': 'image/png' },
     data: pngBytes(8, 8),

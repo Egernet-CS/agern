@@ -25,8 +25,31 @@ data class Config(
     val claudeBin: String = "claude",
     /** The OpenAI Codex CLI (image provider `codex`); a bare name is resolved on [agentPath]. */
     val codexBin: String = "codex",
+    /** FACTORY_RUNNER_SOCKET: the runner that owns the containers agents run in (docs/ARCHITECTURE.md §9 "Isolation"). */
+    val runnerSocket: Path = Paths.get("/run/agern-runner/runner.sock"),
+    /** FACTORY_MCP_SOCKET: where agent containers reach `/mcp`; its directory is mounted into them. */
+    val mcpSocket: Path = Paths.get("/run/agern-mcp/mcp/mcp.sock"),
+    /**
+     * FACTORY_DEV_HOST_AGENTS: agents run as child processes of the server and can read everything it can. For development
+     * only; an installed package refuses to start with it.
+     */
+    val devHostAgents: Boolean = false,
     val publicUrl: String = "http://localhost:8080",
     val allowedOrigins: Set<String> = emptySet(),
+    /**
+     * FACTORY_TRUSTED_PROXIES: reverse proxies on other machines whose forwarded headers are believed (docs/ARCHITECTURE.md
+     * §4 "HTTPS"); one on this host always is.
+     */
+    val trustedProxies: List<dk.egernet.factory.api.AddressRange> = emptyList(),
+    /**
+     * FACTORY_PROXY_SECRET: what a reverse proxy must send in `X-Agern-Proxy` before its forwarded headers are believed.
+     * Without it every process on this host can claim to be the proxy.
+     */
+    val proxySecret: String? = null,
+    /** FACTORY_SESSION_IDLE_MINUTES: a web session ends after this long without use. */
+    val sessionIdleMinutes: Long = 12 * 60,
+    /** FACTORY_SESSION_MAX_HOURS: a web session ends this long after the login, used or not. */
+    val sessionMaxHours: Long = 7 * 24,
     val maxAgentsPerUser: Int = 8,
     val chatIdleMinutes: Long = 30,
     /** FACTORY_STAGE_TIMEOUT_MINUTES: wall-clock limit for one pipeline stage agent. */
@@ -122,7 +145,11 @@ data class Config(
         val addr = runCatching { java.net.InetAddress.getByName(h) }.getOrNull() ?: return true
         return !(addr.isAnyLocalAddress || addr.hostAddress == "127.0.0.1")
     }
-    val secureCookies: Boolean get() = publicUrl.lowercase().startsWith("https://")
+    /** People reach this server over HTTPS: the session cookie is `Secure` with the `__Host-` prefix. */
+    val secureCookies: Boolean get() = publicOrigin.startsWith("https://")
+
+    /** Development: the public URL is plain HTTP on this very machine. Any other plain HTTP address allows no login. */
+    val localOnly: Boolean get() = publicOrigin.startsWith("http://") && isLoopbackName(publicOrigin.removePrefix("http://"))
 
     /**
      * How text Agern writes on GitHub (comments, pull request bodies) points at a page of this installation: the link
@@ -135,7 +162,7 @@ data class Config(
 
     override fun toString(): String =
         "Config(host=$host, port=$port, dbUrl=$dbUrl, dbUser=$dbUser, githubOrg=$githubOrg, auth=$authProviders, " +
-            "admins=$admins, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
+            "admins=$admins, trustedProxies=$trustedProxies, proxySecret=${if (proxySecret == null) "unset" else "set"}, dataDir=$dataDir, webDir=$webDir, claudeBin=$claudeBin, codexBin=$codexBin, publicUrl=$publicUrl, " +
             "maxAgentsPerUser=$maxAgentsPerUser, chatIdleMinutes=$chatIdleMinutes, stageTimeoutMs=$stageTimeoutMs, networkRetryMaxMs=$networkRetryMaxMs, maxUpdateRounds=$maxUpdateRounds, fakeGithub=$fakeGithub, " +
             "githubStatusUrl=${githubStatusUrl ?: "off"}, " +
             "attachments=${attachmentMaxCount}x${attachmentMaxBytes shr 20}MB/${attachmentMaxMessageBytes shr 20}MB, " +
@@ -146,6 +173,14 @@ data class Config(
     companion object {
         fun defaultAgentPath(): String =
             System.getenv("PATH")?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
+
+        /** Whether the server runs from an installed package: the release files lie beside its jar, or it is in a system directory. */
+        fun installed(jar: Path? = runCatching { Paths.get(Config::class.java.protectionDomain.codeSource.location.toURI()) }.getOrNull()): Boolean {
+            // Not knowing where it runs from counts as installed.
+            val p = jar?.toAbsolutePath()?.normalize() ?: return true
+            if (listOf("/usr", "/opt").any { p.startsWith(it) }) return true
+            return java.nio.file.Files.isRegularFile(p) && listOf("VERSION", "release-signers").any { java.nio.file.Files.exists(p.resolveSibling(it)) }
+        }
 
         fun fromEnv(env: Map<String, String> = System.getenv()): Config {
             fun get(name: String): String? = env[name]?.trim()?.takeIf { it.isNotEmpty() }
@@ -176,12 +211,21 @@ data class Config(
             if (sandbox.mode == "fake") require(fakeGithub) { "FACTORY_SANDBOX=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
             val deploy = DeployConfig.fromEnv(::get)
             if (deploy.mode == "fake") require(fakeGithub) { "FACTORY_DEPLOY=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
+            val devHostAgents = when (get("FACTORY_DEV_HOST_AGENTS")?.lowercase()) {
+                null, "", "false" -> false
+                "true" -> true
+                else -> throw IllegalArgumentException("FACTORY_DEV_HOST_AGENTS must be 'true' or 'false'")
+            }
+            require(!devHostAgents || !installed()) {
+                "FACTORY_DEV_HOST_AGENTS runs agents with the server's own rights and is for development from the source tree only. " +
+                    "An installed Agern runs every agent in a container (docs/INSTALL-LINUX.md)"
+            }
             val sandboxVm = SandboxVmConfig.fromEnv(::get)
             if (sandboxVm.mode == "fake") require(fakeGithub) { "FACTORY_SANDBOX_VM=fake is a development mode and requires FACTORY_DEV_FAKE_GITHUB" }
 
             return Config(
                 port = get("FACTORY_PORT")?.toInt() ?: 8080,
-                host = get("FACTORY_HOST") ?: "0.0.0.0",
+                host = get("FACTORY_HOST") ?: "127.0.0.1",
                 dbUrl = get("FACTORY_DB_URL") ?: "jdbc:postgresql://localhost:5432/factory",
                 dbUser = get("FACTORY_DB_USER") ?: "factory",
                 dbPassword = get("FACTORY_DB_PASSWORD") ?: "factory",
@@ -207,9 +251,24 @@ data class Config(
                 webDir = get("FACTORY_WEB_DIR")?.let { Paths.get(it).toAbsolutePath().normalize() },
                 claudeBin = get("FACTORY_CLAUDE_BIN") ?: "claude",
                 codexBin = get("FACTORY_CODEX_BIN") ?: "codex",
+                runnerSocket = get("FACTORY_RUNNER_SOCKET")?.let(Paths::get) ?: Paths.get("/run/agern-runner/runner.sock"),
+                mcpSocket = get("FACTORY_MCP_SOCKET")?.let(Paths::get) ?: Paths.get("/run/agern-mcp/mcp/mcp.sock"),
+                devHostAgents = devHostAgents,
                 publicUrl = get("FACTORY_PUBLIC_URL") ?: "http://localhost:8080",
                 allowedOrigins = (get("FACTORY_ALLOWED_ORIGINS") ?: "").split(',').map { originOf(it.trim()) }
                     .filter { it.isNotEmpty() }.toSet(),
+                trustedProxies = (get("FACTORY_TRUSTED_PROXIES") ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.map {
+                    try {
+                        dk.egernet.factory.api.AddressRange.parse(it)
+                    } catch (e: IllegalArgumentException) {
+                        throw IllegalArgumentException("FACTORY_TRUSTED_PROXIES: ${e.message}")
+                    }
+                },
+                proxySecret = get("FACTORY_PROXY_SECRET")?.also {
+                    require(Regex("[A-Za-z0-9_-]{32,200}").matches(it)) { "FACTORY_PROXY_SECRET must be 32 to 200 letters, digits, - or _" }
+                },
+                sessionIdleMinutes = intIn(get("FACTORY_SESSION_IDLE_MINUTES"), "FACTORY_SESSION_IDLE_MINUTES", 12 * 60, 5..12 * 60).toLong(),
+                sessionMaxHours = intIn(get("FACTORY_SESSION_MAX_HOURS"), "FACTORY_SESSION_MAX_HOURS", 7 * 24, 1..7 * 24).toLong(),
                 maxAgentsPerUser = get("FACTORY_MAX_AGENTS_PER_USER")?.toInt() ?: 8,
                 chatIdleMinutes = get("FACTORY_CHAT_IDLE_MINUTES")?.toLong() ?: 30,
                 stageTimeoutMs = (get("FACTORY_STAGE_TIMEOUT_MINUTES")?.toLongOrNull()
@@ -331,6 +390,13 @@ data class Config(
         }
 
         private val INTERNAL_SUFFIXES = listOf(".local", ".localhost", ".lan", ".internal", ".intranet", ".home", ".home.arpa", ".corp", ".test")
+
+        /** `localhost`, `*.localhost` or a loopback IP literal, with or without a port. Never resolves host names. */
+        fun isLoopbackName(hostAndPort: String): Boolean {
+            val h = hostAndPort.trim().lowercase()
+            val host = if (h.startsWith("[")) h.substringBefore(']') + "]" else h.substringBefore(':')
+            return host == "localhost" || host.endsWith(".localhost") || dk.egernet.factory.api.isLoopbackAddress(host)
+        }
 
         fun originOf(url: String): String {
             if (url.isBlank()) return ""

@@ -112,6 +112,11 @@ class OutsideCommitsTest {
             pushes += branch
             inner.push(id, worktree, branch, home)
         }
+        override fun pushCommit(id: AgentIdentity, worktree: Path, branch: String, sha: String, home: Path) {
+            beforePush?.also { beforePush = null }?.invoke()
+            pushes += branch
+            inner.pushCommit(id, worktree, branch, sha, home)
+        }
     }
 
     private fun gitIn(cwd: Path, vararg args: String): String {

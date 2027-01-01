@@ -80,6 +80,8 @@ test('phone: top bar, tabs and prompt stay put', async ({ browser }) => {
   await login(page, 'alice');
   await page.goto(`${BASE()}/p/demo-app?session=${sessionId}`);
   await expect(page.locator('.project-tabs')).toBeVisible();
+  // The counts above the tabs load on their own and take a line on a phone.
+  await expect(page.getByText(/\d+ open issues?/).first()).toBeVisible();
   const tabs = await page.locator('.project-tabs').boundingBox();
   await checkFixed(page, 'phone');
   expect(await page.locator('.project-tabs').boundingBox()).toEqual(tabs);

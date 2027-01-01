@@ -697,6 +697,11 @@ function IssuesPanel({ repo, releases, workspace }: { repo: string; releases: Re
                   </Link>
                 )}
                 <span>{i.author}</span>
+                {i.outsideAuthor && (
+                  <span className="tag" title="The author is not a member of the project. Read the issue before you start a run: its text goes to the agents.">
+                    outside author
+                  </span>
+                )}
                 <span>· {timeAgo(i.updatedAt)}</span>
                 {i.comments > 0 && <span>· {i.comments} comment{i.comments === 1 ? "" : "s"}</span>}
                 {i.imageCount > 0 && (

@@ -5,6 +5,7 @@ import dk.egernet.factory.AgentMessageDto
 import dk.egernet.factory.ADVISOR_KIND
 import dk.egernet.factory.AttachmentDto
 import dk.egernet.factory.INTERACTIVE_KINDS
+import dk.egernet.factory.REVIEW_ROLES
 import dk.egernet.factory.STEERABLE_ROLES
 import kotlinx.serialization.builtins.ListSerializer
 import dk.egernet.factory.Config
@@ -239,6 +240,8 @@ class AgentManager(
     private val chatExtraTools: Set<String> = emptySet(),
     /** A chat's `AGERN_PROJECT_FILES`: the live view of its project's files (docs/ARCHITECTURE.md §5 "Project files"). */
     private val chatProjectFiles: ((repo: String) -> Path?)? = null,
+    /** Everything an agent writes passes through this first (docs/ARCHITECTURE.md §4 "Redaction"). */
+    private val redactor: dk.egernet.factory.security.Redactor = dk.egernet.factory.security.Redactor(),
 ) {
     private val log = LoggerFactory.getLogger(AgentManager::class.java)
 
@@ -291,6 +294,7 @@ class AgentManager(
         var membersTold: String? = null
         /** Chat inputs (stream-json `message.content`) written to this process and not yet answered by a `result`. */
         val pending = java.util.Collections.synchronizedList(mutableListOf<JsonElement>())
+        var partials: PartialRedactor? = null
 
         // ---- steerable pipeline stages (spec-writer, builder): stdin stays open while the agent works
         @Volatile var steerable = false
@@ -338,7 +342,7 @@ class AgentManager(
     fun publish(sessionId: UUID, type: String, payload: JsonElement): EventDto =
         synchronized(eventLocks.computeIfAbsent(sessionId) { Any() }) {
             if (sessionId in closed) return@synchronized EventDto(-1, sessionId.toString(), Instant.now().iso(), type, payload)
-            val e = events.append(sessionId, type, payload)
+            val e = events.append(sessionId, type, redactor.redact(payload))
             bus.emit(sessionId, e)
             e
         }
@@ -355,6 +359,10 @@ class AgentManager(
     fun publishFeed(sessionId: UUID) {
         sessions.get(sessionId)?.let { bus.emitFeed(FeedItem.Session(dto(it), it.contextRepos)) }
     }
+
+    /** The tree each running stage agent works in (a reviewer's own copy). */
+    private val stageTrees = ConcurrentHashMap<UUID, Path>()
+    fun stageTree(sessionId: UUID): Path? = stageTrees[sessionId]
 
     // ------------------------------------------------------------ chat
 
@@ -688,6 +696,7 @@ class AgentManager(
             l.context = launch?.context
             l.resumedFrom = s.claudeSessionId
             live[sessionId] = l
+            if (!access.isActive(owner.id)) stopAllOf(owner.id)
             scope.launch { pump(l); finishChat(l, slot) }
             return l
         } catch (e: Throwable) {
@@ -706,7 +715,7 @@ class AgentManager(
         // An advisor's run is reconciled before the session counts as idle (a commit of the last turn is reviewed).
         if (l.kind == ADVISOR_KIND) afterTurn(l.sessionId)
         try {
-            val stderr = scrub(l.proc.stderrTail(), l)
+            val stderr = redactor.redact(l.proc.stderrTail())
             when {
                 l.stopReason == "stopped" -> setStatus(l.sessionId, SessionStatus.STOPPED, ended = true)
                 l.stopReason == "idle" -> {
@@ -1037,6 +1046,7 @@ class AgentManager(
         }
         withContext(Dispatchers.IO) {
             attachments.removeSession(s.id)
+            runCatching { workspaces.forgetHome(s.ownerUsername, s.repo, s.id) }.onFailure { log.warn("Removing the home of chat {} failed: {}", s.id, it.message) }
             onChatClosed?.let { hook -> runCatching { hook(s.id) }.onFailure { log.warn("Removing the images of chat {} failed: {}", s.id, it.message) } }
         }
         checkoutPublished.remove(s.id)
@@ -1077,6 +1087,7 @@ class AgentManager(
         slot.acquire()
         var token: String? = null
         var l: Live? = null
+        var review: Path? = null
         try {
             val cred = access.claudeCredential(req.owner)
                 ?: return finishStage(s, null, "Run owner has no Claude credential", credentialRejected = true)
@@ -1086,6 +1097,12 @@ class AgentManager(
             token = mcp.issue(McpGrant(s.id, req.owner.id, req.repo, req.runId, tools, sandboxScope = req.sandboxScope))
             val identity = AgentIdentity(req.owner.username, req.owner.displayName, req.owner.githubLogin, access.githubToken(req.owner), cred)
             val steerable = req.role in STEERABLE_ROLES
+            // A reviewer works in a copy of its own: nothing the builder left outside its commits can reach it.
+            if (workspaces.trees.isolated && req.role in REVIEW_ROLES) {
+                review = workspaces.reviewDir(req.owner.username, req.repo, s.id)
+                withContext(Dispatchers.IO) { workspaces.prepareReview(identity, req.repo, req.workDir, s.id, req.role) }
+            }
+            stageTrees[s.id] = review ?: req.workDir
             val spec = LaunchSpec(
                 sessionId = s.id, kind = req.role, model = req.model, workDir = req.workDir, home = workspaces.home(req.owner.username),
                 identity = identity, interactive = false, steerable = steerable, resumeClaudeSessionId = req.resumeClaudeSessionId,
@@ -1093,6 +1110,7 @@ class AgentManager(
                 disallowedTools = req.disallowedTools, mcpConfigJson = mcpConfig(token),
                 mcpToolTimeoutMs = cfg.mcpToolTimeoutMs,
                 extraEnv = req.projectFilesDir?.let { mapOf(dk.egernet.factory.files.ProjectFiles.ENV to it.toString()) }.orEmpty(),
+                homeSession = req.resumeClaudeSessionId?.let { sessions.firstOfConversation(it, req.role) }, tree = review,
             )
             for ((level, text) in req.notes) systemEvent(s.id, level, text)
             publish(s.id, "user", buildJsonObject { put("text", req.prompt); put("username", req.owner.username) })
@@ -1108,6 +1126,7 @@ class AgentManager(
                 }
             }
             live[s.id] = lv
+            if (!access.isActive(req.owner.id)) stopAllOf(req.owner.id)
             setStatus(s.id, SessionStatus.RUNNING)
             // A steerable agent is told shortly before the time limit, so it can commit and leave a hand-over note.
             val warning = if (steerable) scope.launch {
@@ -1138,10 +1157,10 @@ class AgentManager(
                     "(FACTORY_STAGE_TIMEOUT_MINUTES) and its agent was stopped"
                 ok -> null
                 lv.authFailed -> authMessage(authProblem(result?.get("result")?.jsonPrimitive?.contentOrNull) ?: "authentication failed")
-                authProblem(proc.stderrTail()) != null -> authMessage(scrub(authProblem(proc.stderrTail())!!, lv))
+                authProblem(proc.stderrTail()) != null -> authMessage(redactor.redact(authProblem(proc.stderrTail())!!))
                 result != null -> "Agent finished with ${result["subtype"]?.jsonPrimitive?.contentOrNull ?: "an error"}: " +
                     (result["result"]?.jsonPrimitive?.contentOrNull ?: "").take(500)
-                else -> "Agent exited with code $code without a result. ${scrub(proc.stderrTail(), lv)}".trim()
+                else -> "Agent exited with code $code without a result. ${redactor.redact(proc.stderrTail())}".trim()
             }
             val stopped = lv.stopReason == "stopped" || lv.stopReason == "timeout"
             return finishStage(
@@ -1163,10 +1182,12 @@ class AgentManager(
             l?.proc?.kill()
             return finishStage(s, l, "Could not run agent: ${e.message}")
         } finally {
+            stageTrees.remove(s.id)
             // Normally endStage has already removed the session; if publishing its status threw, correct the feed here.
             if (live.remove(s.id) != null) runCatching { publishFeed(s.id) }
             token?.let { mcp.revoke(it) }
             slot.release()
+            review?.let { d -> scope.launch(Dispatchers.IO) { runCatching { workspaces.trees.delete(d) }.onFailure { log.warn("Removing the review copy of {} failed: {}", s.id, it.message) } } }
         }
     }
 
@@ -1194,9 +1215,11 @@ class AgentManager(
     }
 
     private fun finishStage(
-        s: SessionRecord, l: Live?, error: String?, usageLimit: UsageLimit? = null, credentialRejected: Boolean = false,
+        s: SessionRecord, l: Live?, message: String?, usageLimit: UsageLimit? = null, credentialRejected: Boolean = false,
         timedOut: Boolean = false,
     ): StageAgentResult {
+        // It goes into the run's error too, and may quote the runner.
+        val error = message?.let(redactor::redact)
         closeSteering(l)
         if (error != null) systemEvent(s.id, "error", error)
         val status = if (l?.stopReason == "stopped") SessionStatus.STOPPED else if (error == null) SessionStatus.DONE else SessionStatus.FAILED
@@ -1242,15 +1265,21 @@ class AgentManager(
     }
 
     private fun handleLine(l: Live, line: String) {
-        val obj = try {
+        val raw = try {
             AppJson.parseToJsonElement(line) as? JsonObject
         } catch (e: Exception) {
             null
         }
-        if (obj == null) {
-            systemEvent(l.sessionId, "warn", "Unparseable agent output: ${scrub(line.take(500), l)}")
+        if (raw == null) {
+            systemEvent(l.sessionId, "warn", "Unparseable agent output: ${redactor.redact(line).take(500)}")
             return
         }
+        if (raw["type"]?.jsonPrimitive?.contentOrNull == "stream_event") {
+            (l.partials ?: PartialRedactor(redactor).also { l.partials = it }).next(raw).forEach { emitLive(l, it) }
+            return
+        }
+        // Before anything else sees it: stored, sent, shown as activity or handed to the pipeline.
+        val obj = redactor.redact(raw)
         when (obj["type"]?.jsonPrimitive?.contentOrNull) {
             in TRANSIENT_EVENT_TYPES -> {
                 emitLive(l, obj)
@@ -1401,19 +1430,6 @@ class AgentManager(
         return text?.takeIf { it.isNotEmpty() }?.take(120)
     }
 
-    /** Never let a known secret leak into an event or log through stderr. */
-    private fun scrub(text: String, l: Live?): String {
-        var t = text
-        if (l != null) {
-            t = t.replace(l.mcpToken, "***")
-            access.userById(l.ownerId)?.let { u ->
-                access.githubToken(u)?.let { if (it.length >= 8) t = t.replace(it, "***") }
-                access.claudeCredential(u)?.value?.let { if (it.length >= 8) t = t.replace(it, "***") }
-            }
-        }
-        return t
-    }
-
     private fun mcpConfig(token: String): String = buildJsonObject {
         putJsonObject("mcpServers") {
             putJsonObject("factory") {
@@ -1423,6 +1439,21 @@ class AgentManager(
             }
         }
     }.toString()
+
+    /** Kills every process of a user whose account ended; chats and runs show it like a stop. */
+    fun stopAllOf(userId: UUID) = stopAll("the owner's account is no longer active") { it.ownerId == userId }
+
+    /** Kills every process that works on [repo], which became another repository. */
+    fun stopAllIn(repo: String) = stopAll("the project's repository was replaced") { it.repo.equals(repo, ignoreCase = true) }
+
+    private fun stopAll(why: String, which: (Live) -> Boolean) {
+        for (l in live.values.filter(which)) {
+            systemEvent(l.sessionId, "warn", "Stopped: $why")
+            l.stopReason = "stopped"
+            l.proc.closeInput()
+            l.proc.kill()
+        }
+    }
 
     /** Kills every process (server shutdown). */
     fun shutdown() {

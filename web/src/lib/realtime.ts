@@ -1,5 +1,6 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAsync } from './async';
+import { reportSignedOut } from './stepUp';
 import { isThinkingTokens, isToolProgress } from '../components/chat/model';
 import { api, type AgentSession, type Channel, type FactoryEvent, type Issue, type Project, type Release, type Run, type SandboxApproval, type SandboxStatus } from '../api';
 
@@ -36,6 +37,11 @@ function useReconnecting(
         },
         onClose: (info) => {
           if (disposed) return;
+          if (info?.code === SIGNED_OUT) {
+            reportSignedOut();
+            setState('closed');
+            return;
+          }
           if (info && finalRef.current?.(info)) {
             setState('closed');
             return;
@@ -56,6 +62,9 @@ function useReconnecting(
   }, [key]);
   return state;
 }
+
+/** WebSocket close code: the login the socket was opened with ended. */
+const SIGNED_OUT = 4401;
 
 /** The tool_use_ids answered by the tool_result blocks of a stream-json `user` message. */
 function toolResultIds(payload: unknown): Set<string> {

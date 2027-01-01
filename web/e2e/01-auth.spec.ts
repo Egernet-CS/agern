@@ -14,7 +14,8 @@ test('first login enrols TOTP, shows recovery codes, then lets the user in', asy
   writeState({ aliceRecovery: codes });
   await expect(page).toHaveURL(`${BASE()}/`);
   await expect(page.getByText(/Good (morning|afternoon|evening|night), alice/)).toBeVisible();
-  expect((await page.request.get(`${BASE()}/api/me`)).status()).toBe(200);
+  // The cookie alone shows nothing: only the page has this computer's key.
+  expect((await page.request.get(`${BASE()}/api/me`)).status()).toBe(403);
 });
 
 test('logout, then login with a code from the authenticator', async ({ page }) => {
@@ -40,6 +41,9 @@ test('a wrong code is rejected; five wrong codes show the locked state', async (
   await enrol(page, 'carol');
   await page.locator('.avatar-btn').click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  // From a browser carol never used the lock is the account's (the admin sees it in 05-admin); from hers only that browser's.
+  await expect(page).toHaveURL(/\/login/);
+  await page.context().clearCookies();
 
   await submitPassword(page, 'carol');
   await expect(page.getByRole('heading', { name: 'Two-factor code' })).toBeVisible();

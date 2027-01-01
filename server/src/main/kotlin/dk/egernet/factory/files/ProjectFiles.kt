@@ -29,6 +29,7 @@ import io.ktor.http.HttpStatusCode
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileVisitResult
@@ -82,6 +83,9 @@ class ProjectFiles(
     val root: Path = cfg.dataDir.resolve("project-files").toAbsolutePath().normalize()
 
     private val locks = ConcurrentHashMap<String, ReentrantLock>()
+    /** Called after a repository's current view changed, and after a run's snapshot was removed: agents may run on a copy. */
+    var onCurrent: ((repo: String) -> Unit)? = null
+    var onSnapshotRemoved: ((repo: String, runId: UUID) -> Unit)? = null
     /** Uploads with a chunk being written or a completion in progress: one at a time per upload. */
     private val busy: MutableSet<UUID> = ConcurrentHashMap.newKeySet()
 
@@ -310,6 +314,11 @@ class ProjectFiles(
                             break
                         }
                     }
+                } catch (e: ApiException) {
+                    // Not the body its sender signed: nothing of it stays.
+                    out.flush()
+                    FileChannel.open(part, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { it.truncate(received) }
+                    throw e
                 } finally {
                     out.flush()
                     runCatching { store.touchUpload(id) }
@@ -572,6 +581,7 @@ class ProjectFiles(
                 if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) deleteTree(dir)
             }
         }.onFailure { log.warn("Removing the project files snapshot of run {} failed: {}", runId, it.message) }
+        onSnapshotRemoved?.invoke(repo, runId)
     }
 
     /** At server start: removes the snapshots of runs that are not [live]. Returns the run ids removed. Blocking. */
@@ -613,6 +623,7 @@ class ProjectFiles(
         } finally {
             freeze(dir)
         }
+        onCurrent?.invoke(repo)
     }
 
     private fun unlinkCurrent(repo: String, name: String) {
@@ -633,6 +644,7 @@ class ProjectFiles(
         } finally {
             freeze(dir)
         }
+        onCurrent?.invoke(repo)
     }
 
     /** Unlinks blob [sha256] of [repo] when no file row references it any more. Under the lock. */

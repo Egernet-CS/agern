@@ -575,7 +575,7 @@ class ScreenshotTest {
             assertEquals("nosniff", r.headers["X-Content-Type-Options"])
             assertEquals("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox", r.headers["Content-Security-Policy"])
             assertEquals("same-origin", r.headers["Cross-Origin-Resource-Policy"])
-            assertEquals("private, max-age=31536000, immutable", r.headers["Cache-Control"])
+            assertEquals("private, no-store", r.headers["Cache-Control"])
             val disp = r.headers["Content-Disposition"]!!
             assertTrue(disp.startsWith("inline; filename=\"screenshot-ux-${sid.toString().take(8)}.png\""), disp)
 

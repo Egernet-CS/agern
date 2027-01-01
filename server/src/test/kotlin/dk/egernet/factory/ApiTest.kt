@@ -65,7 +65,7 @@ class TwoFactorApiTest {
     @Test
     fun `enrol, login with code, recovery code, lockout, pending sessions see nothing`() = testApplication {
         application { agernModule(world.services) }
-        val c = browser()
+        val c = browser().known(world.services)
 
         // Password step -> pending session in 'enroll'.
         val step = json(c.postJson("/api/auth/login", """{"username":"alice","password":"pw-a"}""").bodyAsText()).jsonObject
@@ -112,15 +112,18 @@ class TwoFactorApiTest {
         c.postJson("/api/auth/login", """{"username":"alice","password":"pw-a"}""")
         assertEquals(422, c.postJson("/api/auth/totp", """{"code":"${recovery[0]}"}""").status.value, "single use")
 
-        // Lockout: 5 failures in total -> 423, and then even a correct code is refused.
-        repeat(3) { assertEquals(422, c.postJson("/api/auth/totp", """{"code":"000000"}""").status.value) }
-        val lockedResp = c.postJson("/api/auth/totp", """{"code":"000000"}""")
+        // Lockout: 5 failures -> 423, and then even a correct code is refused. In a browser that never signed in the account
+        // itself is locked; the owner's own browser has its own counter.
+        val other = browser().known(world.services)
+        other.postJson("/api/auth/login", """{"username":"alice","password":"pw-a"}""")
+        repeat(4) { assertEquals(422, other.postJson("/api/auth/totp", """{"code":"000000"}""").status.value) }
+        val lockedResp = other.postJson("/api/auth/totp", """{"code":"000000"}""")
         assertEquals(423, lockedResp.status.value)
         val lockedErr = json(lockedResp.bodyAsText()).jsonObject["error"]!!.jsonObject
         assertEquals("locked", lockedErr["code"]!!.jsonPrimitive.content)
         val lockedUntil = Instant.parse(lockedErr["lockedUntil"]!!.jsonPrimitive.content)
         assertTrue(lockedUntil.isAfter(Instant.now().plusSeconds(14 * 60)), lockedUntil.toString())
-        val again = c.postJson("/api/auth/totp", """{"code":"${recovery[1]}"}""")
+        val again = other.postJson("/api/auth/totp", """{"code":"${recovery[1]}"}""")
         assertEquals(423, again.status.value)
         assertEquals(lockedUntil, Instant.parse(json(again.bodyAsText()).jsonObject["error"]!!.jsonObject["lockedUntil"]!!.jsonPrimitive.content))
 
@@ -128,8 +131,11 @@ class TwoFactorApiTest {
         val audit = world.services.twoFactorStore.auditEvents(alice.id)
         assertTrue(audit.containsAll(listOf("totp_enrolled", "totp_failed", "recovery_used", "totp_locked")), audit.toString())
 
+        assertEquals(200, c.postJson("/api/auth/totp", """{"code":"${recovery[2]}"}""").status.value, "a stranger's guesses do not lock the owner out")
+        c.postJson("/api/auth/logout")
+
         // Admin reset: alice must enrol again.
-        val admin = browser()
+        val admin = browser().known(world.services)
         world.services.users.upsertOnLogin("root", "Root", true)
         val rootStep = json(admin.postJson("/api/auth/login", """{"username":"root","password":"pw-r"}""").bodyAsText()).jsonObject
         val rootKey = Base32.decode(rootStep["secret"]!!.jsonPrimitive.content)
@@ -147,18 +153,18 @@ class TwoFactorApiTest {
     @Test
     fun `session id rotates when the session becomes full`() = testApplication {
         application { agernModule(world.services) }
-        val c = createClient { }
+        val c = createClient { }.known(world.services)
         val r1 = c.postJson("/api/auth/login", """{"username":"bob","password":"pw-b"}""")
-        val pending = r1.headers.getAll("Set-Cookie")!!.first { it.startsWith("sf_session=") }.substringBefore(';')
+        val pending = r1.headers.getAll("Set-Cookie")!!.first { it.startsWith("agern_session=") }.substringBefore(';')
         assertTrue(r1.headers["Set-Cookie"]!!.contains("HttpOnly"))
-        assertTrue(r1.headers["Set-Cookie"]!!.contains("SameSite=Lax"))
+        assertTrue(r1.headers["Set-Cookie"]!!.contains("SameSite=Strict"))
         val secret = json(r1.bodyAsText()).jsonObject["secret"]!!.jsonPrimitive.content
         val r2 = c.post("/api/auth/totp/enroll") {
             header("X-Factory-Request", "1"); header("Cookie", pending)
             contentType(ContentType.Application.Json); setBody("""{"code":"${Totp.at(Base32.decode(secret), Instant.now().epochSecond)}"}""")
         }
         assertEquals(200, r2.status.value)
-        val full = r2.headers.getAll("Set-Cookie")!!.first { it.startsWith("sf_session=") }.substringBefore(';')
+        val full = r2.headers.getAll("Set-Cookie")!!.first { it.startsWith("agern_session=") }.substringBefore(';')
         assertNotEquals(pending, full)
         assertEquals(401, c.get("/api/me") { header("Cookie", pending) }.status.value, "old id is dead")
         assertEquals(200, c.get("/api/me") { header("Cookie", full) }.status.value)
@@ -502,11 +508,11 @@ class ApiTest {
         assertEquals("agern", init["result"]!!.jsonObject["serverInfo"]!!.jsonObject["name"]!!.jsonPrimitive.content)
         assertEquals(202, rpc(chatToken, """{"jsonrpc":"2.0","method":"notifications/initialized"}""").status.value)
         val tools = json(rpc(chatToken, """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""").bodyAsText()).jsonObject["result"]!!.jsonObject["tools"]!!.jsonArray
-        assertEquals(18, tools.size)
+        assertEquals(24, tools.size)
         assertTrue(tools.any { it.jsonObject["name"]!!.jsonPrimitive.content == "factory_list_project_files" })
         assertTrue(tools.any { it.jsonObject["name"]!!.jsonPrimitive.content == "factory_send_to_agent" })
         val stageTools = json(rpc(stageToken, """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""").bodyAsText()).jsonObject["result"]!!.jsonObject["tools"]!!.jsonArray
-        assertEquals(setOf("factory_get_issue", "factory_request_software", "factory_list_project_files"), stageTools.map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet())
+        assertEquals(setOf("factory_get_issue", "factory_request_software", "factory_list_project_files", "factory_list_pulls", "factory_get_pull", "factory_fetch"), stageTools.map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet())
         val call = json(rpc(chatToken, """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_list_issues","arguments":{}}}""").bodyAsText()).jsonObject
         assertTrue(call["result"]!!.toString().contains("Add a dark mode toggle"))
         val denied = json(rpc(stageToken, """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_start_run","arguments":{"issueNumber":1}}}""").bodyAsText()).jsonObject

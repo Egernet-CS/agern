@@ -7,6 +7,8 @@ import { RecoveryCodes } from '../components/ui/RecoveryCodes';
 import { Art, CopyButton, Logo } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useAuth } from '../lib/auth';
+import { localPath } from '../lib/localPath';
+import { announceKnown } from '../lib/stepUp';
 
 type Step =
   | { k: 'password' }
@@ -30,7 +32,7 @@ const clock = (iso: string | null) =>
 export function LoginPage() {
   const { me, setMe } = useAuth();
   const [params] = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = localPath(params.get('next'));
   const nav = useNavigate();
   const providers = useAsync(() => api.providers(), []);
   const [step, setStep] = useState<Step>({ k: 'password' });
@@ -52,6 +54,7 @@ export function LoginPage() {
     setCode('');
     setRecovery('');
     setError(null);
+    if (s.next === 'done') announceKnown();
     if (s.next === 'totp') setStep({ k: 'totp', recovery: false });
     else if (s.next === 'enroll') setStep({ k: 'enroll', secret: s.secret, uri: s.otpauthUri });
     else if (s.recoveryCodes?.length) setStep({ k: 'codes', codes: s.recoveryCodes, user: s.user });
@@ -145,7 +148,8 @@ export function LoginPage() {
                 <input id="p" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
               </div>
               {error && <p className="form-error" role="alert">{error}</p>}
-              <button className="btn btn--primary btn--block" disabled={busy || !username || !password}>
+              {providers.data?.insecure && <p className="form-error" role="alert">{providers.data.insecure}</p>}
+              <button className="btn btn--primary btn--block" disabled={busy || !username || !password || !!providers.data?.insecure}>
                 {busy ? 'Checking…' : 'Continue'}
               </button>
               <div className="login-meta">

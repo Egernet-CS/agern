@@ -68,6 +68,7 @@ class ProcessCommandRunner(private val env: Map<String, String> = System.getenv(
     companion object {
         val PASS_THROUGH = listOf(
             "PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "TMPDIR",
+            "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF",
         )
     }
 }
@@ -209,6 +210,7 @@ class PodmanRuntime(
             s.networkAlias?.let { a += listOf("--network-alias", it) }
             // Never `host`: a private user namespace in which the service user is uid n (not root), Podman 4.3+.
             s.keepIdUid?.let { a += listOf("--userns", "keep-id:uid=$it,gid=$it") }
+            a += s.idMapArgs
             s.user?.let { a += listOf("--user", it) }
             a += listOf(
                 "--security-opt", "no-new-privileges",

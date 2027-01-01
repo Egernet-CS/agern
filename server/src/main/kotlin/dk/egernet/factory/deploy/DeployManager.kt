@@ -19,6 +19,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.notFound
 import dk.egernet.factory.sandbox.SandboxAnswer
+import dk.egernet.factory.security.HiddenText
 import dk.egernet.factory.security.SecretBox
 import dk.egernet.factory.unprocessable
 import io.ktor.http.HttpStatusCode
@@ -71,6 +72,7 @@ class DeployManager(
     private val chatDir: (UserRecord, String) -> Path,
     /** The admins, who can approve definitions and manage keys (shown to everyone on the status). */
     private val approvers: () -> List<OwnerDto> = { emptyList() },
+    private val trees: dk.egernet.factory.git.WorkTrees = dk.egernet.factory.git.HostWorkTrees(cfg.agentPath),
 ) {
     private val log = LoggerFactory.getLogger(DeployManager::class.java)
     private val dc get() = cfg.deploy
@@ -89,7 +91,7 @@ class DeployManager(
 
     /** The file on [repo]'s default branch, read with [user]'s token (404 when [user] cannot see the project). */
     private fun read(user: UserRecord, repo: String): Read {
-        val r = access.requireVisible(user, repo)
+        val r = access.requireVisibleNow(user, repo)
         val content = try {
             access.requireClient(user).getFile(cfg.githubOrg, repo, DEPLOY_FILE, r.defaultBranch)
         } catch (e: GitHubException) {
@@ -286,7 +288,18 @@ class DeployManager(
     }
 
     /** What one operation needs once the definition, target and key are known. */
-    private class Op(val target: DeployTarget, val identity: DeployIdentity)
+    private class Op(val target: DeployTarget, val identity: DeployIdentity, val definitionSha: String)
+
+    /** What a deploy tool call would do, for the request a person confirms (docs/ARCHITECTURE.md §7 "Confirmations"). */
+    sealed interface Preview {
+        class Refused(val reason: String) : Preview
+        class Ok(
+            val target: DeployTarget, val definitionSha: String, val timeoutMs: Long = 0,
+            val file: String? = null, val size: Long = 0, val fileSha: String? = null,
+        ) : Preview {
+            val address: String get() = "${target.user}@${target.host}" + if (target.port == 22) "" else ":${target.port}"
+        }
+    }
 
     private fun prepare(owner: UserRecord, repo: String, name: String): Any {
         val r = resolve(owner, repo)
@@ -294,18 +307,82 @@ class DeployManager(
         r as Resolved.Ok
         val t = r.definition.target(name.trim()) ?: return unknownTarget(r.definition, name)
         val id = r.identity ?: return noKey(repo)
-        return Op(t, id)
+        return Op(t, id, r.sha256)
     }
 
-    /** `factory_deploy_exec`: runs [command] on target [name] as one SSH exec request. */
-    suspend fun exec(owner: UserRecord, repo: String, sessionId: UUID, name: String, command: String, timeoutSeconds: Long?): SandboxAnswer {
-        if (command.isBlank()) return SandboxAnswer(true, "command must not be empty")
-        if (command.length > MAX_COMMAND_CHARS) return SandboxAnswer(true, "command is longer than $MAX_COMMAND_CHARS characters")
-        if ('\u0000' in command) return SandboxAnswer(true, "command contains a NUL character")
-        if (timeoutSeconds != null && timeoutSeconds <= 0) return SandboxAnswer(true, "timeoutSeconds must be a positive whole number")
-        val timeoutMs = minOf(timeoutSeconds?.let { if (it > Long.MAX_VALUE / 1000) Long.MAX_VALUE else it * 1000 } ?: dc.execTimeoutMs, dc.execTimeoutMs)
+    /** Why [command] cannot be sent, or null. */
+    private fun commandProblem(command: String, timeoutSeconds: Long?): String? = when {
+        command.isBlank() -> "command must not be empty"
+        command.length > MAX_COMMAND_CHARS -> "command is longer than $MAX_COMMAND_CHARS characters"
+        HiddenText.find(command, "\n\t") != null ->
+            "command contains ${HiddenText.find(command, "\n\t")}, which the person who confirms it could not see; remove it or write it as an escape"
+        timeoutSeconds != null && timeoutSeconds <= 0 -> "timeoutSeconds must be a positive whole number"
+        else -> null
+    }
+
+    private fun timeoutMs(seconds: Long?): Long =
+        minOf(seconds?.let { if (it > Long.MAX_VALUE / 1000) Long.MAX_VALUE else it * 1000 } ?: dc.execTimeoutMs, dc.execTimeoutMs)
+
+    private fun destProblem(dest: String): String? = if (DEST_RE.matches(dest) && !dest.startsWith("-")) null else
+        "dest must be a remote path of letters, digits and . _ / @ % + = : , ~ - (no spaces or shell " +
+            "characters, at most 4096 characters, not starting with '-')"
+
+    /** Checks a `factory_deploy_exec` call without connecting. */
+    suspend fun previewExec(owner: UserRecord, repo: String, name: String, command: String, timeoutSeconds: Long?): Preview {
+        commandProblem(command, timeoutSeconds)?.let { return Preview.Refused(it) }
+        val op = withContext(Dispatchers.IO) { prepare(owner, repo, name) }
+        return if (op is Op) Preview.Ok(op.target, op.definitionSha, timeoutMs(timeoutSeconds)) else Preview.Refused(op as String)
+    }
+
+    /** Checks a `factory_deploy_copy` call without connecting, and hashes the file. */
+    suspend fun previewCopy(owner: UserRecord, repo: String, name: String, path: String, dest: String): Preview {
+        destProblem(dest)?.let { return Preview.Refused(it) }
+        val local = withContext(Dispatchers.IO) { localFile(owner, repo, path) }
+        if (local is String) return Preview.Refused(local)
+        local as LocalFile
+        val op = withContext(Dispatchers.IO) { prepare(owner, repo, name) }
+        if (op !is Op) return Preview.Refused(op as String)
+        val sha = withContext(Dispatchers.IO) {
+            trees.open(local.real).use { hashCopy(it, java.io.OutputStream.nullOutputStream()) }
+        }
+        return Preview.Ok(op.target, op.definitionSha, file = local.display, size = local.size, fileSha = sha)
+    }
+
+    /** Copies [from] to [to] and returns the SHA-256 of what was copied; at most the copy limit. */
+    private fun hashCopy(from: java.io.InputStream, to: java.io.OutputStream): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(1 shl 16)
+        var total = 0L
+        while (true) {
+            val n = from.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > dc.maxCopyBytes) throw conflict("The file is larger than ${Attachments.humanSize(dc.maxCopyBytes)} (FACTORY_DEPLOY_MAX_COPY_MB)", "deploy_target_changed")
+            md.update(buf, 0, n)
+            to.write(buf, 0, n)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 409 `deploy_target_changed` unless the approved definition is still [definitionSha], the one that was confirmed. */
+    private fun requireDefinition(op: Op, definitionSha: String) {
+        if (op.definitionSha != definitionSha) {
+            throw conflict("$DEPLOY_FILE changed since this was asked for; nothing was done.", "deploy_target_changed")
+        }
+    }
+
+    /**
+     * A confirmed `factory_deploy_exec`: runs [command] on target [name] as one SSH exec request, if the approved
+     * definition is still [definitionSha]. Only [dk.egernet.factory.Confirmations] calls this.
+     */
+    suspend fun exec(
+        owner: UserRecord, repo: String, sessionId: UUID, name: String, command: String, timeoutSeconds: Long?, definitionSha: String,
+    ): SandboxAnswer {
+        commandProblem(command, timeoutSeconds)?.let { return SandboxAnswer(true, it) }
+        val timeoutMs = timeoutMs(timeoutSeconds)
         val op = withContext(Dispatchers.IO) { prepare(owner, repo, name) }
         if (op !is Op) return SandboxAnswer(true, op as String)
+        requireDefinition(op, definitionSha)
         return run(owner, repo, sessionId, op, "exec", "`${firstLine(command)}`", { put("command", command) }) { t ->
             val r = t.exec(DeployEndpoint(op.target), op.identity, command, timeoutMs)
             val tail = r.output.takeLast(OUTPUT_TAIL_CHARS)
@@ -335,18 +412,35 @@ class DeployManager(
         }
     }
 
-    /** `factory_deploy_copy`: uploads one regular file of the chat's working directory to [dest] on target [name]. */
-    suspend fun copy(owner: UserRecord, repo: String, sessionId: UUID, name: String, path: String, dest: String): SandboxAnswer {
-        if (!DEST_RE.matches(dest) || dest.startsWith("-")) {
-            return SandboxAnswer(true, "dest must be a remote path of letters, digits and . _ / @ % + = : , ~ - (no spaces or shell " +
-                "characters, at most 4096 characters, not starting with '-')")
-        }
+    /**
+     * A confirmed `factory_deploy_copy`: uploads one regular file of the chat's working directory to [dest] on target
+     * [name], if the approved definition is still [definitionSha] and the file still has SHA-256 [fileSha]. What is sent is
+     * a private copy that was hashed, so the file cannot change in between. Only [dk.egernet.factory.Confirmations] calls this.
+     */
+    suspend fun copy(
+        owner: UserRecord, repo: String, sessionId: UUID, name: String, path: String, dest: String, definitionSha: String, fileSha: String,
+    ): SandboxAnswer {
+        destProblem(dest)?.let { return SandboxAnswer(true, it) }
         val local = withContext(Dispatchers.IO) { localFile(owner, repo, path) }
         if (local is String) return SandboxAnswer(true, local)
         local as LocalFile
         val op = withContext(Dispatchers.IO) { prepare(owner, repo, name) }
         if (op !is Op) return SandboxAnswer(true, op as String)
-        val upload = DeployUpload(local.real.fileName.toString(), local.size, local.mode) { Files.newInputStream(local.real, LinkOption.NOFOLLOW_LINKS) }
+        requireDefinition(op, definitionSha)
+        val private = withContext(Dispatchers.IO) { Files.createTempFile("agern-deploy-", ".tmp") }
+        try {
+            val sha = withContext(Dispatchers.IO) {
+                trees.open(local.real).use { i -> Files.newOutputStream(private).use { o -> hashCopy(i, o) } }
+            }
+            if (sha != fileSha) throw conflict("${local.display} changed since this was asked for; nothing was done.", "deploy_target_changed")
+            return upload(owner, repo, sessionId, op, local, private, dest)
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { Files.deleteIfExists(private) }
+        }
+    }
+
+    private suspend fun upload(owner: UserRecord, repo: String, sessionId: UUID, op: Op, local: LocalFile, content: Path, dest: String): SandboxAnswer {
+        val upload = DeployUpload(local.real.fileName.toString(), Files.size(content), local.mode) { Files.newInputStream(content) }
         return run(owner, repo, sessionId, op, "copy", "copy ${local.display} → $dest", { put("path", local.display); put("dest", dest) }) { t ->
             val started = System.nanoTime()
             val bytes = t.copy(DeployEndpoint(op.target), op.identity, upload, dest, dc.execTimeoutMs)
@@ -371,28 +465,26 @@ class DeployManager(
     private fun localFile(owner: UserRecord, repo: String, given: String): Any {
         if (given.isBlank()) return "path is required"
         val outside = "path must be a file inside your working directory"
-        val root = runCatching { chatDir(owner, repo).toRealPath() }.getOrElse { return "Your working directory does not exist yet" }
+        val root = if (trees.isolated) chatDir(owner, repo).also { if (!trees.isDirectory(it)) return "Your working directory does not exist yet" }
+        else runCatching { chatDir(owner, repo).toRealPath() }.getOrElse { return "Your working directory does not exist yet" }
         val candidate = try {
             Paths.get(given).let { if (it.isAbsolute) it else root.resolve(it) }
         } catch (e: InvalidPathException) {
             return outside
         }
-        val real = try {
-            candidate.toRealPath()
-        } catch (e: NoSuchFileException) {
-            return "No such file: ${given.take(200)}"
-        } catch (e: Exception) {
+        val file = try {
+            trees.resolve(root, candidate) ?: return "No such file: ${given.take(200)}"
+        } catch (e: dk.egernet.factory.git.OutsideTreeException) {
             return outside
         }
-        if (!real.startsWith(root)) return outside
-        if (Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) return "${given.take(200)} is a directory; pack it into an archive first (e.g. tar czf app.tar.gz dir/) and copy that"
-        if (!Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) return outside
-        val name = real.fileName.toString()
-        if (name.any { it.isISOControl() }) return "The file's name contains control characters; rename it first"
-        val size = Files.size(real)
+        val real = file.real
+        if (file.isDirectory) return "${given.take(200)} is a directory; pack it into an archive first (e.g. tar czf app.tar.gz dir/) and copy that"
+        if (!file.isFile) return outside
+        // The path as it is shown to the person who confirms the copy: the real one, whatever link was given.
+        HiddenText.find(root.relativize(real).toString())?.let { return "The file's path contains $it, which the person who confirms the copy could not see; rename it first" }
+        val size = file.size
         if (size > dc.maxCopyBytes) return "The file is larger than ${Attachments.humanSize(dc.maxCopyBytes)} (FACTORY_DEPLOY_MAX_COPY_MB)"
-        val mode = runCatching { Files.getPosixFilePermissions(real, LinkOption.NOFOLLOW_LINKS) }.getOrNull()?.let(::modeOf) ?: 0b110_100_100
-        return LocalFile(real, root.relativize(real).toString(), size, mode)
+        return LocalFile(real, root.relativize(real).toString(), size, file.mode)
     }
 
     private class Outcome(val answer: SandboxAnswer, val ok: Boolean, val text: String, val logOutcome: String, val payload: JsonObject)

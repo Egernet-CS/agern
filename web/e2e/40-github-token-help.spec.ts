@@ -30,6 +30,7 @@ test('without a token: Settings links to the page, which says no token is saved'
   await page.goto(`${BASE()}/settings#github`);
   const gh = page.locator('#github');
   const remove = gh.getByRole('button', { name: 'Remove' });
+  await expect(gh.getByLabel('Personal access token')).toBeVisible();
   if (await remove.isVisible()) await remove.click();
   await expect(gh.getByText('not set — you see no projects')).toBeVisible();
 

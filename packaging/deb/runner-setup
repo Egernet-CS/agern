@@ -1,0 +1,51 @@
+#!/bin/sh
+# Creates the agern-runner user, its subordinate ids and the MCP socket's directory. Installed as
+# /usr/lib/agern/runner-setup; run as root by the package's postinst. Safe to run again.
+set -eu
+
+RUNNER=agern-runner
+HOME_DIR=/var/lib/agern-runner
+# 1024 work trees with 65536 ids each (docs/ARCHITECTURE.md §9 "Isolation").
+COUNT=67108864
+say() { echo "agern: $*"; }
+
+getent group "$RUNNER" >/dev/null 2>&1 || groupadd --system "$RUNNER"
+if ! getent passwd "$RUNNER" >/dev/null 2>&1; then
+    nologin=/usr/sbin/nologin
+    [ -x "$nologin" ] || nologin=/sbin/nologin
+    useradd --system --gid "$RUNNER" --home-dir "$HOME_DIR" --no-create-home --shell "$nologin" --comment "Agern runner" "$RUNNER"
+    say "created system user $RUNNER"
+fi
+# A new file system mounted here before the installation (docs/INSTALL-LINUX.md, section 5) is empty and belongs to root.
+if [ ! -d "$HOME_DIR" ] || { [ "$(stat -c %u "$HOME_DIR")" = 0 ] && [ -z "$(find "$HOME_DIR" -mindepth 1 ! -path "$HOME_DIR/lost+found" -print -quit)" ]; }; then
+    install -d -m 0700 -o "$RUNNER" -g "$RUNNER" "$HOME_DIR"
+elif [ "$(stat -c %U "$HOME_DIR")" != "$RUNNER" ]; then
+    say "warning: $HOME_DIR exists but belongs to $(stat -c %U "$HOME_DIR"), not $RUNNER; remove it (its files have the ids of a former user)"
+fi
+
+has_range() { awk -F: -v u="$RUNNER" -v n="$COUNT" '$1 == u && $3 + 0 >= n + 0 { f = 1 } END { exit !f }' "$1" 2>/dev/null; }
+for f in /etc/subuid /etc/subgid; do [ -e "$f" ] || install -m 0644 -o root -g root /dev/null "$f"; done
+if ! has_range /etc/subuid || ! has_range /etc/subgid; then
+    # The first free block from 2000000000 on that overlaps no other range and no account.
+    start=$( {
+        grep -v "^$RUNNER:" /etc/subuid || true
+        grep -v "^$RUNNER:" /etc/subgid || true
+        getent passwd | awk -F: '{ print "u:" $3 ":1" }'
+        getent group | awk -F: '{ print "g:" $3 ":1" }'
+    } | awk -F: -v n="$COUNT" '
+        NF >= 3 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { k++; s[k] = $2 + 0; e[k] = $2 + $3 }
+        END {
+            for (start = 2000000000; start + n <= 4294967294; start += 65536) {
+                free = 1
+                for (i = 1; i <= k; i++) if (start < e[i] && s[i] < start + n) { free = 0; break }
+                if (free) { printf "%.0f\n", start; exit }
+            }
+        }')
+    [ -n "$start" ] || { echo "agern: no free block of $COUNT subordinate ids for $RUNNER" >&2; exit 1; }
+    end=$((start + COUNT - 1))
+    has_range /etc/subuid || usermod --add-subuids "$start-$end" "$RUNNER"
+    has_range /etc/subgid || usermod --add-subgids "$start-$end" "$RUNNER"
+    say "allocated subordinate ids $start-$end to $RUNNER"
+fi
+
+if command -v systemd-tmpfiles >/dev/null 2>&1; then systemd-tmpfiles --create /usr/lib/tmpfiles.d/agern.conf || true; fi

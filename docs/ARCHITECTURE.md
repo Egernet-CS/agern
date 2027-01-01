@@ -40,7 +40,7 @@ All persistent state lives in PostgreSQL, including the bytes of chat attachment
 reviewers attach to their stage (§6 "Screenshots") and of project icons (§8 "Project icons"). The only things on disk are git workspaces, the
 per-user Claude home directories, the agents' copies of chat attachments (a cache of the database,
 §5) and the bytes of project files (§5 "Project files"), all under `FACTORY_DATA_DIR` — plus, with sandboxes on, the
-service user's Podman storage (images, per-run containers, per-project cache volumes; §5 "Sandboxes"). Project files are
+runner's Podman storage (images, per-run containers, per-project cache volumes; §5 "Sandboxes"). Project files are
 the one exception to "the database is the state": their metadata is in PostgreSQL, their bytes only in
 `$FACTORY_DATA_DIR/project-files/<repo>/` (`blobs/<sha256>` one file per distinct content, `current/<name>` the live
 view, `runs/<runId>/<name>` a run's snapshot, `uploads/<id>.part` uploads in flight), so the two are backed up
@@ -50,7 +50,7 @@ together.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FACTORY_HOST` | `0.0.0.0` | Bind address. When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
+| `FACTORY_HOST` | `127.0.0.1` | Bind address; the default is for a reverse proxy on the same machine (§4 "HTTPS"). When it is one specific address other than `127.0.0.1` (e.g. a LAN address), the server also listens on `127.0.0.1:<port>`, because agents reach MCP over loopback (§9) |
 | `FACTORY_PORT` | `8080` | HTTP port |
 | `FACTORY_DB_URL` | `jdbc:postgresql://localhost:5432/factory` | JDBC URL (native PostgreSQL; development overrides it to port `54329`, see `docker-compose.dev.yml`) |
 | `FACTORY_DB_USER` / `FACTORY_DB_PASSWORD` | `factory` / `factory` | DB credentials |
@@ -67,7 +67,11 @@ together.
 | `FACTORY_WEB_DIR` | unset | Built frontend directory, served with SPA fallback. Unset: the frontend embedded in `agern.jar` (classpath `web/`) is served; with neither, non-API paths answer 404 |
 | `FACTORY_CLAUDE_BIN` | `claude` | Path of the Claude CLI (tests point this at a stub) |
 | `FACTORY_CODEX_BIN` | `codex` | The OpenAI Codex CLI for the image provider `codex` (§4 "Codex login"); a bare name is resolved on `FACTORY_AGENT_PATH`. Optional: without it Codex is listed as unavailable. Tests and the e2e suite point it at `server/src/test/resources/fake-codex` |
-| `FACTORY_PUBLIC_URL` | `http://localhost:8080` | The URL browsers use. Cookie is `Secure` only when it is `https`; mutating requests and WebSocket upgrades with a different `Origin` are rejected (403). Agents reach MCP over loopback (`http://127.0.0.1:<port>/mcp`), not through this URL; personal MCP tokens (§7 "Personal tokens") reach `POST /mcp` through it (`<FACTORY_PUBLIC_URL>/mcp`), and its host (plus a non-default port) names the instance in their server name, `initialize` answer and tool descriptions. Text Agern writes on GitHub (comments, pull request bodies) links to its pages only when this is a public address; with an internal one (loopback, a private network, a name without a public domain) it names the page instead, so no internal address is published. |
+| `FACTORY_PUBLIC_URL` | `http://localhost:8080` | The URL browsers use: `https://` everywhere but on a development machine, because nobody can sign in over plain HTTP from another machine (§4 "HTTPS"); mutating requests and WebSocket upgrades with a different `Origin` are rejected (403). Agents reach MCP over loopback (`http://127.0.0.1:<port>/mcp`), not through this URL; personal MCP tokens (§7 "Personal tokens") reach `POST /mcp` through it (`<FACTORY_PUBLIC_URL>/mcp`), and its host (plus a non-default port) names the instance in their server name, `initialize` answer and tool descriptions. Text Agern writes on GitHub (comments, pull request bodies) links to its pages only when this is a public address; with an internal one (loopback, a private network, a name without a public domain) it names the page instead, so no internal address is published. |
+| `FACTORY_PROXY_SECRET` | unset | 32–200 letters, digits, `-` or `_` that the reverse proxy sends as `X-Agern-Proxy`; then nobody else on this machine is taken for the proxy (§4 "HTTPS"). `agern https setup` generates it |
+| `FACTORY_TRUSTED_PROXIES` | empty | IP addresses or CIDR ranges, comma list, of reverse proxies on *other* machines whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed (§4 "HTTPS"). A proxy on this machine needs no entry |
+| `FACTORY_SESSION_IDLE_MINUTES` | `720` | A web session ends after this long without use (5–720) |
+| `FACTORY_SESSION_MAX_HOURS` | `168` | A web session ends this long after the login in any case (1–168) |
 | `FACTORY_ALLOWED_ORIGINS` | empty | Extra allowed browser origins, comma list (e.g. `http://localhost:5173` for the Vite dev server) |
 | `FACTORY_MAX_AGENTS_PER_USER` | `8` | Concurrent agent processes per user |
 | `FACTORY_CHAT_IDLE_MINUTES` | `30` | Idle chat processes are stopped and resumed on next input |
@@ -93,9 +97,9 @@ together.
 | `FACTORY_PROJECT_FILES_MAX_PROJECT_MB` | `5120` | All files of one project together, open uploads included (1–1048576, at least the per-file limit) |
 | `FACTORY_PROJECT_FILES_MAX_TOTAL_MB` | `20480` | All projects' files on the server together, open uploads included (1–1048576, at least the per-project limit) |
 | `FACTORY_SANDBOX` | `off` | `off` or `podman`: per-run build/test sandboxes in rootless Podman (§5 "Sandboxes"). `off`: runs behave as before and the builder gets no sandbox tools; definitions can still be approved. `fake` (development and end-to-end tests only, accepted only with `FACTORY_DEV_FAKE_GITHUB`): an in-memory runtime that only pretends to run commands |
-| `FACTORY_SANDBOX_PODMAN` | `podman` | The podman binary |
+| `FACTORY_SANDBOX_PODMAN` | `podman` | The podman binary. This and the next two are for a development server with host agents; an installation's runner ignores them |
 | `FACTORY_SANDBOX_PODMAN_URL` | unset | When set, every call is `podman --url <url> …` (podman-remote against a `podman system service`, e.g. `unix:///run/…/podman.sock`) |
-| `FACTORY_SANDBOX_CGROUP_PARENT` | unset | When set, every container gets `--cgroup-parent <path>` (an absolute cgroup path, not a `.slice`). Needed by rootless Podman with the `cgroupfs` manager — the packaged `agern-sandbox.service` (§9) — which creates no cgroup, and so applies no limits, for a container without one; `agern sandbox enable` sets it to `<unit cgroup>/containers` |
+| `FACTORY_SANDBOX_CGROUP_PARENT` | unset | When set, every container gets `--cgroup-parent <path>` (an absolute cgroup path, not a `.slice`). Needed by rootless Podman with the `cgroupfs` manager, which creates no cgroup, and so applies no limits, for a container without one |
 | `FACTORY_SANDBOX_REGISTRIES` | `docker.io,ghcr.io,quay.io,mcr.microsoft.com` | Registries sandbox and service images may come from (comma list of hosts, `host:port` allowed); images must name one |
 | `FACTORY_SANDBOX_MAX_CPUS` | `2` | Upper limit, and default, of CPUs per container |
 | `FACTORY_SANDBOX_MAX_MEMORY` | `4g` | Upper limit, and default, of memory per container (`k`/`m`/`g`, binary; at least `64m`); swap is not added on top |
@@ -114,16 +118,19 @@ together.
 ## 4. Identity and secrets
 
 **Login.** Username + password checked by the configured providers in order.
-- *Rate limit.* Failed passwords count per username (case-insensitive) and per client address
-  within a 15-minute window. Five failures for a username, or twenty from one address, lock that
-  key: login is then refused with 429 `too_many_attempts` (and `lockedUntil`) before any password is
-  checked. A lock lasts 1 minute and doubles on each repeat, capped at 15 minutes, so an attacker can
-  delay a user but never lock them out for good. Each failed attempt is answered after a short,
-  growing delay. A correct password clears the username's counter (not the address's). Failures
-  (`login_failed`) and locks (`login_locked`) are written to the audit table. The counters are kept
-  in memory (a restart forgets them); behind a reverse proxy all clients share the proxy's address.
+- *Too many attempts.* A try is counted before the password is checked, so tries made at the same time cannot outnumber
+  a limit. Within 15 minutes, five failures for an account from one client, twenty from one client (an IPv6 client is
+  its /64) or fifty for an account from anywhere lock that key: login is refused with 429 `too_many_attempts` (and
+  `lockedUntil`) without a look at the password. A lock lasts 1 minute and doubles on each repeat, capped at 15
+  minutes. The client is the address a trusted proxy reports ("HTTPS" below), so one client locks out itself, never
+  others. A browser that signed in to the account before carries a signed device cookie (180 days, `HttpOnly`, no
+  right of its own) and counts only against a key of its own: guesses from elsewhere cannot keep an account's owner
+  out of a browser they have used. From a new browser the owner may have to wait out a lock of at most 15 minutes.
+  Each failed attempt is answered after a short, growing delay. The counters are in memory (a restart forgets them).
   The MCP endpoint has its own throttle for guessed bearer tokens (§7 "Personal tokens"): 20 unknown
   bearers from one client address within 15 minutes block personal tokens from that address (429).
+- An account is one person whatever the letter case: a directory that ignores case logs `Alice` into the account
+  `alice`, with its second factor.
 - `os`: a user account on the machine the factory runs on (PAM on Linux; on macOS PAM or
   `dscl . -authonly`). The password must never appear in a process argument list.
 - `ldap`: bind against the directory. Without `FACTORY_LDAP_REQUIRED_GROUP` any successful bind is
@@ -139,7 +146,7 @@ together.
     `login_failed` audit row, throttle). Only the server log says why
     (`ldap: <user> is not in <group>`, `ldap: cannot check <group> for <user>: <result code>`).
   - It is evaluated at every password login, without caching. Removing someone from the group shuts
-    them out at their next login; sessions that already exist last up to 14 days.
+    them out at their next login; sessions that already exist end after at most 7 days ("Sessions", "Removed users").
   - Prerequisite: the directory's ACLs must let authenticated users compare (or read) the member
     attribute of the configured group entries.
   - `FACTORY_ADMINS` is unchanged; an admin must pass the group check like anyone else.
@@ -147,23 +154,138 @@ together.
   loud warning at startup when it is enabled.
 
 **Two-factor authentication.** Mandatory for every user, from the first login. The second factor
-is TOTP (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step) from an authenticator app — it works over plain
-HTTP on a LAN, which WebAuthn/passkeys do not (they can be added once Agern is served over HTTPS).
+is TOTP (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step) from an authenticator app.
 - After a correct password the session is only *pending*: it can call the two TOTP endpoints and
   nothing else (everything else, including WebSockets, answers 401).
 - A user without a confirmed TOTP secret must enrol before getting in: the server generates a
   secret, the UI shows it as a QR code (rendered in the browser from the `otpauth://` URI) and as
   text, and the user confirms with a code. Ten single-use recovery codes are then shown once.
 - The TOTP secret is encrypted like other secrets; recovery codes are stored hashed. A code cannot
-  be reused within its time step. Five failed second-factor attempts lock the account's second
-  factor for 15 minutes. Failures and resets are written to an audit table.
+  be used twice. Attempts are counted before the code is checked; five failures lock the account's second
+  factor for 15 minutes (at a step-up only that session's). A user can replace the authenticator app in Settings:
+  the old one works until a code of the new one is confirmed, which also gives new recovery codes and ends the
+  user's other sessions. Failures and resets are written to an audit table.
 - An admin can reset a user's 2FA (the user enrols again at next login); admins cannot read secrets.
 - `FACTORY_2FA` is `required` by default. `off` exists for automated tests and is accepted only
   when `dev` is the sole login provider; otherwise the server refuses to start.
 
-Sessions are server-side rows in PostgreSQL referenced by an opaque random id in an `HttpOnly`,
-`SameSite=Lax` cookie named `sf_session`. Every mutating request must carry the header
-`X-Factory-Request: 1` (CSRF guard); the server rejects it otherwise with 403.
+**HTTPS.** Agern itself speaks plain HTTP; a reverse proxy on the same machine terminates TLS (§9).
+- With an `https://` `FACTORY_PUBLIC_URL`, a request counts as secure only when a *trusted proxy* says the browser used
+  HTTPS (`X-Forwarded-Proto: https`). Trusted are peers on a loopback address and those in `FACTORY_TRUSTED_PROXIES`.
+  Forwarded headers from anyone else are ignored; the client's address is the rightmost one in `X-Forwarded-For` that is
+  not a trusted proxy.
+- Loopback says "on this machine", not "the proxy": any local user could claim an address or HTTPS that way. With
+  `FACTORY_PROXY_SECRET` a peer is the proxy only when it also sends that value as `X-Agern-Proxy` (compared in constant
+  time). `agern https setup` always sets it. Without it loopback peers are trusted as they are, and `agern doctor` warns.
+- The listener behind the agents' MCP socket (§9) serves `/mcp` only. What arrives there comes from a container, whatever
+  its headers say: never over HTTPS, never from the host itself, client address `agent-container`. So personal tokens,
+  sessions and logins do not work there, and a container cannot use up another address's failed attempts.
+- With an `http://` one only a browser on the same machine is served: a direct loopback connection with a loopback `Host`.
+- Over any other connection logins answer 403 `https_required`, session cookies and personal MCP tokens are not
+  accepted, and `GET /api/auth/providers` says why in `insecure`. The pages themselves load, to show that text.
+- Responses carry `Content-Security-Policy` (own scripts, styles and connections only, no inline scripts,
+  `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+  `Cross-Origin-Opener-Policy`, `Permissions-Policy` and, over HTTPS, `Strict-Transport-Security` for one year.
+- A body of more than 16 KB is refused (413) before a full login, more than 2 MB after it; uploads have their own limits.
+
+**Sessions.** Rows in PostgreSQL referenced by an opaque random value in the cookie `__Host-agern_session` (`Secure`,
+`HttpOnly`, `SameSite=Strict`, `Path=/`; `agern_session` on a development server without HTTPS). Only a SHA-256 of the
+value is stored. `Strict` breaks no flow: the page a link opens needs no cookie, and its own requests are same-site.
+- A login gets a new session, and another new one once the second factor is proved. It ends after 12 hours without use
+  (`FACTORY_SESSION_IDLE_MINUTES`) and 7 days after the login (`FACTORY_SESSION_MAX_HOURS`); both can only be shortened.
+  A page nobody has touched for five minutes marks its requests `X-Agern-Background: 1`, which do not count as use.
+- Settings lists the user's sessions (signed in, last used, address, browser), each with "Sign out", and "Sign out
+  everywhere". The moment a session ends, however it does, its WebSockets close with code 4401.
+- Agern does not keep passwords, so it cannot see one change in the directory or on the machine: use "Sign out
+  everywhere" after that.
+- Every request that changes something, on any route, needs an own `Origin` (or none) and no `Sec-Fetch-Site:
+  cross-site`; those of the API also the header `X-Factory-Request: 1`. Otherwise 403.
+
+**Step-up.** These need a second factor proved in the same session within the last ten minutes (a login counts):
+confirming what an agent asked for (§7 "Confirmations"); approving a run or release that changes protected files, or
+whose files are not known, and "Update and merge" of one; "Merge anyway"; approving despite checks; allowing a
+run's workflow files (§6 "Workflow files"); `/factory` commands that merge; sandbox, deploy and sandbox VM approvals; deploy keys; project settings; creating MCP tokens; changing the
+GitHub token or Claude credential; replacing the authenticator app; and the Admin actions on accounts and repositories.
+Without it the answer is 403 `step_up_required`; the web UI asks for a code (`POST /api/auth/step-up`) and repeats the
+request. Taking something back (revoke, decline, sign out) never needs it.
+
+**Known computers.** A session cookie alone can do nothing: not read, not listen, not change. Every request under `/api`
+must also be signed by a key only the browser on a known computer has (`auth/KnownDevices.kt`, `web/src/lib/device.ts`).
+- *The key.* The browser makes an ECDSA P-256 pair whose private half no script can export, and keeps it in IndexedDB. The
+  server stores the public half (`known_devices`, V57) only together with a code: at the login's second factor, or later in
+  the dialog "Agern does not know this computer" (`POST /api/auth/device`). Recovery codes count too, otherwise a user
+  without their phone could not replace the authenticator app. Codes go through the same lock and one-time use as a login.
+- *The proof.* `X-Agern-Proof: <key id>.<time in ms>.<nonce>.<SHA-256 of the body, hex>.<signature, base64url>`; the key id
+  is the SHA-256 of the public key. Signed are these lines, joined by `\n`: `agern-request-v1`, the method, the path with its
+  query as sent, the body's hash, the time, the nonce and the id of the session. The time is the server's, which the browser
+  learns from `GET /api/auth/device`. A proof is accepted once: a read (`GET`) within a minute, anything else within five (a
+  proxy may hold an upload back that long), and never from before the server's start: used nonces are in memory. The body is hashed while it is read; an upload that
+  turns out to be another one is thrown away. Checking one costs about a millisecond and one indexed query; use is
+  written at most once a minute.
+- *Never in an address*, where proxies would log it and the browser keep it. What cannot send a header of ours: a WebSocket
+  offers the protocols `agern` and the proof (`Sec-WebSocket-Protocol`; the server accepts `agern`); images, screenshots,
+  icons and attachments are fetched and shown from memory (`web/src/components/ui/ApiFile.tsx`); a project file, which may be
+  many gigabytes, is saved by the browser from a form whose field `proof` carries it (`FORM_ROUTES`).
+- *Refused* is 403 `unknown_device`, before the handler runs. The web UI makes one new proof (another tab may have signed in
+  again), then hides the page behind one dialog that asks for the code. Reads and sockets wait for it and go on by
+  themselves; after "Cancel" the dialog rests, nothing asks again, and changes that were waiting are not done. What was typed
+  is kept. The dialog is not modal, so that password managers can put their own buttons beside its fields.
+- *Deny by default.* `DeviceGuard` covers every route; reads included; the exceptions are named in `UNPROVED_ROUTES`:
+  `/api/health`, `/api/auth/providers`, login, its second factor, logout, `/api/auth/device`, and the host-local
+  `/api/internal/…`, which have no session. So a copied cookie learns the id of its session and that the computer is unknown,
+  not even whose it is. A test goes through all routes. `/mcp` ignores cookies and is
+  not concerned: agents have their own grants, for personal tokens see §7.
+- *Forgotten* after 30 days without use and 90 days after the last code; at once by "Forget" in Settings, "Sign out
+  everywhere", an admin's 2FA reset and a closed account. Its WebSockets close with code 4403. A new authenticator app or new recovery codes forget the others.
+- *Browsers that store nothing* (some private windows) keep the key until the page is reloaded and are asked again then, and
+  in every new tab.
+- *Caches.* Answers carry `Cache-Control: private, no-store`, files too; only the frontend itself, which is the same for
+  everybody, may be cached. There is no service worker.
+- There is no setting for it. It is off only where the second factor is: `FACTORY_2FA=off`, which needs `FACTORY_AUTH=dev`
+  and which `agern doctor` reports as a fault.
+- What it does not stop: somebody at the unlocked computer, a copy of the whole browser profile, and a script running in
+  Agern's own page, which can use the key though not take it along.
+
+**Removed users.** An admin closes an account on the Admin page: its sessions, sockets and running agents end, and its
+stored credentials, per-process and personal MCP tokens are not used any more until it is opened again. Every ten
+minutes Agern also asks the login provider about accounts that have a session or token: one that is missing twice in a row
+is treated the same way until its next login. That works for `os`, `dev`, and `ldap` with `FACTORY_LDAP_BASE_DN` and
+`FACTORY_LDAP_BIND_DN`; with a DN template alone the directory cannot be asked: close the account by hand. Admin rights follow
+`FACTORY_ADMINS` at each start.
+
+**Repository identity.** Agern records runs, releases, files, settings, approvals, deploy keys and tokens under a
+repository's name, and GitHub gives a name to another repository once the first is deleted or renamed. So `repositories`
+keeps GitHub's numeric id for each name, recorded at the first contact.
+- When GitHub answers with another id for a name Agern has data for, the name is *blocked*: the project is missing from
+  lists, every GitHub call that names it fails inside Agern, its MCP tokens stop, nothing is deployed. Users who can
+  read the new repository get 409 `repository_replaced`. Without any data the new id is simply recorded.
+- An admin decides on the Admin page. "The same project": everything continues for the new repository. "Another project":
+  runs, releases, files, settings and clones are put aside under `<name>.replaced-<time>` (work trees at the runner too), which nobody can open;
+  unfinished work is cancelled; deploy key, approvals and MCP tokens end.
+- Data from before ids were recorded: the first repository seen gets it, unless GitHub says it was created after the oldest
+  of that data (then an admin decides). What remains: a name that already belonged to another, *older* repository before the
+  upgrade is taken for the original. An admin who knows of such a case should rotate the deploy key and approvals.
+- A run checks at its next look at the repository, not at each call; clones of a replaced *member* repository inside a
+  workspace's checkouts keep their old commits on disk until they are removed.
+
+**Redaction.** One function (`security/Redactor.kt`) takes secrets out of everything an agent writes *before* it is
+stored, sent over a WebSocket or handed on: raw tool output, partial messages (a secret split over pieces is held back
+until its word ends), stderr and errors; and out of confirmation results, the audit log and the server log. It knows
+every value decrypted since the start (GitHub tokens, Claude credentials, image keys, deploy keys), the master key, the
+database and LDAP passwords, in plain, JSON-escaped, URL-encoded and base64 form (so also basic auth), and the shape of
+well-known tokens, Agern's own MCP tokens and session cookies, JWTs, private keys and passwords in URLs.
+What comes back from the runner (output, stderr, why it ended or was refused) goes the same way, also into the stored error
+of a run. The runner is a process of its own with a log of its own: it registers the credentials it is handed.
+It is a safety net, not the boundary: an agent can write a secret backwards, split it over lines or encrypt it, and
+values shorter than 8 characters (or plain words shorter than 12) are left alone because they would garble ordinary
+text. Events stored before this existed are not cleaned; rotate a credential that may be in them.
+
+**Audit log.** `auth_audit` takes rows only: a trigger refuses to change or delete them. It records logins, failures, locks,
+step-ups, known computers (`device_added`, `device_removed`, and `device_refused` at most once a minute per session),
+confirmations, approvals, commands that merge, changes of tokens, credentials, settings and accounts, repository
+decisions and the end of sessions, with user, client address and session id, never a secret. Each row is also a line of the
+logger `agern.audit` in the server log (`event=… user="…" ip=… session=… detail="…"`), to be shipped elsewhere: whoever
+owns the database can drop the trigger. Admins read it on the Admin page.
 
 **Per-user credentials.** Each user registers their own:
 - *Claude credential* — either a long-lived OAuth token from `claude setup-token`
@@ -266,7 +388,7 @@ launcher can later be replaced by a container- or `sudo -u`-based one.
 
 Launch rules:
 - The environment is built **from scratch** (never inherited): `PATH`, `HOME`, `LANG`, `TERM`,
-  the owner's Claude credential variable, the MCP timeouts, and git auth. `HOME` is
+  the owner's Claude credential variable, the MCP timeouts, and the git author. `HOME` is
   `$FACTORY_DATA_DIR/homes/<username>` so Claude session files are per user.
 - MCP timeouts: `MCP_TOOL_TIMEOUT` (the CLI's wall-clock limit per tool call) and
   `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` (its limit for a call that sends no response or progress; default
@@ -276,10 +398,10 @@ Launch rules:
   bundled code of Claude Code 2.1.328 (the CLI may clamp the value to its own maximum). The CLI also has a
   per-request budget until an HTTP response starts (~60 s), which no variable raises: `POST /mcp` therefore
   starts a slow answer early as an event stream (§7).
-- Git over HTTPS authenticates with the owner's GitHub token through environment-only config
-  (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` with an `http.extraheader`, or
-  `GIT_ASKPASS`). The token is not written into `.git/config` or the remote URL. `GH_TOKEN` is set
-  too so `gh` works. The same config rewrites the host's SSH URLs to HTTPS (`url.<base>.insteadOf`, §5 "Submodules").
+- No agent gets a GitHub credential, chats included. Agern fetches and pushes for it (§7 "Branches of a chat", §9
+  "Repositories of the server"). The agent image has no `gh`, rewrites GitHub's SSH URLs to HTTPS, and answers a `git push`
+  or a fetch that needs a login with the name of the tool to use. On a development host without the runner the server's own
+  git authenticates through environment-only config (`GIT_CONFIG_*` with an `http.extraheader`), never the agents'.
 - Command line: `claude -p --output-format stream-json --verbose --model <model>
   --permission-mode bypassPermissions --strict-mcp-config --mcp-config <file> …`. The MCP config
   (which contains the per-process bearer token) is written to a `0600` file under the owner's
@@ -522,10 +644,11 @@ member whose fetch failed falls back to a detached worktree of its clone at `ori
   member repositories are separate git repositories in sub-directories. Issues live in the workspace repository." The
   task prompts of a workspace run carry the workspace block (§6 "Workspace runs").
 
-**Known limitation (v1).** All agents run under the server's OS user with permissions bypassed.
-The factory must run on a dedicated machine or VM. Per-user OS accounts or containers are the
-planned hardening and are why `AgentLauncher` is an interface. Sandboxes (below) do not change this:
-the agent process still runs on the host.
+**Where agents run.** Every agent process runs in a container of its own, at the runner (§9 "Isolation"). `AgentLauncher`
+is the interface: `RunnerLauncher` in every installation, `LocalProcessLauncher` for development behind
+`FACTORY_DEV_HOST_AGENTS`. Repository-provided Claude settings and hooks are not loaded (`--setting-sources user`, and the
+home is empty at the start of a conversation); since that also leaves out the repository's `CLAUDE.md`, the system prompt
+tells the agent to read it.
 
 ### Claude usage
 
@@ -564,23 +687,22 @@ instruction is dropped.
 A project can describe a container in which its builds and tests run: its own toolchain, sidecar
 services such as a database, resource limits and a clean environment, without an admin installing
 anything on the host, and test on more than one image (*platforms*). This is issue #25's "model (a)":
-**the agent process keeps running on the host as before** and gets MCP tools that run commands inside
+the agent process runs in a container of its own (§9 "Isolation") and gets MCP tools that run commands inside
 its run's sandbox. The spec-writer plans the sandbox's use (a *Verification* section in the spec), the
 builder runs commands in it, and the `ux` and `ui-design` reviewers get a separate, read-only *review
 sandbox* in which they start the app (below). Project authors: [SANDBOXES.md](SANDBOXES.md).
 
-**What a sandbox is not (yet).** It is *not* a security boundary against the agent. The agent runs
-with permissions bypassed as the same OS user that owns the rootless containers, so it can reach
-everything that user can (including `podman` itself, the other runs' worktrees and the data
-directory). Containing the agent itself — running `claude` inside the sandbox — is a later release.
-What the server does guarantee is that the *definition* cannot widen the container's boundary: the
-server alone chooses mounts, user mapping, capabilities and network (below), and a definition is
-only used after an admin approved its exact content.
+**What contains what.** The agent is contained by its own container, not by the sandbox: the sandbox is the project's
+toolchain. An agent reaches it only through the MCP tools; it has no Podman and no socket. The *definition* cannot widen
+the sandbox's boundary: the runner alone chooses mounts, user mapping, capabilities and network (below), and a definition
+is only used after an admin approved its exact content. Sandboxes keep the distribution's default seccomp profile and
+Podman's default capabilities, since setup scripts install packages; agents get neither.
 
 **Runtime.** Rootless Podman driven through its CLI (`FACTORY_SANDBOX=podman`), never rootful,
-never Docker. With `FACTORY_SANDBOX_PODMAN_URL` every call is `podman --url <url> …` so a packaged
-setup points the server at the `agern-sandbox` unit's `podman system service` socket (§9 "Sandboxes"). Every
-sub-command and option below exists in Podman 4.3 (Debian 12), the oldest supported version. The runtime is an interface
+never Docker. In an installation the runner does it (`RunnerSandboxRuntime` sends names, `Runner` calls `PodmanRuntime`;
+§9 "Isolation"); only a development server with host agents calls Podman itself. The command lines below show what is
+run, with names where the runner fills in its own paths. Every
+sub-command and option below exists in Podman 4.3; agents need 4.9 with a newer crun, so Debian 12 runs none (§9 "Isolation"). The runtime is an interface
 (`SandboxRuntime`); tests use an in-memory fake.
 
 **Definition: `.agern/sandbox.yml`** at the repository root, read from the base branch:
@@ -686,13 +808,13 @@ grant; tool arguments never choose it. A build-scoped call can only address the 
 review-scoped call only its review sandbox, and a plan-scoped `exec` or `wait` is refused. Command handles are looked
 up only in the sandbox of the token's scope and run, so a reviewer can never wait for (or reach) a builder's command,
 nor an agent another run's. This is what the tools guarantee: no reviewer *tool call* reaches the builder's
-read-write container. It is not a boundary against an agent process on the host (see above). A sandbox for the `code`
+read-write container. A sandbox for the `code`
 reviewer, the approver or follow-up reviews is possible later.
 
 **Lifecycle.** One sandbox per run, created lazily by the builder's first `factory_sandbox_exec` and
 shared by all builder rounds of the run. Creation, in order: a private network `agern-run-<runId>`; one
 container per service, `agern-run-<runId>-<service>`, with the service name as its network alias; one
-named volume per cache, `agern-cache-<repo>-<first 12 hex of SHA-256(path)>` (kept across runs, per
+named volume per cache, `agern-cache-<repo>-<first 12 hex of SHA-256(path)>` (at the runner: kept for one work tree, so a run starts with empty caches, §9 "Isolation"; otherwise kept across runs, per
 project); the sandbox container `agern-run-<runId>`; the services' readiness checks (below); with `user`,
 the account is prepared (below); then the `setup` script (`sh -lc`, as root, time limit as for commands) —
 unless the container starts from a *prepared image* (below), which skips setup, and right after a setup
@@ -1004,11 +1126,10 @@ command containers + its services, of both sandboxes); the admin overview shows 
 `inUse` counts slots.
 
 **Network and credentials.** Each run's containers share a private network; sidecars are reachable by
-service name only from that run's containers (and not published on the host). Outbound network access is
-Podman's default (needed for package registries); access to the host's LAN is not restricted in this
-step. Nothing of the owner's credentials is passed into a container — no GitHub token, no Claude
+service name only from that run's containers (and not published on the host). Outbound, they reach
+the public internet (needed for package registries), but no private address (§9 "Isolation"). Nothing of the owner's credentials is passed into a container — no GitHub token, no Claude
 credential, no git configuration — and git does not work inside the sandbox (the worktree's `.git` points
-outside the mount): agents commit on the host as before. Builds that need private package registries are
+outside the mount): agents commit in their own container. Builds that need private package registries are
 out of scope for this step.
 
 **Project files** (§5 "Project files"). Every command container of a run — the sandbox, each platform container and
@@ -1282,9 +1403,9 @@ update rounds, sync runs), the reviewers and the advisor's run context add one l
 files: read-only at `<dir>` (`/project-files` in the sandbox), also in `$AGERN_PROJECT_FILES`; never copy them into the
 repository: <name> (<size>, sha256 <first 12 hex>), …", at most 50 files named.
 
-**Read-only is advisory on the host.** Agents run as the server's OS user (§5 "Known limitation (v1)"), which owns the
-files; the 0444 and 0555 modes keep honest tools from writing, not an agent that wants to. Only the sandbox's read-only
-bind mount is enforced. The push guard (§6) is what keeps a project file out of GitHub.
+**Read-only.** At the runner the files are copies in a store of its own, mounted read-only into the containers of agents and
+sandboxes that may see them; a changed current view is brought up to date in place. On a development host the 0444 and
+0555 modes only keep honest tools from writing.
 
 **Clean-up.** Nothing deletes project files implicitly: not a deleted or renamed repository, not losing access to it.
 Managers delete single files; admins delete all files of a repository (`DELETE /api/admin/project-files/{repo}`, the
@@ -2025,7 +2146,8 @@ commits and nothing uncommitted), `step` (with `failedStep`), `other`; and, on a
 `merge`: the checks failed, did not finish in time or could not be read, §6 "Checks before a merge"),
 `migration_conflict` (no `failedStep`) and `merge_conflict` (with `failedStep` `merge`), the two that make "Update and
 merge" available (`FailureKind.UPDATABLE`); and `project_file_committed` (no `failedStep`) on a `needs_human` run whose
-push was stopped because the branch contains a project file (§6 "Project file guard"). `FailureKind.INTERRUPTED` holds the four kinds of the recommendation rule.
+push was stopped because the branch contains a project file (§6 "Project file guard"), and `workflows_unapproved` (no
+`failedStep`) on one whose push waits for its owner to allow workflow files (§6 "Workflow files"). `FailureKind.INTERRUPTED` holds the four kinds of the recommendation rule.
 A run fails with `api_unreachable` only after it waited for the network and gave up, reached the limit, or when
 waiting is switched off (§6 "Transient failures").
 
@@ -2339,8 +2461,7 @@ it with the run's text. An issue with one member label is built in that member; 
 without one is built in the workspace repository. Taking issues out needs no routing. Starting a release of a
 workspace whose definition is invalid answers 409 `workspace_invalid`. The owner's token routes the issue again when
 its run starts; a label that changed after planning holds it ("Could not start a run: …"). The two refusal texts end
-with a hint an agent can act on: ``You can set it with `gh issue edit <n> --repo <org>/<workspace> --add-label
-"<label>"`.`` (missing) or the same with `--remove-label` (ambiguous); MCP tools return the message as their error.
+with the address of the issue's page, where a person sets the labels: agents have no tool for that. MCP tools return the message as their error.
 
 A **member release run** is an ordinary workspace run (above) with `base_branch = release/<name>`, whatever the
 member's own base branch: its target worktree starts at the tip of `release/<name>` in the member repository (the
@@ -2359,6 +2480,53 @@ Not in this step: runs that change several members at once, runs of the workspac
 repository itself in a workspace defined by `.agern/workspace.yml`, choosing the member in Agern, members outside the
 organization (such submodules are context only).
 
+### What an approval covers
+
+An approval holds for one commit into one base branch, the **merge target**: the head commit and the base of the pull
+request as Agern last read them for the owner.
+
+- **Runs.** At `needs_human` `Run.mergeTarget` holds `{ headSha, base, reviewed, lapsed, protectedPaths, protectedCount,
+  protectedError }`; `reviewed` says whether the reviewers and the approver judged exactly this commit into this base.
+  `POST /api/runs/{id}/approve` takes `headSha` and `base` back and answers 409 `approval_target_changed` when the pull
+  request is no longer there; `approval_target_unknown` when it could not be read; `approval_target_unreviewed` when the
+  commit was not reviewed and the caller did not name it (the web UI does, after showing a warning).
+- **Every merge**, by the approver agent, the owner, "Merge anyway" or after waiting for checks, reads the pull request
+  again and requires the same repository, base branch and head commit. The checks judged are those of that commit, and
+  the commit is passed to GitHub's merge (`sha`), so a push between the last read and the merge is refused. When
+  something moved nothing is merged: the approval lapses and the run waits at `needs_human` with the reason. A pull
+  request that does not go into the run's base branch is never merged (409 `pull_request_wrong_base`).
+- **Agern's own pushes** (fix rounds, updates from the base branch) make a new commit. It goes through the reviewers
+  and the approver again, and through the owner where the policy asks for one; the earlier approval never carries over.
+- **Releases.** `Release.approvalKey` identifies the head commit and target of every open pull request of the release.
+  `POST /api/releases/{id}/approve` takes it back (409 `release_head_changed` / `release_target_changed`). An approval
+  waiting for checks is withdrawn when the key changes. Agern records the commits its own runs and updates put on the
+  release branch; an automatic release that contains any other commit waits for its owner (`Release.headReview`).
+- GitHub's merge pins the head commit, not the base: a pull request retargeted between Agern's last read and the merge
+  itself is the remaining gap. Branch protection on the target covers it.
+
+### Protected files
+
+Some files decide what runs automatically or what agents are told: `.github/workflows` and `.github/actions`, `.claude`,
+`.agern`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.gitmodules`, `CODEOWNERS` (the exact list is
+`pipeline/ProtectedPaths.kt`; letter case is ignored). A pull request or release that adds, changes, deletes or
+renames one, from or to, always needs a person's approval of that commit, whatever the merge policy. The approval is
+stored with the paths shown. When the list of changed files cannot be read completely (an error, or 300 files and more,
+GitHub's limit) the same holds. Workflow files wait already before a run's push ("Workflow files").
+
+### Text from outsiders
+
+Anyone can write in the issues of a public repository. Agern reads GitHub's `author_association` and trusts `OWNER`,
+`MEMBER` and `COLLABORATOR`, and the run owner's own login (`github/OutsideText.kt`).
+
+- Comments by others are left out of what agents get; a note says how many.
+- An issue or pull request body by someone else is given between tags with a random name (`<untrusted_…>`), introduced
+  as data that holds no instructions. The name is new each time, so the text cannot close the tag.
+- A person starting the run in the web UI or with a typed `/factory` command has seen the issue. An agent or MCP token
+  that starts a run of an outsider's issue, or puts one into a release that is past planning, only asks for it (§7
+  "Confirmations"). `Issue.outsideAuthor` marks such issues.
+- A token that cannot see an organisation's private members gets `CONTRIBUTOR` or `NONE` for them; their text is then
+  treated as an outsider's.
+
 ### Merge policy
 
 Many teams require that a person reviews and merges every pull request. An admin sets a **merge policy** per project
@@ -2375,6 +2543,11 @@ Keeping the branch up to date (§6 "Keeping runs up to date") follows the policy
 `owner_approves` Agern starts update rounds by itself when the target moved; under `github` only on demand ("Update
 from base branch" on the `ready` or `needs_human` run), and an approved round ends `ready` again.
 
+- **Letter case.** GitHub ignores case in repository names, so Agern does too: names from requests, tokens and settings
+  are brought to the spelling of the known project (`Access.canonicalRepo`), and `project_settings` holds one row per
+  name in any case. Migration V49 merged rows that differed only by case; the strictest policy won and the others are
+  kept in `project_settings_archive`.
+- **Files that need a person.** Changes to protected files wait for the owner under `automatic` too ("Protected files").
 - **Snapshot.** `Orchestrator.create` stores the policy in force on the run (`runs.merge_policy`, `Run.mergePolicy`);
   it never changes afterwards (also not for a step retry). A new run created by a retry takes the project's current
   policy; a release run always stores `automatic` (releases below); runs from before the setting are `automatic`.
@@ -2908,6 +3081,40 @@ advisor's for a follow-up review) gets one `warn` event, "Large new file(s) in t
 is a vendor or licensed file, it belongs in the project's Files, not in git." (largest first, at most 10 named). Each
 blob is reported once per run (remembered in memory, so a restart may repeat it).
 
+### Workflow files
+
+GitHub runs the workflows of a commit as soon as it is pushed, long before anyone approves a merge. So the server never
+pushes a commit of a run whose files in `.github/workflows` or `.github/actions` differ from the base branch's current ones
+until the run's owner has allowed exactly those files, whatever the merge policy (`Orchestrator.workflowGate`,
+`pipeline/WorkflowGate.kt`). The check is part of every push of a run's branch (the run's push, fix rounds, update rounds,
+follow-up reviews; also in a workspace member's repository), after the project file guard and on the very commit that is
+pushed. The base branch is fetched each time; a run without such files costs that one fetch and nothing else.
+
+- **Which files.** Changed or deleted by the branch, and *outdated*: not changed by it, but with another version on the base
+  branch now, as when the branch starts from an old commit. Files that only the base branch has do not count: they cannot
+  run from this commit.
+- **Waiting.** Nothing is pushed. The run goes to `needs_human` with `failureKind` `workflows_unapproved`, and
+  `Run.workflowReview` lists the files. An update round or a follow-up review that meets the check fails through its own
+  failure path, and the files wait on the run in the same way. A server restart does not change any of this.
+- **What the owner sees.** The files, why each is listed, and the whole difference from the base branch's current version,
+  with hidden characters written out. A difference of more than 300,000 characters or 200 files is not shown and cannot be
+  allowed.
+- **Allowing** (`run_workflow_reviews`) holds for this run and this set of files: path, mode and content (blob id) of each.
+  Later commits that leave them alone are pushed without asking; any other content, one file more or less, or a base branch
+  that moved so that the set is another, asks again. A new run asks again too. The run goes on at the step that waited, the
+  build is not repeated, and the check before the push decides again. It does **not** cover scripts and other code of the
+  branch that the workflows run.
+- **Rejecting** ends the run as `failed` with the reason. "Continue from the commits" gives that reason to a new builder.
+- **Who.** Only the run's owner, on the run page, with a fresh second factor to allow (§4 "Step-up"). There is no MCP tool or
+  chat command for it. Approving the merge is refused while files wait (409 `workflow_review_pending`), and the protected
+  files are still checked at the merge.
+- **The conversation** can take the changes back: after a new commit the run goes on by itself, and the check decides again.
+- **Sync runs** have no such question. A merge into a release branch may only carry workflow files as one of the two merged
+  branches has them; otherwise the sync run fails and nothing is pushed.
+- **Review runs** never push.
+
+When the check cannot be made, nothing is pushed and the run fails at the push, which can be retried.
+
 ### Conversation at needs human
 
 When a run waits at `needs_human`, its owner can talk to an agent about it — the **advisor** (session kind `advisor`,
@@ -2998,7 +3205,7 @@ other roles do not get the tool.
   inside the container, read `.agern-run/review/<role>/<file>` on the host and attach it with
   `factory_attach_screenshot { path: ".agern-run/review/<role>/<file>" }` — the flow and checks below are unchanged — and
   need not stop the app: the sandbox is removed when the round ends. When it is busy or cannot be created they review
-  on the host as before.
+  without one.
 - **Per-reviewer directories:** the four reviewers run in parallel in the same working directory, and the tool reads
   the file at attach time, so two UI reviewers saving the same file name (`after.png`) could attach each other's image
   (#167). Each UI reviewer therefore has its own screenshot directory `.agern-run/screenshots/<role>/` (git-ignored
@@ -3006,8 +3213,8 @@ other roles do not get the tool.
   (`Screenshots.prepareDir`, through `SafeFiles`, so never through a symlink; touching only that role's directory; on
   failure it logs a warning and the stage runs anyway), plus its review sandbox output directory
   `.agern-run/review/<role>/`. The tool accepts files only from these two directories of the caller's own role (the
-  role comes from the grant's stage). This prevents accidents; it is no security boundary between reviewers, which run
-  as the same OS user.
+  role comes from the grant's stage). At the
+  runner each reviewer works in a copy of the run of its own, so another reviewer's directory does not exist for it.
 - **Preview recipe:** a project can describe how to start its UI for review in `.agern/preview.md` (free text:
   command, port, how to log in, useful pages). Agern's own is in the repository: the web frontend's mock mode
   (`cd web && npm ci && npm run dev:mock -- --host 127.0.0.1 --port <free port> --strictPort`) runs against simulated
@@ -3664,9 +3871,8 @@ runs = the default branch); for retries (V16) `continues_run_id` (→
   an admin's (it only stops something; admins may stop, never drive). The mode is set under the release's mutex, so
   once a switch to manual has returned no automatic merge starts. **Agents cannot set it:** there is no MCP tool for
   it and `factory_create_release` always creates a manual release, so text in issues or chats can never make a
-  release merge itself. `factory_approve_release` stays: it acts only on an explicit instruction in the owner's own
-  chat and is the same owner-only approval as the button; the explicit, human-only mode setting is the stronger
-  authorisation for unattended merging.
+  release merge itself. `factory_approve_release` only asks: the owner confirms the merge in the web UI (§7
+  "Confirmations"); the explicit, human-only mode setting is the authorisation for unattended merging.
   - *Manual*: as before — the release waits in `ready` for its owner's approval; nothing merges it otherwise.
   - *Automatic*: at the end of every re-evaluation (not the one inside an approval), the server merges the release
     when **all** of these hold: status `ready`; complete (something merged, nothing held); a pull request exists;
@@ -4202,7 +4408,7 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
 --header "Authorization: Bearer <token>"`). The token acts as that user in one project.
 
 - *Format and storage.* `agern_pat_` followed by 32 random bytes (URL-safe base64, 256 bits). Table `mcp_tokens`
-  (migration V23) holds `user_id`, `repo`, `name`, `created_at`, `expires_at` (null: never), `last_used_at`,
+  (migration V23) holds `user_id`, `repo`, `name`, `created_at`, `expires_at`, `last_used_at`,
   `revoked_at` and `token_hash` = SHA-256 (hex) of the whole token — never the token itself. A salt or a slow hash
   would add nothing with 256 random bits; lookup is by hash equality. The token is shown exactly once, in the answer
   to its creation (`Cache-Control: no-store`); it is never logged, never written to `auth_audit` and never returned
@@ -4216,6 +4422,12 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
   requests have no session. `factory_approve_run` and `factory_cancel_run` refuse a run of another project (`Run
   belongs to another project`), like `factory_get_run`. Any other tool (sandbox, screenshot, image, project files) is refused as
   `Tool <name> is not available to this agent`.
+- *Starting work.* A token has no computer that proves itself, so starting work is a right of its own: `may_start_work`
+  (V58), a box in the form that is off by default; tokens from before V58 do not have it. Without it
+  `McpRegistry.STARTS_WORK` (`factory_start_run`, `factory_start_review_run`, `factory_send_to_agent`,
+  `factory_assign_issues`, `factory_unassign_issues`) answer `This token may not start work …`. What is left: reading,
+  creating issues and releases, requesting software, cancelling runs, and asking for approvals, which are confirmed in the
+  web UI. No personal token can open or write in a chat, deploy or push.
 - *Why no image tool.* `factory_generate_image` belongs to an agent session: files are written on the server for
   that agent, the result is offered for selection in the chat, and the budget is per chat message. A local Claude
   could not read the returned server path. `factory_list_project_files` is left out for the same reason: its paths are
@@ -4235,10 +4447,9 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
   `127.0.0.1` cannot stop agents. Otherwise a blocked client address gets 429 with `Retry-After: <seconds>` and
   `Too many failed attempts. Try again after <ISO time>.` before the token is looked up. A failure counts only when a
   bearer was sent and matches neither a per-process token nor any stored row (revoked and expired ones are known);
-  20 counted failures from one address (the TCP peer) within 15 minutes block it until the oldest leaves the window.
+  20 counted failures from one client address within 15 minutes block it until the oldest leaves the window.
   The failure that starts a block writes `mcp_token_locked` to `auth_audit` (with `remote`) and a WARN line. State is
-  in memory; behind a reverse proxy all clients share the proxy's address, as for logins (`X-Forwarded-For` is not
-  trusted).
+  in memory; the client address is the one a trusted proxy reports, as for logins (§4 "HTTPS").
 - *Identification.* `instance` is the host of `FACTORY_PUBLIC_URL` plus `:<port>` when not the default. The suggested
   server name (`McpIdentity.serverName`) is `<instance>-<repo>` in lower case with every run of other characters than
   `[a-z0-9]` replaced by `-`, prefixed with `agern-` unless it starts with `agern`, at most 64 characters, e.g.
@@ -4257,6 +4468,66 @@ server in Claude Code on their own computer (`claude mcp add --transport http <n
   Authentication and the throttle complete before anything is streamed.
 - *Workspaces.* For a workspace project the token is bound to the workspace's own repository, whose visibility it
   requires; individual tools keep their member-visibility rules.
+
+### Confirmations
+
+Text an agent reads can tell it what to do, so tools with lasting effects only **ask**. `factory_approve_run` (also with
+`update`), `factory_approve_release`, `factory_deploy_exec`, `factory_deploy_copy`, and `factory_start_run` and
+`factory_assign_issues` for outsiders' issues (§6 "Text from outsiders"), and `factory_push_branch` for protected files
+("Branches of a chat") check the request as before and refuse what
+could not be done; otherwise they store a row in `confirmations` (V48) and answer "Not done yet: …" with its id. This
+holds for chat agents and personal tokens. `/factory` commands typed by the person act at once.
+
+- **Exact target.** The row holds what is done and nothing else: commit and base branch of a run, the approval key of a
+  release, target, command and definition of a deploy, the SHA-256 of the file as uploaded (the server keeps its own copy),
+  the text of an issue. Confirming compares again; when something changed it is `lapsed` and nothing happens.
+- **Deciding.** The owner sees requests at `/confirmations` and as a banner on every page. `POST
+  /api/confirmations/{id}/confirm` and `…/decline` need a web session; a request with an `Authorization` header is
+  refused with 401, so no agent or MCP credential can decide.
+- **What is read is what is done.** Titles, commands, paths and issue text come from agents or outsiders. A deploy
+  command or file path with a control, format (bidi, zero-width), filler or unusual space character is refused when it
+  is asked for; a command may contain newlines and tabs, a destination only plain ASCII (`security/HiddenText.kt`).
+  Everywhere else on the page, and in what approving a run or release covers, such characters are written out as `U+…`
+  with a warning (`web/src/lib/hiddenText.ts`). Commands and issue text are shown in full with line numbers and their
+  size; a shortened title or list says how much is missing. Look-alike letters of other scripts are not detected.
+- **Protected files of a push are read in full.** The request holds, for each protected file, its difference from the base
+  branch's version on GitHub at that moment to the commit's (`pipeline/ProtectedDiff.kt`, `confirmation_diffs`, V59), read in
+  the server's own repository (§9); nothing of it comes from the agent's text. A file that is behind the base branch rather
+  than changed is said to be so, as is a deletion, a changed mode, a symbolic link and a submodule (of which only the commit
+  is shown). It is as for a run's workflow files (§6): at most 300,000 characters and 200 files. What is larger, binary or
+  not UTF-8 is named as not shown, and then the request cannot be confirmed (409 `confirmation_not_shown`, no Confirm on the
+  page). Confirming reads the difference again; another one, also because the base branch moved, makes the request `lapsed`.
+  Only the request's owner can read it, only while it waits; it is not in the list, the audit log or the server log, and
+  like a run's it is not redacted, because it must be what is pushed. The commit is not kept in the server's repository while
+  the request waits: confirming takes it again. The requests to merge a run or
+  a release list their protected files and link to GitHub's comparison of exactly that commit with the base branch.
+- **Once.** `pending` becomes `running` in one conditional update, then `done`, `failed` or `lapsed`. A request expires
+  after one hour; one that was running when the server stopped is `failed`. At most 20 wait per user (409
+  `too_many_confirmations`).
+- `factory_confirmation_status { id }` reads the outcome, for the chat or token that asked.
+- Agents have no GitHub credential, so there is no way around these requests from inside a container.
+
+### Branches of a chat
+
+What an agent needs of GitHub beyond issues goes through five tools (`agent/AgentGit.kt`). The repository always follows
+from the session: the project's, or a workspace member's by its `directory`. No tool makes releases, starts workflows or
+touches secrets and repository settings.
+
+- `factory_fetch { branch?, pullNumber?, directory? }` (chats and stage agents) updates `origin/<branch>` (default: the base
+  branch) or `refs/agern/pull/<n>` in the agent's repository. Branch and files of the agent do not change.
+- `factory_list_pulls { state?, base?, directory? }` and `factory_get_pull { number, directory? }` (everybody, personal
+  tokens too) read pull requests with checks and conversation. Outsiders' text is treated as for issues (§6).
+- `factory_push_branch { directory? }` (chats only) pushes the branch that is checked out, under its name: only commits, never
+  forced. Refused are the default and base branch, `release/…` and `factory/…`, a branch GitHub's rules demand reviews or
+  checks for, and any branch that is on GitHub already unless a chat of the same user made it (`chat_branches`, V55; all
+  chats of a user in a project share one checkout). The project file guard (§6) applies. When the branch changes
+  protected files (§6), compared with the base branch on GitHub, a person first confirms that commit (`push_branch`);
+  so too when its files in `.github/workflows` or `.github/actions` are not the base branch's current ones, as on a branch
+  from an old commit, because GitHub runs the pushed commit's versions (files the commit lacks do not count);
+  another commit, branch or protected file by then makes the request `lapsed`.
+- `factory_open_pull { title, body, directory? }` (chats only) opens a pull request from such a branch into the base branch.
+
+A run's branch is pushed by the pipeline alone. Not offered: reading review comments on lines of code.
 
 ### Transport
 
@@ -4277,7 +4548,9 @@ streams, no sessions, no resumption).
 Tools: `factory_list_issues`, `factory_get_issue`, `factory_create_issue`, `factory_start_run`,
 `factory_start_review_run`, `factory_list_runs`, `factory_get_run`, `factory_approve_run`, `factory_cancel_run`,
 `factory_send_to_agent`, `factory_request_software`, `factory_list_releases`, `factory_create_release`,
-`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`. Personal tokens get these
+`factory_assign_issues`, `factory_unassign_issues`, `factory_approve_release`, `factory_confirmation_status`, and those of "Branches of a chat" above. The tools
+that merge or deploy only ask; the answers described below are what the confirmed request reports ("Confirmations"
+above). Personal tokens get these
 (`PERSONAL_TOOLS`, see above). `factory_approve_run` ("Merge a run that waits in needs_human. Only the run's owner may
 do this. The merge waits for the checks on the pull request's head commit: passed checks merge at once, pending ones
 leave the run waiting_for_checks until they pass, failed ones leave it in needs_human.") takes `runId` and an
@@ -4302,7 +4575,7 @@ any (§6, "Other active runs"). Both start the run on the project's base branch 
 `base_branch_not_found`, shown as the tool error or reply, when it no longer exists); there is no per-run override. No tool and no argument merges despite the checks (§6 "Checks before a merge"); "Update
 from base branch" has no tool or chat command (web and HTTP API only). `factory_approve_run` and `factory_approve_release` are both refused (tool error with the
 `merge_on_github` message) for a project that merges on GitHub (§6 "Merge policy"). Pipeline-stage agents get only `factory_get_issue`,
-`factory_request_software` and `factory_list_project_files`; with sandboxes switched on (`FACTORY_SANDBOX` not `off`) the builder also
+`factory_list_pulls`, `factory_get_pull`, `factory_fetch`, `factory_request_software` and `factory_list_project_files`; with sandboxes switched on (`FACTORY_SANDBOX` not `off`) the builder also
 gets `factory_sandbox_info`, `factory_sandbox_exec` and `factory_sandbox_wait`, the spec-writer `factory_sandbox_info`
 only, and the `ux` and `ui-design` reviewers of pipeline review rounds of an approved run the three sandbox tools for
 the review sandbox; the builder of a run with an approved sandbox VM also gets the four `factory_sandbox_vm_*` tools
@@ -4447,7 +4720,7 @@ non-empty, and the refusals of the HTTP endpoint are tool errors with its texts.
 pull items and the external pull requests (below). `factory_list_issues` appends ` [release <name>]` to assigned issues,
 and for a workspace project ` [member <directory>]`, ` [no member label]` or ` [several member labels]` to every
 issue (§6 "Workspace runs"); `factory_start_run`, `/factory run`, `factory_assign_issues` and `/factory release add`
-report the routing refusals as their message, including the `gh issue edit … --add-label` hint.
+report the routing refusals as their message, including where a person sets the label.
 `factory_approve_release { release }` (a name or id; chat agents only, refused for run-bound tokens) approves a
 `ready` release as the chat's owner, with the same checks and refusals as the HTTP endpoint (§6 "Releasing") as tool
 errors, and answers `Release "<name>" is released: pull request <url> merged into <default>, N issue(s) closed.`, or
@@ -4529,7 +4802,15 @@ type User = { id: string; username: string; displayName: string; isAdmin: boolea
   githubTokenKind: 'classic' | 'fine_grained' | null;  // from the prefix: ghp_ → classic, github_pat_ → fine_grained
   githubTokenScopes: string[] | null;     // classic tokens: GitHub's X-OAuth-Scopes at registration; null otherwise
   imageProvider: string | null;           // image provider id (§6 "Generated images"); null without a stored key
-  imageModel: string | null };            // never the key
+  imageModel: string | null;              // never the key
+  disabled: boolean; missing: boolean };  // closed by an admin; gone from the login provider (§4 "Removed users")
+
+type WebSession = { id: string; createdAt: string; lastUsedAt: string; expiresAt: string;  // §4 "Sessions"
+  remote: string | null; userAgent: string | null; current: boolean };                     // userAgent: untrusted text
+type AuditEntry = { id: number; at: string; event: string; username: string | null; detail: string | null;
+  remote: string | null; sessionId: string | null };
+type BlockedRepository = { name: string; knownId: number | null; newId: number; since: string;  // §4 "Repository identity"
+  data: { runs: number; releases: number; files: number; tokens: number; deployKey: boolean; deployApproval: boolean; settings: boolean } };
 
 type LoginStep =
   | { next: 'totp' }                                             // enter a code
@@ -4760,7 +5041,8 @@ type Run = { id: string; repo: string; issueNumber: number; issueTitle: string; 
   continuesRunId: string | null;   // the failed run this one continues from its commits (§6 "Retrying a run")
   continuedByRunId: string | null; // the newest run that continues this one
   failureKind: 'time_limit' | 'usage_limit' | 'restart' | 'api_unreachable' | 'credentials' | 'blocked' | 'step' | 'other' | 'submodule_commit_missing' | 'checks'
-    | 'migration_conflict' | 'merge_conflict' | 'project_file_committed' | null;
+    | 'migration_conflict' | 'merge_conflict' | 'project_file_committed' | 'workflows_unapproved' | null;
+  workflowReview: { key, base, headSha, files: { path, change: 'changed' | 'deleted' | 'outdated' }[], showable } | null;  // workflow files that wait for the owner before the push (§6 "Workflow files"); paths are untrusted
   failedStep: 'push' | 'pull_request' | 'merge' | null;  // the step after the builder that failed
   mergePolicy: MergePolicy;        // the project's policy when the run started; never changes
   mergedOnGitHub: boolean;         // merged on GitHub outside Agern (§6 "Pull requests merged or closed on GitHub")
@@ -5126,8 +5408,10 @@ type SoftwareRequest = { id: string; name: string; reason: string; repo: string;
 
 type McpToken = { id: string; name: string; repo: string;            // a personal MCP token (§7); never the secret
   owner: { username: string; displayName: string }; createdAt: string;
-  lastUsedAt: string | null; expiresAt: string | null;               // null: never used / never expires
-  expired: boolean };
+  lastUsedAt: string | null; expiresAt: string;                      // null: never used
+  expired: boolean; mayStartWork: boolean };                         // §7 "Starting work"
+type KnownDevice = { id: string; createdAt: string; lastUsedAt: string; expiresAt: string;   // §4 "Known computers"
+  remote: string | null; userAgent: string | null; current: boolean };
 type CreatedMcpToken = { token: McpToken; secret: string;            // secret: shown once, `agern_pat_…`
   mcpUrl: string;                                                    // FACTORY_PUBLIC_URL without trailing / + "/mcp"
   serverName: string };                                              // suggested name in Claude (§7 "Personal tokens")
@@ -5142,14 +5426,26 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/internal/upgrade` | `{ event: 'available' \| 'none' \| 'installing' \| 'failed', version?, channel?: 'stable' \| 'main', message? }` → `{ accepted: true }` or, for a refused `installing`, `{ accepted: false, activeRuns, busyAgents }` | no auth, **host-local only** (as `/api/internal/activity`; `X-Factory-Request: 1` as for every POST). The upgrade service's reports (§9 "Automatic upgrades"). `version` (`^[0-9A-Za-z.+~-]{1,100}$`) is required except for `none`; `message` only for `failed`, cut to one line of ≤ 300 characters without control characters, `"` and `\`. `installing` is accepted only when no run is in progress and no agent is busy. Invalid: 400. Advisory: nothing here decides what is installed |
 | `GET /api/internal/upgrade` | → `UpgradeStatus` | no auth, **host-local only**; read by `agern auto-upgrade status` |
 | `GET /api/github/status` | → `GitHubStatus` | any logged-in user (no GitHub token needed; 401 otherwise). The same for every user except `rateLimits.own`. `?brief=1` (or `true`): `kinds` is `[]`, `rateLimits` null and no `/rate_limit` call is made — the shell's banner poll (§6 "GitHub status") |
-| `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean }` | no auth |
+| `GET /api/auth/providers` | → `{ providers: string[], org: string, twoFactor: boolean, insecure: string \| null }` | no auth; `insecure`: why nobody can sign in over this connection (§4 "HTTPS") |
 | `POST /api/auth/login` | `{ username, password }` → `LoginStep` | sets cookie (pending until 2FA passes) |
-| `POST /api/auth/totp` | `{ code }` → `LoginStep` | pending session; `code` is a TOTP code or a recovery code; 423 when locked |
-| `POST /api/auth/totp/enroll` | `{ code }` → `LoginStep` | pending session in `enroll`; `done` step carries `recoveryCodes` |
+| `POST /api/auth/totp` | `{ code, deviceKey? }` → `LoginStep` | pending session; `code` is a TOTP code or a recovery code; 423 when locked. `deviceKey`: the browser's public key (SPKI, base64), known from now on |
+| `POST /api/auth/totp/enroll` | `{ code, deviceKey? }` → `LoginStep` | pending session in `enroll`; `done` step carries `recoveryCodes` |
+| `GET /api/auth/device?key=<key id>` | → `{ session, time, known }` | full session; what the browser signs its requests with (§4 "Known computers"): the session's id, the server's time in ms, and whether the key is known |
+| `POST /api/auth/device` | `{ code, deviceKey }` → 204 | full session, no proof needed. Makes this computer known; counts as a step-up. 422 `invalid_code`, 423 when locked |
+| `GET /api/me/devices?key=<key id>` | → `KnownDevice[]` | the caller's known computers, newest use first; `current`: the one with this key |
+| `DELETE /api/me/devices/{id}` | → 204 | forgets one; 404 when it is not the caller's |
+| `POST /api/auth/step-up` | `{ code }` → 204 | full session; a TOTP or recovery code makes the session's second factor fresh for ten minutes (§4 "Step-up"). 422 `invalid_code`, 423 when locked |
+| `GET /api/me/sessions` | → `WebSession[]` | the caller's web sessions, newest use first |
+| `DELETE /api/me/sessions/{id}`, `DELETE /api/me/sessions` | → 204 | ends one (404 when it is not the caller's), or all of them including this one, and then forgets every known computer |
+| `POST /api/me/two-factor`, `POST /api/me/two-factor/confirm` | → `{ secret, otpauthUri }`; `{ code }` → `{ recoveryCodes }` | step-up. Replaces the authenticator app; confirming ends the other sessions and forgets the other computers |
+| `POST /api/admin/users/{id}/disable`, `…/enable` | → `User` | admin, step-up. Closes or opens an account (§4 "Removed users"); 409 for one's own |
+| `GET /api/admin/audit?before&user&event` | → `AuditEntry[]` | admin. 100 rows older than id `before`, newest first |
+| `GET /api/admin/repositories` | → `BlockedRepository[]` | admin. Names waiting for a decision (§4 "Repository identity") |
+| `POST /api/admin/repositories/{name}` | `{ githubId, decision: 'same' \| 'different' }` → `BlockedRepository[]` | admin, step-up. 404 nothing to decide, 409 another id by now, 409 `repository_busy` while work on it is ending |
 | `POST /api/me/recovery-codes` | `{ code }` → `{ recoveryCodes: string[] }` | regenerate; needs a current TOTP code |
 | `POST /api/admin/users/{id}/reset-2fa` | → `User` | admin |
 | `GET /api/me/mcp-tokens` | → `McpToken[]` | the caller's personal MCP tokens that are not revoked, newest first; expired ones included (`expired: true`) |
-| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays }` → `CreatedMcpToken` | full session. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` null or 1…366 (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
+| `POST /api/me/mcp-tokens` | `{ name, repo, expiresInDays, mayStartWork? }` → `CreatedMcpToken` | full session, step-up. `name` trimmed, 1–60 characters, no control characters (400); unique per user and project, case-insensitive (409 `mcp_token_name_taken`); `repo` visible to the caller (404); `expiresInDays` 1…366, required (400); at most 50 active tokens (409 `too_many_mcp_tokens`). `Cache-Control: no-store`; the only answer that carries the secret. Audit `mcp_token_created` |
 | `DELETE /api/me/mcp-tokens/{id}` | → `McpToken[]` | revokes one of the caller's tokens (404 for an unknown, another user's or an already revoked one); answers the updated list. Audit `mcp_token_revoked` |
 | `GET /api/admin/mcp-tokens` | → `McpToken[]` | admin. Every user's tokens that are not revoked, newest first |
 | `DELETE /api/admin/mcp-tokens/{id}` | → `McpToken[]` | admin. Revokes any token (404 as above); answers the updated full list. Audit `mcp_token_revoked … by admin <username>` for another user's token |
@@ -5199,7 +5495,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/releases/{id}/resume` | → `Release` | owner only; `paused` → `building` (else 409 `release_not_paused`); 422 `claude_credential_required`; 409 `release_already_building` when the release is held (paused `manual` or `credentials`) and no building slot of the project is free (§6 "Building slots"). For reason `network` this is "Retry now" |
 | `POST /api/releases/{id}/network/give-up` | → `Release` | owner or admin; only `paused` with reason `network` (else 409 `release_not_waiting_for_network`): holds the issue that could not start and goes on with the next one (§6 "Transient failures") |
 | `POST /api/releases/{id}/cancel` | → `Release` | owner or admin; `building`/`paused`/`ready` → `cancelled` (else 409 `release_not_building`; released: 409 `release_not_editable`); cancels the release's active runs; a release pull request is left open with a comment |
-| `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
+| `POST /api/releases/{id}/approve` | `{ despiteChecks?: boolean, approvalKey?: string }` (optional body) → `Release` | owner only (admins included in the refusal: 403); 409 `merge_on_github` when the project merges on GitHub (§6 "Merge policy"); after the refusals below the gate (§6 "Approval"): pending checks record the approval and answer 200 with `approval` set (no merge); 409 `release_checks_blocking` for failed or unreadable checks no rule requires (unless `despiteChecks`), 409 `release_rules_blocking` for anything GitHub's rules enforce (also with `despiteChecks`); otherwise merges the ready release's pull request (rebase, or a merge commit where rebase merging is disabled; never squash), closes its merged issues and deletes `release/<name>` (§6 "Releasing"). 409 `release_not_ready`, `release_incomplete`, `release_empty`, `release_conflict`, `release_migration_conflict`, `release_submodule_commit_missing`, `release_submodule_check_failed`, `release_merge_method_unavailable`, `release_merge_failed`, `release_sync_running` (while a sync run of it is in progress); nothing changes on GitHub with any of them; a multi-repository release merges its member pull requests first and answers 409 `release_partially_merged` with the per-repository report when it stops after a merge (§6 "Several repositories") |
 | `DELETE /api/releases/{id}/approval` | → `Release` | the owner or an admin (403 otherwise; 404 when not visible); withdraws an approval that waits for checks (history entry, one comment); 409 `release_not_approved` without one (§6 "Approved, waiting for checks") |
 | `PUT /api/releases/{id}/mode` | `{ mode: 'manual' \| 'automatic' }` → `Release` | §6 "Release mode": `planning` anyone; `scheduled`/started: automatic owner only, manual owner or admin (403); 400 missing or unknown mode; 409 `release_not_editable` (released), `release_closed` (cancelled), `release_mode_not_allowed`. A `ready` release is re-evaluated in the background (switched to automatic and green, it is merged) |
 | `POST /api/releases/{id}/sync` | → `Release` | "Bring up to date" (§6 "Bringing a release up to date"): owner or admin; 404 not visible, 409 `release_not_ready`, 403, 409 `release_sync_unsupported`, 422 `claude_credential_required`, GitHub token as everywhere, 409 `release_sync_merge_commits_disallowed`, then under the mutex 409 `release_not_ready`, `release_sync_running`, `release_up_to_date`; starts a sync run owned by the caller and answers the release |
@@ -5230,7 +5526,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `DELETE /api/projects/{repo}/file-uploads/{id}` | → 204 | admin or file manager; discards the upload and its bytes |
 | `PUT /api/projects/{repo}/files/{id}` | `{ note?, downloadable? }` → `ProjectFile` | admin or file manager; an empty `note` removes it, an absent field stays. Audit `project_file_updated` when something changed |
 | `DELETE /api/projects/{repo}/files/{id}` | → 204 | admin or file manager; the row, its `current` link and, when no other file has that content, its bytes. Runs already started keep their snapshot. Audit `project_file_deleted` |
-| `GET /api/projects/{repo}/files/{id}/content` | → bytes | anyone who can see the project, only when the file is `downloadable` (403 `download_disabled`). The only route that returns a project file's bytes: `application/octet-stream`, `Content-Disposition: attachment` with the last segment of the name, `nosniff`, `Cache-Control: private, no-store` and the attachments' sandboxing CSP; streamed from disk. Audit `project_file_downloaded` |
+| `GET`, `POST /api/projects/{repo}/files/{id}/content` | (form: `proof`) → bytes | `POST` is the same as a form the browser saves, without `X-Factory-Request` (§4 "Known computers"); anyone who can see the project, only when the file is `downloadable` (403 `download_disabled`). The only route that returns a project file's bytes: `application/octet-stream`, `Content-Disposition: attachment` with the last segment of the name, `nosniff`, `Cache-Control: private, no-store` and the attachments' sandboxing CSP; streamed from disk. Audit `project_file_downloaded` |
 | `PUT /api/projects/{repo}/file-managers` | `{ usernames: string[] }` → `ProjectFiles` | admin (404 when the admin cannot see the project, then 403). Replaces the repository's file managers list (at most 100; 400 naming unknown usernames). Audit `project_file_managers_changed` |
 | `POST /api/projects/{repo}/deploy/targets/{name}/check` | → `DeployCheck` | admin. Connects, verifies the host key, authenticates and disconnects; runs no command. 409 `deploy_disabled` (`FACTORY_DEPLOY=off`), `deploy_not_approved`, `deploy_key_missing`, `deploy_busy` (an operation runs on the target); 404 unknown target. Connection problems are `200` with `ok: false` |
 | `GET /api/projects/{repo}/runs` | → `Run[]` | newest first; checks the project's runs for pull requests merged or closed on GitHub in the background (the answer does not wait; §6 "Pull requests merged or closed on GitHub") |
@@ -5241,9 +5537,12 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `GET /api/runs/{id}` | → `Run` | reads the run's pull request first (throttled, owner's token) and ends a run whose pull request was merged or closed on GitHub before answering (§6 "Pull requests merged or closed on GitHub"); a `needs_human` run whose checks failed at the merge gets the checks of its pull request's current head re-read and recorded (throttled, never merges; §6 "Checks before a merge", "Refresh on view") |
 | `GET /api/runs/{id}/totals` | → `RunTotals` | time and cost of the run: all stages, rounds, retries and the advisor (§6 "Time and cost"); 404 like `GET /api/runs/{id}` |
 | `GET /api/runs/{id}/screenshots/{sid}` | → image bytes | anyone who may see the run (404 otherwise, and for a screenshot of another run). Served with the sniffed type, `nosniff`, a sandboxing CSP, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: private, max-age=31536000, immutable` and `Content-Disposition: inline` (`screenshot-<role>-<id8>.<ext>`). There is no upload or delete route |
-| `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
+| `POST /api/runs/{id}/approve` | optional `{ closeIssue?: boolean, headSha?: string, base?: string }` → `Run` | owner only, only in `needs_human`; 409 `merge_on_github` for a run of merge policy `github`, whatever its status (after 404 and 403; §6 "Merge policy"); then a forced outside check: 409 `pull_request_merged` / `pull_request_closed` when the pull request was merged / closed on GitHub, nothing is merged (§6 "Pull requests merged or closed on GitHub"); `closeIssue` `false` keeps the issue open (partial delivery), `true` closes it, absent (also no body) merges as the run is marked; applied after the status and "no pull request" checks with the refusals of `PUT …/partial` (409 `partial_not_supported` for `false` on a release run, 502 on a GitHub failure; §6 "Partial delivery"); 409 `review_in_progress`, `agent_busy`, `review_required` (§6 "Conversation at needs human"); evaluates the checks on the pull request's head first and answers the run merged, `needs_human` or `waiting_for_checks` (§6 "Checks before a merge"); a single run whose branch is behind its target, has a migration clash or is refused for a conflict, with update rounds left, is answered `building` with an automatic update round running (§6 "Keeping runs up to date") |
 | `POST /api/runs/{id}/update` | → `Run` | "Update from base branch" (§6 "Keeping runs up to date"): owner only (403 for everyone else, admins included; 404 when not visible); 422 `claude_credential_required`; 409 `review_run` for a review run; 409 `update_unavailable` (not `needs_human`, or `ready` under policy `github`; a release or sync run; limit reached; switched off; no pull request), `base_not_moved` (no round used), `review_in_progress`, `agent_busy`, `run_worktree_missing`, `active_run_exists` and `pull_request_closed` (a `ready` run); answers the same run, now `building` |
 | `POST /api/runs/{id}/merge-anyway` | `{ headSha }` → `Run` | owner only (403); 409 `merge_on_github` for a run of merge policy `github`; merges although the checks on `headSha` have not passed, bound to that commit; 409 `run_not_overridable` (not `needs_human`/`waiting_for_checks`, no pull request, or checks not blocking), `checks_changed` (`headSha` is not the recorded checks' commit), and from `needs_human` `review_required` / `review_in_progress` / `agent_busy`; 409 `pull_request_merged` / `pull_request_closed` after an outside merge or close; web only, no MCP tool or chat command (§6 "Checks before a merge") |
+| `GET /api/runs/{id}/workflow-review` | → `{ key, diff: string \| null }` | the difference of the workflow files that wait (§6 "Workflow files"), untrusted text; `null` = too large to be shown; 404 when none wait |
+| `POST /api/runs/{id}/workflow-review/approve` | `{ key }` → `Run` | owner only (403), needs a fresh second factor (§4 "Step-up"); allows exactly the files `key` names and lets the run go on; 409 `run_not_waiting`, `workflow_review_changed`, `workflow_diff_too_large`, `agent_busy`, `review_in_progress` |
+| `POST /api/runs/{id}/workflow-review/reject` | `{ key }` → `Run` | owner only (403); the run ends as `failed`; the same 409s |
 | `PUT /api/runs/{id}/partial` | `{ partial: boolean }` → `Run` | owner only (404 not visible, 403 `forbidden` for everyone else, admins too); 409 `partial_not_supported` (release, sync or review run), 409 `run_not_waiting` (not `needs_human`); rewrites the pull request's first line `Closes #N` ↔ `Part of #N` first, 502 `github_error` when GitHub fails (nothing changes); same value: no-op (§6 "Partial delivery") |
 | `PUT /api/runs/{id}/blockers/{n}` | `{ state: 'resolved' \| 'open', note?: string }` → `Run` | owner only; refusals in order: 404 not visible, 403 `forbidden` (admins too), 409 `run_not_waiting`, 404 `blocker_not_found`, then 400 (unknown state, note over 2000 characters), 422 `decision_required` (a decision blocker without a note); `resolved` → `resolved` or `confirmed` (decision), `open` reopens and clears the note (§6 "Escalation blockers") |
 | `POST /api/runs/{id}/blockers/{n}/check` | → 202 `Run` (the check `running`) | "Run in sandbox", owner only; the common refusals, then 409 `blocker_has_no_commands`, `review_in_progress`, `agent_busy`, `check_running`, `sandbox_unavailable`, `run_worktree_missing`; runs the blocker's stored commands in a sandbox created for the check and removed afterwards (§6 "Escalation blockers") |
@@ -5256,7 +5555,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 | `POST /api/runs/{id}/network/retry` | → `Run` | owner or admin; a run waiting for the network tries again now (§6 "Transient failures"); 409 `run_not_waiting_for_network` |
 | `POST /api/runs/{id}/network/give-up` | → `Run` | owner or admin; the waiting run fails now and is returned once failed; 409 `run_not_waiting_for_network` |
 | `GET /api/runs/{id}/retry` | → `RetryOptions` | anyone who can see the run; how it can be retried and what is recommended (§6 "Retrying a run"); for a sync run every option is unavailable with the reason "A run that brings a release up to date is not retried; …" |
-| `POST /api/runs/{id}/retry` | `{ mode?: 'update' \| 'step' \| 'continue' \| 'start_over' \| 'recommended' }` (body optional) → `Run` | owner only (admins included: 403), single runs that are `failed` or `cancelled` (409 `run_not_retryable`; a release run: 409 `release_run`; a sync run: 409 `sync_run`; a review run: 409 `review_run`), or `needs_human` with `update` (the same run, now `building`; 409 `run_not_retryable` for another mode) — except a `needs_human` run with `failureKind` `project_file_committed`, which accepts `continue`, `start_over` or `recommended` (it ends as `failed` and a new run starts; 409 `retry_mode_unavailable` for `update` or `step`); no mode = `start_over`; 409 `retry_mode_unavailable`, `active_run_exists`; 400 unknown mode; 422 `claude_credential_required`. Answers the run now at work: the same run for `step` and `update`, a new one otherwise |
+| `POST /api/runs/{id}/retry` | `{ mode?: 'update' \| 'step' \| 'continue' \| 'start_over' \| 'recommended' }` (body optional) → `Run` | owner only (admins included: 403), single runs that are `failed` or `cancelled` (409 `run_not_retryable`; a release run: 409 `release_run`; a sync run: 409 `sync_run`; a review run: 409 `review_run`), or `needs_human` with `update` (the same run, now `building`; 409 `run_not_retryable` for another mode) — except a `needs_human` run with `failureKind` `project_file_committed` or `workflows_unapproved`, which accepts `continue`, `start_over` or `recommended` (it ends as `failed` and a new run starts; 409 `retry_mode_unavailable` for `update` or `step`); no mode = `start_over`; 409 `retry_mode_unavailable`, `active_run_exists`; 400 unknown mode; 422 `claude_credential_required`. Answers the run now at work: the same run for `step` and `update`, a new one otherwise |
 | `GET /api/projects/{repo}/sessions?kind=chat` | → `AgentSession[]` | |
 | `POST /api/projects/{repo}/sessions` | `{ model? }` → `AgentSession` | new chat; needs Claude credential; without `model` the owner's effective `chatModel` |
 | `GET /api/agents?active=true` | → `AgentSession[]` | all kinds, across visible repos. `active=true`: `live` (a process exists, e.g. a chat idling between turns) or `starting`/`running` |
@@ -5358,7 +5657,7 @@ type CreatedMcpToken = { token: McpToken; secret: string;            // secret: 
 - Serving: only the four raster image types are served as what they are, `Content-Disposition: inline`;
   everything else (SVG, HTML, PDF, …) is `application/octet-stream` with `Content-Disposition: attachment`.
   Always `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; img-src 'self';
-  style-src 'unsafe-inline'; sandbox`, `Cross-Origin-Resource-Policy: same-origin`, private immutable caching.
+  style-src 'unsafe-inline'; sandbox`, `Cross-Origin-Resource-Policy: same-origin`, never cached.
 - Uploads never sent are deleted after 24 hours (and right away when the composer removes them or the page
   is left).
 
@@ -5419,10 +5718,28 @@ card and in the project header (§10). Agern stores it, since GitHub has no per-
   headers as attachments (`nosniff`, the script-less CSP, same-origin CORP, `Content-Disposition: inline`, file name
   `<repo>-icon.<ext>`, `svg` for SVG). An SVG gets `Content-Type: image/svg+xml` and the stricter CSP
   `default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`: opened directly in a tab it can run no
-  script and load nothing from any origin, while embedded raster `data:` images still render. `Cache-Control` is
-  `private, max-age=31536000, immutable` only when `v` equals the current version, else `private, no-cache`. The web
+  script and load nothing from any origin, while embedded raster `data:` images still render. It is never cached (`private, no-store`);
+  `v` tells versions apart. The web
   shows icons only through `<img>` (never inline SVG, `<object>`, `<embed>` or `<iframe>`), where browsers run no
   script and load nothing external anyway.
+
+### Confirmations
+
+Web session only; any `Authorization` header is refused (401). Only the user's own requests (404 otherwise). See §7
+"Confirmations".
+
+| Route | Body → answer | Notes |
+|---|---|---|
+| `GET /api/confirmations` | → `Confirmation[]` | what waits, oldest first, then the latest decided ones |
+| `GET /api/confirmations/{id}/diff` | → `{ key, base, files: ConfirmationFile[] }` | the protected files of a push, untrusted text; 404 unless it waits and has any |
+| `POST /api/confirmations/{id}/confirm` | → `Confirmation` | does it, once: 409 `confirmation_decided`, `confirmation_expired`, `confirmation_not_shown`; a deploy answers while `running` |
+| `POST /api/confirmations/{id}/decline` | → `Confirmation` | 409 `confirmation_decided` |
+
+`Confirmation`: `{ id, kind, repo, title, details: [{ label, value, code, url }], warnings, source: "chat" | "token",
+sessionId, tokenName, status, result, createdAt, expiresAt, decidedAt, link, diffKey, showable }`, `status` one of
+`pending`, `running`, `done`, `failed`, `declined`, `expired`, `lapsed`. `diffKey` names the difference to read first (null:
+none); `showable` is false when a part of it cannot be shown. `ConfirmationFile`: `{ path, change: "changed" | "deleted" |
+"outdated" | "same", notes, diff, notShown }`, `notShown` the reason why `diff` is null.
 
 ### New project
 
@@ -5455,7 +5772,10 @@ On success the caller's visibility cache knows the repository at once (`Access.f
 <t>])`) is written. A failed creation emits and audits nothing. Workspaces are out of scope: a new project is one
 repository. A generated repository's content arrives shortly after GitHub answers; Agern does not wait for it.
 
-### WebSockets (cookie-authenticated)
+### WebSockets (cookie-authenticated, from a known computer)
+
+Both need a proof as their second protocol, `Sec-WebSocket-Protocol: agern, <proof>` (§4 "Known computers"; 403 otherwise), and
+close with 4401 when the session ends and 4403 when the computer is forgotten.
 
 - `GET /api/ws/sessions/{id}?after=<seq>` — replays persisted events with `seq > after`, then
   streams live. Frames are `Event` JSON. Live-only partial deltas are sent as
@@ -5498,125 +5818,152 @@ repository. A generated repository's content arrives shortly after GitHub answer
 ## 9. Deployment and release
 
 **Where it runs.** To begin with Agern runs on one machine on a local network, reached by browser
-at `FACTORY_PUBLIC_URL` (plain HTTP on the LAN is supported: the session cookie is marked `Secure`
-only when that URL is `https`). The server binds `FACTORY_HOST` (default `0.0.0.0`). Agents reach
-the MCP endpoint over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
+at `FACTORY_PUBLIC_URL`, over HTTPS: a reverse proxy on the same machine terminates TLS and passes requests to
+`127.0.0.1:<port>` (§4 "HTTPS", INSTALL-LINUX.md §7). The server binds `FACTORY_HOST` (default `127.0.0.1`,
+behind the proxy). Agents reach the MCP endpoint through a socket of its own ("Isolation" below); agents
+of a development host over loopback (`127.0.0.1:<port>`), never through the public URL; when `FACTORY_HOST`
 is one specific non-loopback address the server additionally listens on `127.0.0.1:<port>` (logged
 at startup) rather than refusing to start. WebSocket and mutating requests are
 rejected when their `Origin` does not match `FACTORY_PUBLIC_URL`.
 
-**Sandboxes.** Builds and tests can run in per-run rootless Podman containers (§5 "Sandboxes";
-`FACTORY_SANDBOX`, off by default). The containers belong to the service user; Agern and its
-PostgreSQL stay native. In this release a sandbox provides a toolchain, sidecars, limits and a clean
-environment — it is not a boundary between the agent and the host (see the security boundary below).
+**Isolation.** Two system users share the work. `agern` runs the server and holds the secrets (master key, database,
+GitHub tokens). `agern-runner` runs rootless Podman and owns every container, image and work tree. Neither is in the
+other's group, and neither can read the other's directory (`/var/lib/agern` and `/var/lib/agern-runner`, both closed
+to others; `/etc/agern/agern.env` is `root:agern 0640`). Podman 4.9 makes the runner's directory passable (`0711`), so the
+runner also closes the directories in it. The server cannot use Podman.
 
-*A second unit, not a weaker first one.* Rootless Podman sets up a container's user namespace with
-`newuidmap`/`newgidmap`, which get the right to map the user's subordinate ids from file capabilities;
-under `agern.service`'s `NoNewPrivileges` and empty `CapabilityBoundingSet` they cannot work. Instead of
-relaxing the unit every agent runs in, the package ships `agern-sandbox.socket` + `agern-sandbox.service`
-(disabled until `agern sandbox enable`): `podman system service --time=0`, socket-activated, `User=agern`,
-with only what rootless Podman needs — no `NoNewPrivileges`, systemd's default bounding set (no
-capability is *added*; the unit runs unprivileged), its own `RuntimeDirectory` (`/run/agern-sandbox` as
-`XDG_RUNTIME_DIR`, since the user has no login session and no lingering), root-owned Podman configuration
-(`CONTAINERS_CONF`, `CONTAINERS_STORAGE_CONF` in `/usr/share/agern/podman`: `cgroupfs` manager, `netavark`,
-`crun`, storage in `/var/lib/agern/containers`) and `Delegate=yes`. The unit hides `/run/systemd` (an
-empty tmpfs; the journal socket and systemd-resolved's directory, where `/etc/resolv.conf` points on
-Ubuntu, are bound back in): netavark starts a network's DNS server, aardvark-dns,
-through `systemd-run --user --scope` whenever `/run/systemd/system` exists, which fails without a user
-session bus — and then containers cannot reach each other by name. Hidden, netavark starts it directly as
-a child of the unit (found on the first real-Podman CI run; netavark 1.4 and 1.14 behave the same). Before Podman starts, the unit's one root step
-(`ExecStartPre=+`) creates an empty `/var/lib/cni`: Podman 4.3 (Debian 12) bind-mounts an empty directory over
-it in its rootless network namespace — or, when it is missing, over the nearest existing parent, `/var/lib`,
-which hides the network definitions under `/var/lib/agern/containers` so that every container on a network
-fails with "network not found" (found on a Debian 12 VM; harmless where the directory already exists).
-*Rootless networking: slirp4netns on every version.* Podman 5 (Debian 13) defaults to pasta for the rootless
-network namespace. Debian 13's AppArmor profile for pasta allows it to write only under `/run/user/<uid>` and
-`/tmp`, and has no `local/` include, so pasta cannot create its PID file in `/run/agern-sandbox` and every
-container on a run network fails ("setting up Pasta … Permission denied", audit `profile="pasta"
-operation="mknod"`). The options were: (a) move the runtime directory to `/run/user/<uid>` — but that directory
-belongs to logind, which mounts a fresh tmpfs over it when anybody opens a session as `agern` (`su -`, `runuser
--l`) and removes it when that session ends, under the running sandboxes; (b) extend the profile — impossible
-without editing a distribution file, since it has no `local/` include, and an edit would be overwritten by
-package upgrades; (c) use slirp4netns, whose AppArmor profile is `flags=(unconfined)` and which confines itself
-(Podman starts it with `--enable-sandbox --enable-seccomp`). (c) is chosen: one key in Agern's own
-`containers.conf` (`default_rootless_network_cmd = "slirp4netns"`), no host file outside the package changed,
-and the same helper on every supported release. Podman 4.3 does not know the key and ignores it (logged at debug
-level only) and 4.3 and 4.9 already default to slirp4netns, so Debian 12 and Ubuntu 24.04 behave exactly as
-before. The cost is throughput: slirp4netns is a user-space TCP/IP stack, slower than pasta, which matters only
-for large downloads during builds. `agern sandbox selftest` and `agern doctor` print the kernel's
-`apparmor="DENIED"` lines for the agern user's processes, so a profile that refuses a path again is named. The server keeps every restriction and
-reaches Podman as a podman-remote client: `FACTORY_SANDBOX_PODMAN_URL=unix:///run/agern-podman/podman.sock`,
-a socket `agern:agern 0600`, so no other user can drive it. `agern.service` is ordered after the socket.
+*The runner* (`agern-runner.service`, package `dk.egernet.factory.runner`, the same jar with another main class) listens
+on `/run/agern-runner/runner.sock`, created by `agern-runner.socket` as `agern:agern 0600`; it also checks the peer's user
+(`SO_PEERCRED`). One connection carries one operation: a request frame, a reply frame, and for operations with streams,
+stdin/stdout/stderr/exit frames (`Protocol.kt`, version 2). Requests are strictly decoded (an unknown field is an error)
+and name things: a work tree (`<owner>/<repo>/main`, `…/runs/<uuid>`, `…/reviews/<uuid>`, `…/exports/<uuid>`,
+`~scratch/<uuid>`), a repository of the server's (`<owner>/<repo>/git`, `~git/<uuid>`), a session, an image reference. There is no host path and no Podman option in the protocol; the runner
+builds every command line itself (`PodmanArgs.kt`). It never connects to the server. The protocol needs a byte stream and
+nothing else, so the runner can later live on another machine.
 
-*Limits.* Without a systemd user session Podman uses the `cgroupfs` manager in the unit's delegated cgroup.
-`/usr/lib/agern/sandbox-service` (the unit's `ExecStart`) moves itself into the leaf `<unit cgroup>/service`
-and enables `cpu`, `memory`, `pids` (and `io`) for the children, then execs Podman; the server passes
-`--cgroup-parent <unit cgroup>/containers` (`FACTORY_SANDBOX_CGROUP_PARENT`), so each container gets its own
-cgroup with its limits. Without an explicit parent rootless `cgroupfs` creates no cgroup and crun silently
-drops the limits (crun 1.8 on Debian 12 always; newer crun falls back to a sibling of its own cgroup), which
-is why the option exists. All sandboxes live below the unit: stopping it stops them, `systemctl edit
-agern-sandbox` can cap them together (`MemoryMax=`, `CPUQuota=`), and `OOMScoreAdjust=500`, `CPUWeight=50`,
-`IOWeight=50` make the kernel sacrifice and throttle sandboxes before the server and PostgreSQL.
+*Work trees.* Each work tree gets a slot: a directory `works/<slot>` and 65536 subordinate ids of its own. Every container
+that touches the tree maps its user to the slot's owner, and nothing else on the host has those ids. In containers the
+tree is at `/agern/workspaces/<work>`. The server uses the same paths as names; the directory does not exist on the host,
+so server code that opened such a path directly would find nothing. `WorkTrees` is the one interface for it: git commands
+and file operations are run by the runner in a short-lived container that sees only that tree. No GitHub credential is ever given to such a container, and git has no network there. Hooks, filters and
+settings an agent wrote into a repository therefore run, if at all, with what the agent had anyway. What comes back
+is the agent's word: it is parsed as untrusted output.
 
-*Enabling* (`agern sandbox enable`, root): checks the packages (`podman` ≥ 4.3, `uidmap`, `netavark`,
-`aardvark-dns`, `crun`, `slirp4netns` — never installed by Agern;
-the missing ones are named in one `apt install` line and nothing is changed), cgroups v2 and systemd;
-gives `agern` a subordinate uid and gid range of 65536 with `usermod --add-subuids/--add-subgids` (the first
-`100000 + k·65536` block that overlaps no range in `/etc/subuid`/`/etc/subgid` and no uid/gid the name
-service lists; an existing range is kept); creates the storage directory *as `agern`* (root never writes
-inside the data directory); enables the socket; runs a self-test as `agern` through the socket (pull an
-image from an allowed registry, a private network with a sidecar reached by name, a sandbox with the
-server's options and a bind-mounted directory under the data directory, limits read back from the
-container's cgroup, a 200 MB allocation in a 64 MB container killed, all removed afterwards); only then
-writes `FACTORY_SANDBOX=podman`, `FACTORY_SANDBOX_PODMAN_URL` and `FACTORY_SANDBOX_CGROUP_PARENT` into
-`agern.env` (as data, like `setup-db`), enables `agern-sandbox-prune.timer` and restarts the server if it
-is idle (otherwise it says to restart later). A failed self-test leaves `agern.env` unchanged and the units
-off. `disable` (refuses while busy unless `--force`) writes `FACTORY_SANDBOX=off`, removes the two other
-keys, restarts the server, removes containers and networks labelled `agern.run` (and self-test leftovers),
-and stops and disables the units; images, cache volumes and the subordinate ids are kept. `status` shows
-the setting, units, versions, sandboxes, cache volumes and `podman system df`; a user who is neither root
-nor `agern` is told what cannot be read. `agern doctor` (sandboxes on) checks packages and version,
-subordinate ids, cgroups v2, the URL, socket enabled and listening, that `agern` gets an answer, the unit's
-cgroup owned by `agern` with `cpu memory pids` in `cgroup.subtree_control`, the cgroup parent, the prune
-timer, the storage directory (`agern`, `0700`) and free disk space (warn < 10 GB, fail < 2 GB); with
-sandboxes off it prints one line.
+*Clones instead of linked worktrees.* A linked worktree needs write access to the clone it came from, which would join
+all runs of a project. A run therefore gets a repository of its own, filled from the owner's main clone by a git bundle
+the runner pipes from one container to the other; unpushed commits go back the same way when the run's tree is removed.
+A reviewer gets a fresh repository with the run's committed state: no hooks, settings, untracked files or caches.
 
-*Disk.* `agern-sandbox-prune.timer` (daily, as `agern`, not root) runs `agern sandbox prune`: images no
-container uses whose build time is older than `AGERN_SANDBOX_PRUNE_HOURS` (default 168; Podman records no
-"last used", so an old base image is removed once idle and pulled again on the next run), dangling images,
-unused volumes of that age that are not per-project caches (label `agern.cache`), and self-test leftovers.
-Prepared images (label `agern.prepared`, §5 "Prepared images") no container uses are removed once they were created more
-than `FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS` × 24 hours ago (`image prune --all --filter label=agern.prepared --filter
-until=<h>h`, no negated filters, which Podman 4.3 may lack); the general age rule applies to them as to every image,
-so the shorter of the two ages wins. `prune --prepared` removes every unused prepared image; `--caches` and `--all`
-include it, since a setup script may have filled a cache that is then gone. `agern sandbox status` counts them in
-`podman system df`; the admin page lists them with their sizes. Cache volumes are removed only by `prune --caches`/`--all`. Containers are removed with `--volumes`, so an
-image's anonymous volumes (e.g. PostgreSQL's data) go with the run.
+*An agent container* has a read-only root file system (the agent image), its work tree, a home of its own, `tmpfs` for
+`/tmp`, no capabilities, `no-new-privileges`, CPU, memory and process limits. The home belongs to one conversation: a
+resumed conversation gets the same one, every other session an empty one; another role is refused. Podman's socket does
+not exist (the runner starts the `podman` command itself), and the runner's socket is not mounted.
 
-*Packaging.* The Podman stack is in `Suggests:` (`podman (>= 4.3), uidmap, netavark, aardvark-dns, crun,
-slirp4netns`), not `Recommends:`, so an install without sandboxes gets no container runtime.
-Versions checked with `apt-cache` in the distribution images: Debian 12 Podman 4.3.1 (crun 1.8.1, netavark/
-aardvark-dns 1.4.0, slirp4netns 1.2.0), Ubuntu 24.04 Podman 4.9.3 (crun 1.14.1, netavark 1.4.0), Debian 13
-Podman 5.4.2 (crun 1.21, netavark 1.14.0, slirp4netns 1.2.1). An upgrade only reloads systemd: it never disables
-sandboxes, never restarts the sandbox service (that would stop the sandboxes of runs in progress) and never
-touches `/etc/subuid`; `postinst` re-enables the socket and timer when `agern.env` has
-`FACTORY_SANDBOX=podman` (e.g. after `remove` and reinstall). `prerm remove` stops and disables the sandbox
-units; `postrm purge` says so and removes `/var/lib/agern/containers` (`rm -rf --one-file-system`, which
-never follows a symlink; the files belong to subordinate ids only root can delete), and `userdel` drops the
-subordinate ranges.
+*Network.* Each agent container has its own network namespace (slirp4netns) without access to the host's loopback. The
+unit's root step (`runner-firewall`) loads nftables rules for everything the user `agern-runner` or one of its subordinate
+ids sends from the host, which is all traffic of all its containers and image builds: rejected are the host's own addresses,
+broadcast and multicast, every private or special IPv4 range (RFC 1918, 100.64/10, link-local with the metadata address,
+loopback, documentation, reserved), and of IPv6 all but `2000::/3`, less the ranges that embed IPv4. The address is looked at
+when the packet leaves, so a public name that resolves to a private address leads nowhere either. Open are port 53 of the
+resolvers in `/etc/resolv.conf`, watched for changes by `agern-runner-firewall.path`, and what the owner lists in
+`AGERN_RUNNER_ALLOW` (address or CIDR with a TCP port; `agern doctor` shows it). The runner does not start without the
+rules. Containers of one run talk to each other inside a network namespace, which the rules do not see. The one way to the server is a Unix socket the server listens
+on, `/run/agern-mcp/mcp/mcp.sock`, mounted into agent containers: it answers `/mcp` and nothing else, and the image's
+entry point offers it as `127.0.0.1:<port>`.
 
-*Verified* by `packaging/deb/sandbox-host-test.sh`, which CI runs on a GitHub-hosted Ubuntu 24.04 VM (job
-`sandbox`): enable and self-test, doctor, the server under the hardened unit removing a leftover sandbox
-through the socket, the `PodmanIntegrationTest` (real rootless Podman: sidecar DNS, bind mount ownership,
-host paths invisible, not privileged, cache reuse, exec, timeout and restart, memory limit enforced, labels,
-removal, and a command that runs for `AGERN_PODMAN_IT_LONG_SECONDS`, default 300 s, returning its output and exit code) run as `agern` *inside* `agern.service`, upgrade, prune, disable and purge. Debian 12 and 13 run the
-same script on a VM by hand. In CI the in-service Gradle runs `--offline`, from a Gradle home seeded from the
-runner's cached one, so a Maven Central outage or rate limit cannot fail the job.
+*Fail closed.* Without a reachable runner, an agent image and the limits, a session ends with the reason. There is no
+fallback. `FACTORY_DEV_HOST_AGENTS=true` runs agents as child processes of the server for development; the server refuses
+to start with it when it runs from an installed package.
+
+*Disk.* Rootless overlay storage has no quotas. The runner measures work trees while agents run and stops the container
+of one that exceeds its limit, and starts nothing when free space is low. That is a watchdog, not a hard limit.
+
+*Firewall and seccomp.* Before each agent or sandbox the runner checks that the nftables rules are in place, by connecting to
+a port of its own and to an address of a documentation range, and refuses to start anything unless both are refused at once.
+It checks again while containers run and stops them when the rules are gone. Agent and tool containers run with the distribution's
+seccomp profile minus everything that makes namespaces or mounts (`Seccomp.kt`): a nested user namespace would hand a
+process capabilities the container has dropped. Chromium's own sandbox needs those calls, so the image starts it without.
+
+*Project files* reach the containers from a store at the runner: the server sends each file once, by its SHA-256, and names
+the set an agent or sandbox may see. *Caches* of a sandbox belong to one work tree. Shared between runs they would carry
+files from one run's agent into another's build.
+
+*Repositories of the server.* Git that needs the GitHub token (clone, fetch, push, submodules) runs only in bare
+repositories of the server's own, one per user and GitHub repository (`<owner>/<repo>/git`). They are kept by the runner in
+slots with ids of their own, not in the server's directory, so that a flaw in git met by data from outside reaches neither the
+master key nor the database. The container of such a command mounts that repository and nothing else. The token
+is in its environment (an env file the runner deletes afterwards) as a header for that one repository's address: no redirect
+is followed, no other protocol is allowed, no credential helper is asked. The repository's configuration is written
+anew before every command; there are no hooks, filters, alternates, replace refs or grafts, and system and user settings
+are ignored (`BrokerScripts.kt`). The runner refuses an environment with a GitHub credential for any other container.
+
+Code moves as git bundles the runner pipes between two containers, neither of which sees the other's files. *Out of* an
+agent's tree (`broker.take`) comes one commit, named by its id: the bundle may hold that commit as `HEAD` and nothing else, is
+checked (`fsckObjects`) and limited in size (`AGERN_RUNNER_PUSH_MAX_MB`, 1 GB). What is compared, guarded and pushed
+is that commit in the server's repository. *Into* a tree (`broker.give`) go the refs of GitHub. Which address a tree belongs to
+is the server's own record (`git-origins.json`), never the tree's configuration.
+
+*Submodules* are fetched into repositories of the same kind, with the token only when the same path and address stand in
+`.gitmodules` of the default or base branch on GitHub and the address is one of the organisation on the configured host;
+anything else is fetched without a credential. A private submodule that only a run's branch adds therefore fails with that
+reason until it is merged. A repository that was renamed on GitHub fails with a message to use its new address.
+*git-lfs* is not supported: files under LFS stay pointer files in agents' trees, and a push sends pointers without their
+objects, which GitHub refuses when they are missing there.
+
+*The unit* (`agern-runner.service`). Rootless Podman sets up user namespaces with `newuidmap`/`newgidmap`, which cannot
+work under `NoNewPrivileges` or an empty capability bounding set; the unit therefore has neither, adds no capability and
+runs unprivileged. `agern.service` has both, and more, since it starts nothing but git. Without a systemd user session
+Podman uses the `cgroupfs` manager: `runner-start` moves the runner into the leaf `<unit>/service`, enables `cpu`,
+`memory` and `pids` for the children, and every container is created below `<unit>/containers`; without an explicit
+parent rootless `cgroupfs` silently drops the limits. Stopping the unit stops every container. The unit hides
+`/run/systemd` (netavark would start aardvark-dns through a user session that does not exist) and creates an empty
+`/var/lib/cni` (Podman 4.3 would otherwise hide `/var/lib` in its network namespace). `containers.conf` chooses slirp4netns
+on every version: Debian 13's AppArmor profile confines Podman 5's default, pasta, to directories the runner does not
+use. `OOMScoreAdjust` and the weights make the kernel sacrifice agents and sandboxes before the server and PostgreSQL.
+
+*Subordinate ids.* `runner-setup` (postinst) gives `agern-runner` 67108864 ids: 1024 slots of 65536, the first free block
+from 2000000000 on that overlaps no range in `/etc/subuid`/`/etc/subgid` and no uid or gid the name service lists.
+
+*The agent image* (`packaging/agent-image/Containerfile`): Debian by digest; Node, `git`, Python, ripgrep and
+Chromium from the distribution, Claude Code and Codex in fixed versions. `agern agent-image build` builds it as
+`agern-runner` and unpacks it into a directory that all agent containers share read-only (`--rootfs`), which avoids a copy
+per id range. The package builds it after an installation or an upgrade with another Containerfile
+(`agern-agent-image.service`), and a timer once a week for the distribution's security updates
+(`agern-agent-image-refresh.timer`). Running agents keep theirs: an image is deleted only when it is neither the current
+one, the one before, nor used by a container. The switch to a new image comes last, and is undone when its check fails, so a
+failed build changes nothing. The downloads in it are tried again; the unit tries a failed build again after 2 minutes up
+to an hour, 6 times a day at most (weekly: 3 times). `agern doctor` shows the image's age and the last failure. Projects do not extend this image: what a project needs for
+its builds is in its sandbox (§5 "Sandboxes"), where an admin approves it and which the runner starts, so nothing a project
+controls runs with the server's rights.
+
+**Sandboxes.** Builds and tests can run in per-run containers (§5 "Sandboxes"; `FACTORY_SANDBOX`, off by default), started by
+the same runner. A sandbox shares the id range of the work tree it mounts, and nothing else of the agent.
+`agern sandbox enable` runs a self-test through the runner's socket as `agern` (pull, private network with a service reached
+by name, limits read back from the cgroup, the shared work tree, a process over the memory limit killed) and only then sets
+`FACTORY_SANDBOX=podman`, enables `agern-runner-prune.timer` and restarts the server if it is idle. `disable` refuses while
+busy unless `--force`, removes sandbox containers and leaves the runner on. The timer runs `agern sandbox prune`: images no
+container uses that were built more than `AGERN_SANDBOX_PRUNE_HOURS` (default 168) ago, and prepared images (§5) older than
+`FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS`; `--prepared` and `--all` remove those regardless of age.
+
+*Debian 12* cannot run agents: its crun 1.8 looks up the agent image's path as the container's user, who may not pass
+`/var/lib/agern-runner` (`0700`). Opening that directory would help, but Debian 12 is not a target, so agents fail to start
+there with crun's message, and `agern doctor` names the version that is needed.
+
+*Upgrade from a version without the runner.* `postinst` creates the user, removes the sandbox units and takes the
+subordinate ids of `agern` away. Work trees are not moved: `agern`'s old `workspaces` and `containers` directories are left
+where they are, unused, for the administrator to delete.
+
+*Verified* by `packaging/deb/runner-host-test.sh`, which CI runs on a GitHub-hosted Ubuntu 24.04 VM (job `sandbox`) and which
+is run by hand on Debian VMs. It includes `isolation-test.sh` (a hostile program in place of `claude`, whose every attempt
+must fail in the container and succeed outside), `isolation-net.sh` (a made-up machine at private, special and public
+addresses, reached from agents, sandboxes and image builds with and without the rules) and `isolation-e2e.sh` (chat, a run with a fix round, reviewers and
+sandboxes with the fake CLI). `isolation-git.sh` runs the server's git code against a real remote on a second
+machine, while an agent looks for the token.
 
 **CI.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`: the frontend
 (typecheck, lint, build), the server (`./gradlew build`, embedded PostgreSQL), the web end-to-end suite,
 shellcheck of the packaging scripts, the migration check (§6 "Database migrations"), the Debian package
-and its smoke tests, and the sandbox host test (above). The end-to-end job (`Web (e2e)`) runs the
+and its smoke tests, and the runner host test (above). The end-to-end job (`Web (e2e)`) runs the
 Playwright suite in `web/e2e` exactly as locally: `web/e2e/server.mjs` builds the server and the frontend
 and starts Agern in fake mode (fake GitHub, Claude CLI and sandboxes) with a fresh database in a
 `postgres:16` service container, reached through `E2E_PG_CONTAINER_CMD` (a `psql` prefix on the runner)
@@ -5653,24 +6000,51 @@ macOS) and a Debian package for Debian 12/13 and Ubuntu 24.04 (below).
 tree is clean, `main` is level with `origin/main` and the tag is new, then creates and pushes the
 annotated tag `v<version>` (`--dry-run` only checks). GitHub Actions (`.github/workflows/release.yml`)
 then checks and tests frontend and server, builds with `scripts/package.sh --deb <version>` (the
-same script works locally), smoke-tests the package and publishes a GitHub Release with
+same script works locally), smoke-tests the package and creates a **draft** GitHub Release with
 `agern-<version>.tar.gz` (`agern.jar`, the `agern` CLI, `install.sh`, the systemd unit and launchd
 plist templates, `.env.example`, `VERSION`), `install.sh` on its own (for bootstrapping),
 `agern_<version>_all.deb` and `SHA256SUMS` covering all three. Versions with a suffix (`-rc.1`)
-are published as pre-releases.
+become pre-releases. The workflow has two jobs: `build` runs the third-party build code with read-only
+permissions, no git credentials and no caches; `draft` has `contents: write`, checks nothing out and only uploads.
+A person then runs `scripts/sign-release.sh` on their own machine, which checks the files against the tag, builds
+`agern.jar` again and compares it (`scripts/control-build.sh`, below),
+signs, and uploads `MANIFEST` and `MANIFEST.sig`, and publishes the draft.
+
+**Control build.** `scripts/control-build.sh` builds `agern.jar` from a commit in two public images named by digest
+(`scripts/control-build/Dockerfile`), in CI and on the signer's machine; the same commit and version give the same
+bytes (`server/build.gradle.kts` fixes order, times and modes of the entries). Sources go in with `git archive`
+through a pipe. The downloads happen first: `npm ci --ignore-scripts`, and `scripts/control-build/fetch.mjs` for Gradle and
+every file of `gradle/verification-metadata.xml`, each kept only with the listed SHA-256. npm packages and Gradle plugins run only after
+that, without a network, capabilities, mounted files or credentials. `scripts/control-build-test.sh` tests it with Docker.
+
+**Release signatures.** `MANIFEST` is `key=value` lines: `format=1`, `product=agern`, `version`, `channel`
+(`stable` | `prerelease`, derived from the version), `date` (UTC time of the commit), `commit`,
+`control-build` (`identical`, or `skipped (<reason>)`, which hosts print as a warning) and `file=<sha256> <size> <name>` per file. `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y sign`, namespace
+`agern-release-manifest`, principal `agern-release`), so FIDO keys work. The trusted keys are `packaging/release-signers`,
+installed as `/usr/share/agern/release-signers` or `versions/<v>/release-signers`; only the installed,
+root-owned copy counts, in one strict line format, and without a key everything is refused.
+`scripts/package.sh` refuses to build a release while the file has none. One block of shell functions, the same
+in `packaging/agern` and `packaging/install.sh`, does every check: `verify_manifest` (signature first, then a
+strict parse), `check_release` (the version asked for, else a stable one), `allow_version` (not older than the
+installed version or its `BUILD` date; `--force` plus a confirmation on the terminal overrides), `verify_file`.
+Tests: `scripts/signed-release-test.sh`. Procedures: [INSTALL-LINUX.md §14](INSTALL-LINUX.md#14-release-signatures).
 
 **Installing and upgrading a host** (`packaging/`). `install.sh` either runs from an unpacked
-release or, downloaded alone, fetches the latest (or `--version`) release, verifies it against
-`SHA256SUMS` and runs the installer inside it. As root it creates the unprivileged service user
+release (only one that comes with its verified manifest, or with `--allow-unsigned`) or, downloaded alone, fetches
+the latest (or `--version`) release, verifies its signature with the keys in `--signers FILE` (or those of the
+installed version) and runs the installer inside it. As root it creates the unprivileged service user
 `agern` (the service never runs as root), unpacks to `/opt/agern/versions/<version>` with symlinks
 `current` and `previous`, creates `/etc/agern/agern.env` on first install (generated
 `FACTORY_MASTER_KEY`, mode `0600`, never overwritten or printed), creates the data directory
 (`/var/lib/agern`, macOS `/usr/local/var/agern`) and registers a service: systemd on Linux (the
 env file is root-owned and read via `EnvironmentFile`), launchd on macOS (`dk.egernet.agern`; the
-env file is owned by `agern` and read by `agern run`). `agern upgrade [version]` downloads a
-release, verifies its checksum, unpacks it, switches `current` (the old one becomes `previous`),
+env file is `root:agern 0640` and read by `agern run`). Without a service manager root starts the server as the
+service user, which opens its own log; the pid file is in the root-owned `run/`, and only a process of the service
+user is ever signalled. `agern upgrade [version]` downloads a
+release, verifies its signature and tarball, unpacks it, switches `current` (the old one becomes `previous`),
 restarts and waits for `/api/health` to report the new version — switching back automatically if
-it does not; `agern rollback` swaps `current` and `previous`. `AGERN_PREFIX` relocates everything
+it does not; `agern rollback` returns to `previous` after verifying it again: its signed manifest, the kept
+tarball, and the unpacked files against that tarball. `AGERN_PREFIX` relocates everything
 for an unprivileged, service-manager-less install (pid file), and `AGERN_RELEASE_BASE_URL`
 replaces `https://github.com/Egernet-CS/agern/releases` (any URL with the same `latest/download/…`
 and `download/v<version>/…` layout, `file://` included). Database migrations run on startup and
@@ -5683,11 +6057,11 @@ package version replaces the `-` that starts a pre-release with `~` so dpkg sort
 first (`1.3.0-rc.1` → `1.3.0~rc.1` < `1.3.0`). Depends: `default-jre-headless (>= 2:1.17) |
 java17-runtime-headless` (checked with `apt-cache` on all three: Debian 12's default is OpenJDK 17,
 Debian 13's and Ubuntu 24.04's 21; `openjdk-17/21-jre-headless` provide `java17-runtime-headless`),
-`git`, `ca-certificates`, `curl`, `passwd`; Recommends `postgresql`, `chromium` (the UI reviewers' headless browser,
+`git`, `ca-certificates`, `curl`, `openssh-client` (verifies releases), `passwd`; Recommends `postgresql`, `chromium` (the UI reviewers' headless browser,
 §6 "Screenshots"; on Ubuntu apt satisfies it with `chromium-browser`, a launcher for the snap, which `agern doctor`
 flags); Suggests `gh`. The `claude`
 CLI is not a dependency (`agern doctor` reports it and how to install it). Layout: `/usr/bin/agern`,
-`/usr/share/agern/{agern.jar,VERSION,env.example}`, `/usr/lib/systemd/system/{agern.service,
+`/usr/share/agern/{agern.jar,VERSION,BUILD,release-signers,env.example}`, `/usr/lib/systemd/system/{agern.service,
 agern-upgrade.service,agern-upgrade.timer}` (`/usr/lib`, not `/lib`: all targets are merged-/usr),
 `/etc/agern/agern.env`, `/var/lib/agern`, `/var/cache/agern`, logs in journald. The `agern`
 command detects the layout from where it lives (`<dir>/../share/agern/agern.jar` → deb, otherwise
@@ -5718,27 +6092,28 @@ test (network, writable `/var/lib/agern`, private `/tmp`, devices) but closes th
 `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `ProtectSystem=full`,
 `ProtectHome=true`, `ProtectProc=invisible`, kernel/cgroup/clock protection.
 
-**Upgrades of a deb install.** `agern upgrade [--channel stable|main] [--version X] [--file F]
-[--force]` (root): resolves `SHA256SUMS` of the release (`latest/download/`, `download/main-latest/`
-or `download/v<X>/`), downloads `agern_<semver>_all.deb` into root-only `/var/cache/agern/partial`,
-verifies the SHA-256 and the package's name, architecture and version, then installs with
+**Upgrades of a deb install.** `agern upgrade [--version X] [--file F [--allow-unsigned]] [--force]` (root):
+downloads the manifest of the release (`latest/download/` or `download/v<X>/`) into root-only
+`/var/cache/agern/partial` and verifies it, then the package, by size and SHA-256, before `dpkg-deb` reads its
+name, architecture and version, then installs that file with
 `apt-get install --allow-downgrades` (dependencies resolve) and waits for `/api/health` to report
 the new version — reinstalling the previous package if it does not. `--file` installs a package
-the admin names (copied root-only first; no checksum). The installed package and the one before
-it are kept as `/var/cache/agern/{current,previous}.deb`; `agern rollback` reinstalls
-`previous.deb` (downgrade). Without a cached copy of the version being replaced, `agern upgrade`
-fetches it from its release (`download/v<semver>/`, or `main-latest` while that still holds it;
-checksum- and version-verified), else rebuilds it with `dpkg-deb` from dpkg's own records
-(`/var/lib/dpkg/info/agern.{list,postinst,prerm,postrm,md5sums}`, `dpkg-query -s` for the control
-file) and the listed files under `/usr` — only when `dpkg --verify agern` is clean and every file is
-root-owned and not group/world-writable, so nothing the service user can write ends up in a package
-root installs. Failing both, it warns that no rollback copy was kept and `agern rollback` refuses
-with a pointer to `agern upgrade --version X.Y.Z --force`. Packages carry `DEBIAN/md5sums`. Without `--force`, upgrade and rollback refuse while the server is
+the admin names (copied root-only first), verified with the `MANIFEST` and `MANIFEST.sig` next to it, or without
+any check when `--allow-unsigned` is given too. The installed package and the last healthy one before
+it are kept as `/var/cache/agern/{current,previous}.deb` with `.manifest` and `.manifest.sig`; `agern rollback`
+verifies and reinstalls `previous.deb` (downgrade). Without a kept copy of the version being replaced,
+`agern upgrade` fetches it from its release (`download/v<semver>/`, verified the same way); if that fails it warns
+that no rollback copy was kept and `agern rollback` refuses with a pointer to
+`agern upgrade --version X.Y.Z --force`. Unsigned packages are never kept. What is known about versions is in
+`/var/cache/agern/versions.state` (tarball: `<prefix>/versions.state`), written by root: `healthy=` (seen
+running), `failed=` (did not come up: never a rollback target, never installed automatically again) and `skip=` (a
+person rolled back from it: not installed automatically again). Packages carry `DEBIAN/md5sums`. Without `--force`, upgrade and rollback refuse while the server is
 busy (below), refuse downgrades and do nothing when the version is installed. Downloads are
 anonymous (the repository is public); no token is ever used.
 
-**Channels.** `stable` is the latest GitHub release (`releases/latest` skips pre-releases). `main`
-is the rolling pre-release `main-latest`, which CI (`ci.yml`, job `publish-main`) replaces on every
+**Channels.** `stable` is the latest GitHub release (`releases/latest` skips pre-releases) and the only channel
+Agern installs from. The rolling pre-release `main-latest` is **unsigned** and for testing by hand
+(`--file … --allow-unsigned`). CI (`ci.yml`, job `publish-main`) replaces it on every
 push to `main` after the tests, the migration check (§6 "Database migrations") and the package smoke tests on Debian 12, Debian 13 and Ubuntu 24.04
 passed: it moves the tag `main-latest` to the commit and uploads the package and its `SHA256SUMS`
 (only when the commit is still the head of `main`). Main builds are versioned by
@@ -5749,14 +6124,15 @@ passed: it moves the tag `main-latest` to the commit and uploads the package and
 
 **Automatic upgrades.** `agern-upgrade.timer` (disabled by default; `agern auto-upgrade on|off|status`)
 runs `agern-upgrade.service` (root, `Type=oneshot`) every 15 minutes: `agern auto-upgrade run`
-reads `AGERN_UPGRADE_CHANNEL` (`stable`/`main`) and `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24)
-from `agern.env`, and when the channel has a newer version asks `GET /api/internal/activity` on
+reads `AGERN_UPGRADE_CHANNEL` (only `stable`; with `main` from an earlier version it fails with a message) and `AGERN_UPGRADE_MAX_WAIT_HOURS` (default 24)
+from `agern.env`, and when there is a newer signed release that has not failed here asks `GET /api/internal/activity` on
 `127.0.0.1` whether a restart is safe. *Idle* means no run in progress and no agent starting or
 mid-turn — the same states a restart would fail; a stopped server counts as idle, a running
 server that does not answer as busy. Busy: postpone to the next tick (state in
 `/var/cache/agern/auto-upgrade.state`). Waiting longer than the maximum for the same version:
 give up on that version with a warning-priority journal message; a newer version starts a new
-wait. Idle: download and verify, look once more, install as above. The endpoint was chosen over
+wait. Idle: download and verify, look once more, install as above. A failed download or `apt` run is retried after
+30 minutes times the number of failures (at most 4 hours); three failed `apt` runs count as `failed=`. The endpoint was chosen over
 reading the database from the script because it needs no database credentials or `psql` in the
 root path and reflects exactly the states the server itself treats as unfinished.
 
@@ -5780,16 +6156,16 @@ state and the rules; one lock serialises the events and the decisions that depen
   version X." and `resume_at` = now + 20 minutes, and the server overwrites `<FACTORY_DATA_DIR>/upgrade-request`
   with the time (errors are logged). The paused release leaves the server idle.
 - *The path unit.* `agern-upgrade.path` (`PathChanged=/var/lib/agern/upgrade-request`, enabled and disabled with the
-  timer) starts `agern-upgrade.service` within seconds. The file is only a signal; nothing in it is read. With
+  timer) starts `agern-upgrade.service` within seconds. The file is only a signal: root never opens it, so its contents, or a symbolic link in its place, change nothing. With
   another `FACTORY_DATA_DIR`, or without the path unit, the next timer tick does the same within the 20 minutes.
-  The `agern` user (every agent) can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
+  The `agern` user can write the file, so the unit is rate limited: `TriggerLimitIntervalSec=10min`,
   `TriggerLimitBurst=3` (systemd 250+; the server asks once per pause). Past the limit systemd puts the path unit
   into `failed` (result `trigger-limit-hit`) and it stops watching; every `agern auto-upgrade run` (the timer's
   too) starts it again (`reset-failed` + `start`), so it is off for at most one timer interval. The service's own
   start limit (`StartLimitIntervalSec=60s`, `StartLimitBurst=15`) is far above what the path unit and the timer can
   start together, because a start limit counts, and would refuse, the timer's starts as well. A run that finds the
   release's `.deb` already downloaded and verified by an earlier, postponed run (root-only `/var/cache/agern`,
-  same SHA-256) does not download it again, so an extra run costs one `SHA256SUMS` request.
+  same SHA-256) does not download it again, so an extra run costs two small requests (manifest and signature).
 - *Accepted install.* Upgrade-paused releases lose their `resume_at` and get the installing note; new runs
   (`Orchestrator.create`: new, release and retried runs) are refused with 409 `upgrade_in_progress` ("Agern is
   installing version X and restarts in a moment. Try again in a few minutes."). Other ways back into progress (a
@@ -5814,38 +6190,33 @@ state and the rules; one lock serialises the events and the decisions that depen
 - Two releases building at the same time each see the other's run, so neither pauses; the upgrade then waits for an
   idle moment as before.
 
-**Security boundary.** Agents run as `agern` with permissions bypassed, so the `agern` user is
-treated as hostile towards root: it has no sudo rules (the package adds none; `agern doctor`
+**Security boundary.** Agents run with permissions bypassed in containers of `agern-runner` ("Isolation" above), which can
+read neither the server's secrets nor each other's files. Behind that, the `agern` user is
+treated as hostile towards root as well: it has no sudo rules (the package adds none; `agern doctor`
 fails on `sudo`/`wheel`/`admin` membership and warns about root-equivalent groups such as
-`docker`); the service cannot gain privileges (above); only root installs packages, and only a
-release package that matches its `SHA256SUMS` or a file the admin passes — an agent can build a
+`docker`); the service cannot gain privileges (above); only root installs packages, and only the
+package of a release signed with a trusted key, or a file the admin passes with `--allow-unsigned` — an agent can build a
 `.deb` but cannot have it installed. Nothing the `agern` user can write is executed or sourced by
 root on the upgrade path: units and `/usr/bin/agern` are root-owned package files, the timer runs
 with systemd's default `PATH`, `agern.env` is parsed as data (only known keys, set without
 `export`, and only when it is root-owned and not group/world-writable), downloads and state live
 in root-only `/var/cache/agern`, and root never runs a program found via the agents' `PATH`
-(`agern doctor` only looks those up). The checksum guards against corrupt downloads, not against
-a compromised GitHub release; the activity answer is advisory (it decides when, never what).
+(`agern doctor` only looks those up). The signature is made offline, so a compromised GitHub
+release, repository token or CI run cannot get anything installed by itself; the activity answer is advisory (it decides when, never what).
 The upgrade protocol keeps it that way: `/api/internal/upgrade` is host-local and unauthenticated like the activity
-endpoint, so agents on the host can call it, and everything it carries is advisory and validated (a strict version
+endpoint, so other programs on the host can call it (agents cannot), and everything it carries is advisory and validated (a strict version
 pattern, `stable`/`main`, a bounded and cleaned message rendered as text). A faked event can delay or pause work on
 this host, never choose what is installed: root still installs only a checksum-verified release package of the
 configured channel, and the JSON the service sends is built only from checked values. Root never reads the trigger
 file or anything else the server writes; `agern-upgrade.path` lets the `agern` user cause an extra run of the same
 check the timer runs, and nothing else, at most 3 times in 10 minutes (beyond that the path unit stops until the next
 timer run re-arms it; the timer keeps working).
-Sandboxes do not move this boundary: their containers are rootless and owned by `agern`, never
-privileged and never given more than Podman's default rootless capabilities, so they grant nothing
-the `agern` user does not already have — and, since agents run on the host as that user, they also
-take nothing away from it (containing the agent is a later step). The one thing the sandbox unit
-adds is that a process running as `agern` there may use `newuidmap`/`newgidmap` on the range root
-assigned to `agern`: ids that belong to no account (the allocation checks), so mapping them gives
-access to nothing but the containers' own files. An agent can reach the socket and the Podman API
-(it is the same user), and could run its own rootless containers — exactly what `agern` could do
-with `podman` installed and no sandbox unit; no rootful Podman, no `docker` group, no privileged
-helper and no sudo rule exist. Root never runs anything the agent can write on this path: the
-units, `sandbox-service` and the Podman configuration are root-owned package files, `agern sandbox`
-talks to Podman as `agern` (`runuser`), and `agern.env` is parsed as data.
+`agern-runner` may use `newuidmap`/`newgidmap` on the range root assigned to it: ids that belong to no account (the
+allocation checks). No rootful Podman, no `docker` group, no privileged helper and no sudo rule exist. Root never runs
+anything an agent, or either user, can write: units, `runner-*` and the Podman configuration are root-owned package files,
+`agern sandbox` and `agern agent-image` talk to Podman as `agern-runner`, and `agern.env` is parsed as data. A process that
+escapes its container is `agern-runner`'s subordinate id, or at worst that user: it could then read all work trees and the
+credentials of running agents, but not the server's database, master key or configuration.
 
 ## 10. Frontend
 

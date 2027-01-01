@@ -55,7 +55,7 @@ class CodexLogins(
         }
     }
 
-    private class Login(val process: Process, val dir: CodexImageProvider.CallDir) {
+    private class Login(val process: Process, val dir: CodexCall) {
         @Volatile var status = "pending"
         @Volatile var url: String? = null
         @Volatile var code: String? = null
@@ -83,13 +83,13 @@ class CodexLogins(
         cancel(userId)
 
         val dir = try {
-            withContext(Dispatchers.IO) { provider.CallDir() }
+            withContext(Dispatchers.IO) { provider.newCall() }
         } catch (e: Exception) {
             throw ApiException(HttpStatusCode.BadGateway, "codex_login_failed", FAILED)
         }
         val proc = try {
             withContext(Dispatchers.IO) {
-                provider.processBuilder(dir, listOf("login", "--device-auth", "-c", "cli_auth_credentials_store=\"file\"")).start()
+                dir.start(listOf("login", "--device-auth", "-c", "cli_auth_credentials_store=\"file\""))
                     .also { it.outputStream.close() }
             }
         } catch (e: Exception) {

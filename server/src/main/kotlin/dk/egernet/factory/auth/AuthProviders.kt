@@ -17,12 +17,19 @@ import org.jvnet.libpam.PAMException
 import org.slf4j.LoggerFactory
 import java.security.MessageDigest
 
-data class AuthResult(val username: String, val displayName: String)
+/**
+ * A person whose password was right. [anyCase]: the provider takes [username] in any letter case, so every spelling is the
+ * same person ([dk.egernet.factory.db.UserStore.signIn]). [directoryDn]: the normalized DN of their directory entry.
+ */
+data class AuthResult(val username: String, val displayName: String, val anyCase: Boolean = false, val directoryDn: String? = null)
 
 /** A login provider. Returns null for "these credentials are not valid here" (try the next provider). */
 interface AuthProvider {
     val name: String
     fun authenticate(username: String, password: String): AuthResult?
+
+    /** Whether [username] still has an account here that may log in; null when that cannot be told now. */
+    fun exists(username: String): Boolean? = null
 }
 
 private val log = LoggerFactory.getLogger("dk.egernet.factory.auth")
@@ -47,6 +54,22 @@ class AuthService(private val providers: List<AuthProvider>) {
         return null
     }
 
+    /** False only when every provider answers that [username] has no account (any more); null when one cannot tell. */
+    fun exists(username: String): Boolean? {
+        if (!USERNAME_RE.matches(username)) return null
+        val answers = providers.map { p ->
+            try {
+                p.exists(username)
+            } catch (e: Exception) {
+                log.debug("Auth provider {} could not look up {}: {}", p.name, username, e.javaClass.simpleName)
+                null
+            } catch (e: LinkageError) {
+                null
+            }
+        }
+        return if (true in answers) true else if (null in answers || answers.isEmpty()) null else false
+    }
+
     companion object {
         fun fromConfig(cfg: Config): AuthService = AuthService(cfg.authProviders.map {
             when (it) {
@@ -68,6 +91,8 @@ class DevAuthProvider(private val users: Map<String, String>) : AuthProvider {
         val expected = users[username] ?: return null
         return if (MessageDigest.isEqual(expected.toByteArray(), password.toByteArray())) AuthResult(username, username) else null
     }
+
+    override fun exists(username: String) = username in users
 }
 
 /**
@@ -143,7 +168,24 @@ class LdapAuthProvider(private val cfg: LdapConfig) : AuthProvider {
                     conn.getEntry(userDn, "displayName", "cn")?.let { it.getAttributeValue("displayName") ?: it.getAttributeValue("cn") }
                 }.getOrNull()
             }
-            return AuthResult(username, displayName ?: username)
+            return AuthResult(username, displayName ?: username, anyCase = true, directoryDn = DN(userDn).toNormalizedString())
+        }
+    }
+
+    /**
+     * Looked up without the person's password, so only with FACTORY_LDAP_BASE_DN and FACTORY_LDAP_BIND_DN: an anonymous
+     * search may find nothing just because it is not allowed to.
+     */
+    override fun exists(username: String): Boolean? {
+        if (cfg.userDnTemplate != null || cfg.baseDn == null || cfg.bindDn == null) return null
+        connect().use { conn ->
+            conn.bind(cfg.bindDn, cfg.bindPassword ?: "")
+            val res = conn.search(cfg.baseDn, SearchScope.SUB, Filter.create(cfg.userFilter.replace("{0}", Filter.encodeValue(username))), "1.1")
+            if (res.entryCount != 1) return false
+            if (cfg.requiredGroups.isEmpty()) return true
+            val value = if (cfg.groupMemberValue == "uid") username else res.searchEntries.first().dn
+            // The service account may not be allowed to read a group: an exception here is "cannot tell".
+            return cfg.requiredGroups.any { conn.compare(it, cfg.groupMemberAttribute, value).compareMatched() }
         }
     }
 
@@ -201,4 +243,6 @@ class OsAuthProvider(serviceOverride: String?) : AuthProvider {
             pam.dispose()
         }
     }
+
+    override fun exists(username: String): Boolean = org.jvnet.libpam.UnixUser.exists(username)
 }

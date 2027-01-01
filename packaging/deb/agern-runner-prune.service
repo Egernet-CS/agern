@@ -1,0 +1,11 @@
+# Daily clean-up of the runner's unused images ('agern sandbox prune'), started by agern-runner-prune.timer. Podman itself
+# runs as agern-runner. AGERN_SANDBOX_PRUNE_HOURS in /etc/agern/agern.env sets the age (default 168 hours).
+[Unit]
+Description=Agern - remove unused sandbox images
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/agern sandbox prune
+Nice=10
+IOSchedulingClass=idle

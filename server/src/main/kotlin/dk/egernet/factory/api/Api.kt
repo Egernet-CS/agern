@@ -2,10 +2,13 @@ package dk.egernet.factory.api
 
 import dk.egernet.factory.ApiException
 import dk.egernet.factory.AppJson
+import dk.egernet.factory.BlockedRepositoryDto
 import dk.egernet.factory.BuildInfo
+import dk.egernet.factory.RepositoryDecisionRequest
 import dk.egernet.factory.Config
 import dk.egernet.factory.ErrorBody
 import dk.egernet.factory.ErrorDetail
+import dk.egernet.factory.FactoryService
 import dk.egernet.factory.FeedFrame
 import dk.egernet.factory.LoginStepDto
 import dk.egernet.factory.PIPELINE_ROLES
@@ -21,40 +24,45 @@ import dk.egernet.factory.agent.EventBus
 import dk.egernet.factory.agent.FeedItem
 import dk.egernet.factory.agent.INLINE_IMAGE_TYPES
 import io.ktor.utils.io.readAvailable
-import io.ktor.server.request.receiveChannel
 import dk.egernet.factory.agent.requireSafeSegment
 import dk.egernet.factory.badRequest
 import dk.egernet.factory.conflict
 import dk.egernet.factory.db.SessionRecord
 import dk.egernet.factory.db.UserRecord
+import dk.egernet.factory.auth.AuditFrom
+import dk.egernet.factory.auth.DeviceCookies
+import dk.egernet.factory.auth.KnownDevices
+import dk.egernet.factory.auth.WebSessions
+import dk.egernet.factory.db.KnownDevice
 import dk.egernet.factory.db.WebSession
+import dk.egernet.factory.db.iso
+import dk.egernet.factory.stepUpRequired
 import dk.egernet.factory.forbidden
 import dk.egernet.factory.github.GitHubException
 import dk.egernet.factory.notFound
 import dk.egernet.factory.security.Tokens
 import dk.egernet.factory.unauthorized
+import dk.egernet.factory.unknownDevice
 import dk.egernet.factory.tooManyAttempts
 import dk.egernet.factory.unprocessable
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
 import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.defaultForFilePath
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.header
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveText
+import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
@@ -79,7 +87,6 @@ import dk.egernet.factory.mcp.McpAuth
 import dk.egernet.factory.mcp.McpServer
 import io.ktor.server.response.respondTextWriter
 import io.ktor.server.response.respondOutputStream
-import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
@@ -98,11 +105,19 @@ import java.nio.file.Files
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
-const val SESSION_COOKIE = "sf_session"
+/**
+ * The login cookie. Over HTTPS the `__Host-` prefix makes browsers refuse one that is not `Secure`, that another host set or
+ * that covers only a path; on localhost (development) browsers would refuse that prefix itself.
+ */
+fun sessionCookie(cfg: Config) = if (cfg.secureCookies) "__Host-agern_session" else "agern_session"
+
+/** Marks a browser that signed in before ([dk.egernet.factory.auth.DeviceCookies]); gives no access. */
+fun deviceCookie(cfg: Config) = if (cfg.secureCookies) "__Host-agern_device" else "agern_device"
 private val log = LoggerFactory.getLogger("dk.egernet.factory.api")
 
 @Serializable data class LoginReq(val username: String, val password: String)
-@Serializable data class CodeReq(val code: String)
+/** [deviceKey]: the browser's public key; with the second step of a login it makes the computer a known one. */
+@Serializable data class CodeReq(val code: String, val deviceKey: String? = null)
 @Serializable data class ClaudeCredReq(val kind: String, val value: String)
 @Serializable data class GithubTokenReq(val token: String)
 @Serializable data class ImageProviderReq(val provider: String, val model: String, val apiKey: String)
@@ -142,7 +157,11 @@ private suspend fun ApplicationCall.approveReq(): dk.egernet.factory.ApproveReq 
     }
 }
 /** `POST /api/releases/{id}/approve`: [despiteChecks] releases over checks no GitHub rule requires (web only). */
-@Serializable data class ApproveReleaseReq(val despiteChecks: Boolean = false)
+@Serializable data class ApproveReleaseReq(
+    val despiteChecks: Boolean = false,
+    /** [dk.egernet.factory.ReleaseDto.approvalKey] as the owner saw it. */
+    val approvalKey: String? = null,
+)
 private suspend fun ApplicationCall.approveReleaseReq(): ApproveReleaseReq {
     val text = receiveText()
     if (text.isBlank()) return ApproveReleaseReq()
@@ -161,29 +180,49 @@ private suspend fun ApplicationCall.approveReleaseReq(): ApproveReleaseReq {
 @Serializable data class IconFromRepositoryReq(val path: String)
 @Serializable data class HealthDto(val status: String, val version: String, val name: String)
 @Serializable data class ActivityDto(val idle: Boolean, val activeRuns: Int, val busyAgents: Int, val version: String)
-@Serializable data class ProvidersDto(val providers: List<String>, val org: String, val twoFactor: Boolean)
+@Serializable data class ProvidersDto(
+    val providers: List<String>, val org: String, val twoFactor: Boolean,
+    /** Why nobody can log in over this connection, and what to do; null when it is secure. */
+    val insecure: String? = null,
+)
 @Serializable data class RecoveryCodesDto(val recoveryCodes: List<String>)
 
 private val AuthKey = AttributeKey<Pair<WebSession, UserRecord>>("agern.auth")
 
-/** Resolves the cookie session (any stage). Cached per call. */
+/** Resolves the cookie session (any stage); none on a connection that is not secure. Cached per call. */
 private fun ApplicationCall.webSession(s: Services): Pair<WebSession, UserRecord>? {
     attributes.getOrNull(AuthKey)?.let { return it }
-    val cookie = request.cookies[SESSION_COOKIE] ?: return null
+    if (!connection(s.cfg).secure) return null
+    val cookie = request.cookies[sessionCookie(s.cfg)] ?: return null
     val ws = s.webSessions.find(cookie) ?: return null
-    val u = s.users.byId(ws.userId) ?: return null
+    val u = s.users.byId(ws.userId)?.takeIf { it.active } ?: return null
+    // The web UI says when a request came from a page nobody is using: a forgotten tab does not keep its session alive.
+    if (ws.stage == WebSessions.FULL && request.header("X-Agern-Background") != "1") s.webSessions.touch(ws, remote(s))
     return (ws to u).also { attributes.put(AuthKey, it) }
+}
+
+/** The full session (password and second factor) of this request with its user; everything else is unauthenticated. */
+private fun ApplicationCall.requireSession(s: Services): Pair<WebSession, UserRecord> {
+    val (ws, u) = webSession(s) ?: throw unauthorized()
+    if (ws.stage != WebSessions.FULL) throw unauthorized("Two-factor authentication required")
+    // A session from while the second factor was off: they enrol at their next login.
+    if (s.cfg.twoFactorRequired && !u.totpEnabled) throw unauthorized("Log in again to set up two-factor authentication")
+    return ws to u
 }
 
 /**
  * The central auth check. Only a *full* session (password + second factor) gets a user;
  * pending sessions are unauthenticated everywhere except the two TOTP endpoints and logout.
  */
-fun ApplicationCall.requireUser(s: Services): UserRecord {
-    val (ws, u) = webSession(s) ?: throw unauthorized()
-    if (ws.stage != "full") throw unauthorized("Two-factor authentication required")
-    return u
-}
+fun ApplicationCall.requireUser(s: Services): UserRecord = requireSession(s).second
+
+/** Whether this session proved the second factor within the last minutes (docs/ARCHITECTURE.md §4 "Step-up"). */
+private fun ApplicationCall.secondFactorFresh(s: Services): Boolean =
+    !s.cfg.twoFactorRequired || s.webSessions.secondFactorUntil(requireSession(s).first) != null
+
+/** [requireUser] for what a borrowed browser must not do: also asks for a fresh second factor. */
+private fun ApplicationCall.requireStepUp(s: Services): UserRecord =
+    requireUser(s).also { if (!secondFactorFresh(s)) throw stepUpRequired() }
 
 private fun ApplicationCall.requirePending(s: Services, stage: String): UserRecord {
     val (ws, u) = webSession(s) ?: throw unauthorized()
@@ -194,53 +233,84 @@ private fun ApplicationCall.requirePending(s: Services, stage: String): UserReco
 private fun ApplicationCall.requireAdmin(s: Services): UserRecord =
     requireUser(s).also { if (!it.isAdmin) throw forbidden("Admins only") }
 
-private fun ApplicationCall.remote(): String = request.origin.remoteHost
+private fun ApplicationCall.requireAdminStepUp(s: Services): UserRecord =
+    requireAdmin(s).also { if (!secondFactorFresh(s)) throw stepUpRequired() }
 
-/** Headers a reverse proxy adds: a request carrying one came from elsewhere, even when the proxy connects over loopback. */
-private val PROXY_HEADERS = listOf(HttpHeaders.Forwarded, HttpHeaders.XForwardedFor, HttpHeaders.XForwardedHost, "X-Real-IP")
+/** The client's address, as far as it can be trusted ([connection]). */
+private fun ApplicationCall.remote(s: Services): String = connection(s.cfg).address
 
-/** True for a loopback IP literal (127.0.0.0/8, ::1, ::ffff:127.x). Never resolves host names. */
-internal fun isLoopbackAddress(address: String): Boolean {
-    val h = address.trim().removePrefix("[").removeSuffix("]")
-    if (h.equals("localhost", ignoreCase = true)) return true
-    if (h.isEmpty() || !h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return false
-    return runCatching { java.net.InetAddress.getByName(h).isLoopbackAddress }.getOrDefault(false)
+/** The known computer this request was signed by. */
+private val DeviceOfCall = AttributeKey<KnownDevice>("agern.device")
+
+/** Refuses a request that is not signed by a computer its user made known (docs/ARCHITECTURE.md §4 "Known computers"). */
+private fun ApplicationCall.requireKnownDevice(s: Services, proof: String?) {
+    // Without a second factor there is no code to type: development only.
+    if (!s.cfg.twoFactorRequired) return
+    val (ws, u) = requireSession(s)
+    fun refuse(reason: String): ApiException {
+        if (s.knownDevices.worthReporting(ws.id)) audit(s, u, "device_refused", "$reason: ${request.httpMethod.value} ${request.path().take(200)}")
+        return unknownDevice()
+    }
+    when (val c = s.knownDevices.check(proof, request.httpMethod.value, request.uri, ws, remote(s))) {
+        is KnownDevices.Refused -> throw refuse(c.reason)
+        is KnownDevices.Proved -> {
+            attributes.put(ProvedBodyKey, ProvedBody(c.bodySha256) { refuse("another body than was signed") })
+            attributes.put(DeviceOfCall, c.device)
+        }
+    }
 }
 
-/**
- * A caller on this host talking to the server directly: the TCP peer (not `X-Forwarded-For`) is a loopback address
- * and no proxy header is present. Used for host-local operations endpoints (the upgrade timer).
- */
-internal fun ApplicationCall.isDirectLocalCaller(): Boolean =
-    isLoopbackAddress(request.local.remoteAddress) && PROXY_HEADERS.none { request.headers[it] != null }
+/** Makes the computer with [key] known to [user], who just proved the second factor. */
+private fun ApplicationCall.rememberDevice(s: Services, user: UserRecord, key: KnownDevices.Key) {
+    val agent = request.header(HttpHeaders.UserAgent)
+    if (s.knownDevices.add(user.id, key, remote(s), agent)) audit(s, user, "device_added", agent?.take(200))
+}
 
-private fun ApplicationCall.setSessionCookie(cfg: Config, value: String?) {
+private fun ApplicationCall.auditFrom(s: Services) = AuditFrom(remote(s), attributes.getOrNull(AuthKey)?.first?.id)
+
+private fun ApplicationCall.audit(s: Services, u: UserRecord, event: String, detail: String? = null) {
+    val from = auditFrom(s)
+    s.twoFactorStore.audit(u.id, u.username, event, detail, from.remote, from.session)
+}
+
+/** The browser's id when it signed in to [user] before; null for an unknown one. */
+private fun ApplicationCall.knownDevice(s: Services, user: UUID?): String? = s.deviceCookies.deviceOf(request.cookies[deviceCookie(s.cfg)], user)
+
+private fun ApplicationCall.setCookie(cfg: Config, name: String, value: String, maxAge: Long) {
+    // Strict: links to Agern from elsewhere still work, since the page itself needs no cookie and then asks as the same site.
     response.cookies.append(
         Cookie(
-            name = SESSION_COOKIE, value = value ?: "", httpOnly = true, secure = cfg.secureCookies, path = "/",
-            maxAge = if (value == null) 0 else 14 * 24 * 3600, extensions = mapOf("SameSite" to "Lax"),
+            name = name, value = value, httpOnly = true, secure = cfg.secureCookies, path = "/",
+            maxAge = maxAge.toInt(), extensions = mapOf("SameSite" to "Strict"),
         ),
     )
 }
 
 /** Replaces the caller's session (if any) with a new one: the id is rotated on every stage change. */
-private fun ApplicationCall.newSession(s: Services, userId: UUID, stage: String) {
-    request.cookies[SESSION_COOKIE]?.let { s.webSessions.delete(it) }
-    val value = Tokens.random(32)
-    s.webSessions.create(userId, value, stage)
-    setSessionCookie(s.cfg, value)
+private fun ApplicationCall.newSession(s: Services, user: UserRecord, stage: String, secondFactor: Boolean = false) {
+    webSession(s)?.let { (old, _) -> s.webSessions.end(old.id) }
+    val (value, ws) = s.webSessions.create(user.id, stage, remote(s), request.header(HttpHeaders.UserAgent), secondFactor)
+    attributes.put(AuthKey, ws to user)
+    if (stage == WebSessions.FULL) {
+        setCookie(s.cfg, sessionCookie(s.cfg), value, s.cfg.sessionMaxHours * 3600)
+        setCookie(s.cfg, deviceCookie(s.cfg), s.deviceCookies.issue(user.id), DeviceCookies.LIFETIME.toSeconds())
+        audit(s, user, "login", request.header(HttpHeaders.UserAgent)?.take(200))
+    } else {
+        setCookie(s.cfg, sessionCookie(s.cfg), value, WebSessions.PENDING.toSeconds())
+    }
 }
 
-private fun originAllowed(cfg: Config, origin: String?): Boolean {
-    if (origin == null) return true
-    val o = Config.originOf(origin)
-    return o.isNotEmpty() && (o == cfg.publicOrigin || o in cfg.allowedOrigins)
-}
+private fun KnownDevice.toDto(s: Services, currentKey: String?) = dk.egernet.factory.KnownDeviceDto(
+    id.toString(), createdAt.iso(), lastUsedAt.iso(), s.knownDevices.expiresAt(this).iso(), remote, userAgent, keyId == currentKey,
+)
 
-private val SAFE_METHODS = setOf(HttpMethod.Get, HttpMethod.Head, HttpMethod.Options)
+private fun WebSession.toDto(current: UUID) = dk.egernet.factory.WebSessionDto(
+    id.toString(), createdAt.iso(), lastUsedAt.iso(), expiresAt.iso(), remote, userAgent, id == current,
+)
 
 fun Application.installApi(s: Services) {
     val cfg = s.cfg
+    limitBodies { call -> runCatching { call.requireUser(s) }.isSuccess }
     install(ContentNegotiation) { json(AppJson) }
     install(WebSockets) {
         pingPeriod = 30.seconds
@@ -248,8 +318,11 @@ fun Application.installApi(s: Services) {
     }
     install(StatusPages) {
         exception<ApiException> { call, e -> call.respond(e.status, ErrorBody(ErrorDetail(e.code, e.message, e.lockedUntil))) }
-        exception<BadRequestException> { call, _ ->
-            call.respond(HttpStatusCode.BadRequest, ErrorBody(ErrorDetail("bad_request", "Malformed request body or parameters")))
+        exception<BadRequestException> { call, e ->
+            // Ktor wraps what the body limit throws while a request object is read.
+            val limit = generateSequence(e as Throwable?) { it.cause }.take(5).filterIsInstance<ApiException>().firstOrNull()
+            if (limit != null) call.respond(limit.status, ErrorBody(ErrorDetail(limit.code, limit.message, limit.lockedUntil)))
+            else call.respond(HttpStatusCode.BadRequest, ErrorBody(ErrorDetail("bad_request", "Malformed request body or parameters")))
         }
         exception<IllegalArgumentException> { call, e ->
             call.respond(HttpStatusCode.BadRequest, ErrorBody(ErrorDetail("bad_request", e.message ?: "Bad request")))
@@ -259,25 +332,14 @@ fun Application.installApi(s: Services) {
             call.respond(HttpStatusCode.InternalServerError, ErrorBody(ErrorDetail("internal_error", "Internal server error")))
         }
     }
-    // CSRF guard + Origin check for mutating API requests and WebSocket upgrades.
-    install(createApplicationPlugin("AgernRequestGuard") {
-        onCall { call ->
-            val path = call.request.path()
-            if (!path.startsWith("/api/")) return@onCall
-            val isWs = path.startsWith("/api/ws/")
-            val mutating = call.request.httpMethod !in SAFE_METHODS
-            if ((mutating || isWs) && !originAllowed(cfg, call.request.header(HttpHeaders.Origin))) {
-                call.respond(HttpStatusCode.Forbidden, ErrorBody(ErrorDetail("bad_origin", "Origin not allowed")))
-                return@onCall
-            }
-            if (mutating && call.request.header("X-Factory-Request") != "1") {
-                call.respond(HttpStatusCode.Forbidden, ErrorBody(ErrorDetail("csrf", "Missing X-Factory-Request header")))
-            }
-        }
-    })
+    install(SecurityHeaders) { config = cfg }
+    install(OriginGuard) { config = cfg }
 
     routing {
         route("/api") {
+            // On the route, not on the path as it was spelled: the router also accepts `//api/…` and `/%61pi/…`.
+            install(CsrfGuard)
+            install(DeviceGuard) { requireKnownDevice = { call, proof -> call.requireKnownDevice(s, proof) } }
             get("/health") { call.respond(HealthDto("ok", BuildInfo.version, "agern")) }
             // Host-local, unauthenticated: is a restart safe now? Read by `agern upgrade` / the upgrade timer
             // (docs/ARCHITECTURE.md §9). Anyone else gets the generic 404.
@@ -292,8 +354,9 @@ fun Application.installApi(s: Services) {
             // nothing sent here decides what is installed. Anyone else gets the generic 404.
             post("/internal/upgrade") {
                 if (!call.isDirectLocalCaller()) throw notFound("No such API endpoint")
+                val text = call.receiveText()
                 val req = try {
-                    AppJson.decodeFromString(dk.egernet.factory.UpgradeReportReq.serializer(), call.receiveText())
+                    AppJson.decodeFromString(dk.egernet.factory.UpgradeReportReq.serializer(), text)
                 } catch (e: kotlinx.serialization.SerializationException) {
                     throw badRequest("The body must be a JSON object with event, version, channel and message")
                 } catch (e: IllegalArgumentException) {
@@ -305,7 +368,7 @@ fun Application.installApi(s: Services) {
                 if (!call.isDirectLocalCaller()) throw notFound("No such API endpoint")
                 call.respond(withContext(Dispatchers.IO) { s.upgradeGate.status() })
             }
-            get("/auth/providers") { call.respond(ProvidersDto(s.auth.names, cfg.githubOrg, cfg.twoFactorRequired)) }
+            get("/auth/providers") { call.respond(ProvidersDto(s.auth.names, cfg.githubOrg, cfg.twoFactorRequired, if (call.connection(cfg).secure) null else httpsRequired(cfg).message)) }
             get("/config") {
                 call.requireUser(s)
                 call.respond(
@@ -329,6 +392,7 @@ fun Application.installApi(s: Services) {
             runRoutes(s)
             releaseRoutes(s)
             sessionRoutes(s)
+            confirmationRoutes(s)
             imageRoutes(s)
             adminRoutes(s)
             wsRoutes(s)
@@ -344,7 +408,14 @@ fun Application.installApi(s: Services) {
             val bearer = call.request.header(HttpHeaders.Authorization)?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(7)?.trim()
             // Authentication (and the throttle for unknown bearers) completes before anything is answered or streamed; a
             // reverse proxy in front is fine (personal tokens arrive through FACTORY_PUBLIC_URL).
-            val grant = when (val a = s.mcp.authenticate(bearer, call.remote())) {
+            if (bearer?.startsWith(dk.egernet.factory.mcp.McpAuthenticator.PREFIX) == true && !call.connection(cfg).secure) {
+                // Sent in the clear, so it may have been read on the way; the next one must not be.
+                call.respondText(
+                    s.mcp.authError(McpAuth.Unauthorized(httpsRequired(cfg).message)), ContentType.Application.Json, HttpStatusCode.Forbidden,
+                )
+                return@post
+            }
+            val grant = when (val a = s.mcp.authenticate(bearer, call.remote(s))) {
                 is McpAuth.Granted -> a.grant
                 is McpAuth.Unauthorized -> {
                     call.respondText(s.mcp.authError(a), ContentType.Application.Json, HttpStatusCode.Unauthorized)
@@ -357,6 +428,7 @@ fun Application.installApi(s: Services) {
                     return@post
                 }
             }
+            call.allowBody(MCP_BODY_MAX)
             val request = call.receiveText()
             val pending = call.async { s.mcp.handle(grant, request) }
             val early = withTimeoutOrNull(cfg.mcpStreamAfterMs) { pending.await() }
@@ -425,36 +497,48 @@ private suspend fun streamMcpAnswer(
 
 private fun Route.authRoutes(s: Services) {
     post("/auth/login") {
+        if (!call.connection(s.cfg).secure) throw httpsRequired(s.cfg)
         val req = call.receive<LoginReq>()
         val username = req.username.trim()
-        val remote = call.remote()
-        // Rate limit (per username and per client address) before any password is checked.
-        s.loginThrottle.lockedUntil(username, remote)?.let { until ->
-            throw tooManyAttempts("Too many failed sign-in attempts. Try again after $until.", until)
-        }
-        val res = withContext(Dispatchers.IO) { s.auth.authenticate(username, req.password) }
-        if (res == null) {
-            val userId = s.users.byUsername(username)?.id
-            s.twoFactorStore.audit(userId, username.take(64), "login_failed", null, remote)
-            for (lock in s.loginThrottle.recordFailure(username, remote)) {
-                s.twoFactorStore.audit(userId, username.take(64), "login_locked", "${lock.key} until ${lock.until}", remote)
+        val from = AuditFrom(call.remote(s))
+        val known = withContext(Dispatchers.IO) { s.users.byUsernameAnyCase(username) }
+        // Counted before any password is checked, so tries at the same time cannot outnumber the limits.
+        val res = s.loginThrottle.begin(username, call.remote(s), call.knownDevice(s, known?.id)).use { attempt ->
+            attempt.refusedUntil?.let { until -> throw tooManyAttempts("Too many failed sign-in attempts. Try again after $until.", until) }
+            val res = withContext(Dispatchers.IO) { s.auth.authenticate(username, req.password) }
+            if (res == null) {
+                s.twoFactorStore.audit(known?.id, username.take(64), "login_failed", null, from.remote)
+                for (lock in attempt.failed()) {
+                    s.twoFactorStore.audit(known?.id, username.take(64), "login_locked", "${lock.key} until ${lock.until}", from.remote)
+                }
+                delay(attempt.delay().toMillis())
+                throw ApiException(HttpStatusCode.Unauthorized, "invalid_credentials", "Wrong username or password")
             }
-            delay(s.loginThrottle.failureDelay(username).toMillis())
-            throw ApiException(HttpStatusCode.Unauthorized, "invalid_credentials", "Wrong username or password")
+            attempt.succeeded()
+            res
         }
-        s.loginThrottle.recordSuccess(username)
-        val user = s.users.upsertOnLogin(res.username, res.displayName, res.username in s.cfg.admins)
+        val user = withContext(Dispatchers.IO) {
+            s.users.signIn(res) { name -> s.cfg.admins.any { it.equals(name, ignoreCase = res.anyCase) } }
+        }
+        if (user == null) {
+            s.twoFactorStore.audit(null, res.username, "login_refused", "another account has this name in other letter case", from.remote)
+            throw forbidden("Another account has this name in other letter case. Ask an administrator.")
+        }
+        if (user.disabledAt != null) {
+            s.twoFactorStore.audit(user.id, user.username, "login_refused", "the account is closed", from.remote)
+            throw forbidden("This account is closed. Ask an administrator.")
+        }
         val step = when {
             !s.cfg.twoFactorRequired -> {
-                call.newSession(s, user.id, "full")
+                call.newSession(s, user, WebSessions.FULL)
                 LoginStepDto(next = "done", user = user.toDto())
             }
             user.totpEnabled -> {
-                call.newSession(s, user.id, "totp")
+                call.newSession(s, user, "totp")
                 LoginStepDto(next = "totp")
             }
             else -> {
-                call.newSession(s, user.id, "enroll")
+                call.newSession(s, user, "enroll")
                 s.twoFactor.startEnrolment(user)
             }
         }
@@ -463,50 +547,158 @@ private fun Route.authRoutes(s: Services) {
     post("/auth/totp") {
         val user = call.requirePending(s, "totp")
         val req = call.receive<CodeReq>()
-        withContext(Dispatchers.IO) { s.twoFactor.verifyLogin(user, req.code, call.remote()) }
-        call.newSession(s, user.id, "full")
+        val key = req.deviceKey?.let(KnownDevices.Key::of)
+        val bucket = call.knownDevice(s, user.id)?.let { "device:${user.id}:$it" }
+        withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), bucket) }
+        call.newSession(s, user, WebSessions.FULL, secondFactor = true)
+        key?.let { call.rememberDevice(s, user, it) }
         call.respond(LoginStepDto(next = "done", user = s.users.byId(user.id)!!.toDto()))
     }
     post("/auth/totp/enroll") {
         val user = call.requirePending(s, "enroll")
         val req = call.receive<CodeReq>()
-        val codes = withContext(Dispatchers.IO) { s.twoFactor.confirmEnrolment(user, req.code, call.remote()) }
-        call.newSession(s, user.id, "full")
+        val key = req.deviceKey?.let(KnownDevices.Key::of)
+        val codes = withContext(Dispatchers.IO) { s.twoFactor.confirmEnrolment(user, req.code, call.auditFrom(s)) }
+        call.newSession(s, user, WebSessions.FULL, secondFactor = true)
+        key?.let { call.rememberDevice(s, user, it) }
         call.respond(LoginStepDto(next = "done", user = s.users.byId(user.id)!!.toDto(), recoveryCodes = codes))
     }
-    post("/auth/logout") {
-        call.request.cookies[SESSION_COOKIE]?.let { s.webSessions.delete(it) }
-        call.setSessionCookie(s.cfg, null)
+    // Proves the second factor again in a full session (docs/ARCHITECTURE.md §4 "Step-up"); the session keeps its id.
+    post("/auth/step-up") {
+        val (ws, user) = call.requireSession(s)
+        val req = call.receive<CodeReq>()
+        if (s.cfg.twoFactorRequired) {
+            withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), "session:${ws.id}") }
+            s.webSessions.secondFactorProved(ws.id)
+            call.audit(s, user, "step_up")
+        }
         call.respond(HttpStatusCode.NoContent)
+    }
+    // What a browser needs before it can sign its requests (docs/ARCHITECTURE.md §4 "Known computers").
+    get("/auth/device") {
+        val (ws, user) = call.requireSession(s)
+        val known = !s.cfg.twoFactorRequired || s.knownDevices.find(user.id, call.request.queryParameters["key"]) != null
+        call.respond(dk.egernet.factory.DeviceStateDto(ws.id.toString(), s.clock.instant().toEpochMilli(), known))
+    }
+    // Makes this computer known. The code also counts as a step-up: it was typed just now, in this session.
+    post("/auth/device") {
+        val (ws, user) = call.requireSession(s)
+        val req = call.receive<CodeReq>()
+        val key = KnownDevices.Key.of(req.deviceKey ?: throw badRequest("deviceKey is required"))
+        if (s.cfg.twoFactorRequired) {
+            withContext(Dispatchers.IO) { s.twoFactor.verify(user, req.code, call.auditFrom(s), "session:${ws.id}") }
+            s.webSessions.secondFactorProved(ws.id)
+            call.rememberDevice(s, user, key)
+        }
+        call.respond(HttpStatusCode.NoContent)
+    }
+    post("/auth/logout") {
+        call.webSession(s)?.let { (ws, u) ->
+            s.webSessions.end(ws.id)
+            if (ws.stage == WebSessions.FULL) call.audit(s, u, "logout")
+        }
+        call.setCookie(s.cfg, sessionCookie(s.cfg), "", 0)
+        call.respond(HttpStatusCode.NoContent)
+    }
+}
+
+/** Ends the caller's other sessions and forgets their other computers after a change of how they sign in. */
+private fun ApplicationCall.endOtherSessions(s: Services, why: String) {
+    val (ws, u) = requireSession(s)
+    val n = s.webSessions.endAll(u.id, keep = ws.id)
+    if (n > 0) audit(s, u, "sessions_ended", "$n other(s): $why")
+    forgetDevices(s, u, why, keep = attributes.getOrNull(DeviceOfCall)?.keyId)
+}
+
+private fun ApplicationCall.forgetDevices(s: Services, u: UserRecord, why: String, keep: String? = null) {
+    val n = s.knownDevices.removeAll(u.id, keep)
+    if (n > 0) audit(s, u, "device_removed", "$n: $why")
+}
+
+private fun Route.webSessionRoutes(s: Services) {
+    get("/me/sessions") {
+        val (ws, u) = call.requireSession(s)
+        call.respond(s.webSessions.list(u.id).map { it.toDto(ws.id) })
+    }
+    delete("/me/sessions/{id}") {
+        val (ws, u) = call.requireSession(s)
+        val target = s.webSessions.list(u.id).firstOrNull { it.id == uuidParam("id") } ?: throw notFound("Session not found")
+        s.webSessions.end(target.id)
+        call.audit(s, u, "session_ended", "session ${target.id}")
+        if (target.id == ws.id) call.setCookie(s.cfg, sessionCookie(s.cfg), "", 0)
+        call.respond(HttpStatusCode.NoContent)
+    }
+    // Sign out everywhere, here too.
+    delete("/me/sessions") {
+        val (_, u) = call.requireSession(s)
+        val n = s.webSessions.endAll(u.id)
+        call.audit(s, u, "sessions_ended", "$n: signed out everywhere")
+        call.forgetDevices(s, u, "signed out everywhere")
+        call.setCookie(s.cfg, sessionCookie(s.cfg), "", 0)
+        call.respond(HttpStatusCode.NoContent)
+    }
+    get("/me/devices") {
+        val u = call.requireUser(s)
+        val key = call.request.queryParameters["key"]
+        call.respond(s.knownDevices.list(u.id).map { it.toDto(s, key) })
+    }
+    delete("/me/devices/{id}") {
+        val u = call.requireUser(s)
+        val d = s.knownDevices.remove(u.id, uuidParam("id")) ?: throw notFound("Computer not found")
+        call.audit(s, u, "device_removed", d.userAgent?.take(200))
+        call.respond(HttpStatusCode.NoContent)
+    }
+    // A new authenticator app: the old one works until the new one's code is confirmed.
+    post("/me/two-factor") {
+        val u = call.requireStepUp(s)
+        call.response.header(HttpHeaders.CacheControl, "no-store")
+        call.respond(withContext(Dispatchers.IO) { s.twoFactor.startEnrolment(u) })
+    }
+    post("/me/two-factor/confirm") {
+        val u = call.requireStepUp(s)
+        val req = call.receive<CodeReq>()
+        val bucket = "session:${call.requireSession(s).first.id}"
+        val codes = withContext(Dispatchers.IO) { s.twoFactor.confirmEnrolment(u, req.code, call.auditFrom(s), bucket) }
+        call.endOtherSessions(s, "new second factor")
+        call.respond(RecoveryCodesDto(codes))
     }
 }
 
 /** At most this many personal MCP tokens that are not revoked, per user. */
 private const val MAX_MCP_TOKENS = 50
 
+/** Rows per page of the audit log. */
+private const val AUDIT_PAGE = 100
+
+/** The largest `POST /mcp` body, read only after the token was accepted. */
+private const val MCP_BODY_MAX = 8L * 1024 * 1024
+
 private fun Route.meRoutes(s: Services) {
     val cfg = s.cfg
     get("/me") { call.respond(call.requireUser(s).toDto()) }
+    webSessionRoutes(s)
     put("/me/claude-credential") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         val req = call.receive<ClaudeCredReq>()
         if (req.kind !in setOf("oauth_token", "api_key")) throw badRequest("kind must be oauth_token or api_key")
         val v = req.value.trim()
         if (v.isEmpty() || v.length > 4096 || v.any { it.isWhitespace() }) throw unprocessable("The credential looks malformed")
         s.users.setClaude(u.id, req.kind, s.box.encrypt(v, u.username))
+        call.audit(s, u, "claude_credential_set", req.kind)
         s.bus.emitFeed(FeedItem.Usage(u.id))
         call.respond(s.users.byId(u.id)!!.toDto())
     }
     delete("/me/claude-credential") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         s.users.setClaude(u.id, null, null)
+        call.audit(s, u, "claude_credential_removed")
         s.bus.emitFeed(FeedItem.Usage(u.id))
         call.respond(s.users.byId(u.id)!!.toDto())
     }
     // The caller's own Claude usage; there is deliberately no way to name another user (also not for admins).
     get("/me/usage") { call.respond(s.usage.usage(call.requireUser(s))) }
     put("/me/github-token") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         val token = call.receive<GithubTokenReq>().token.trim()
         if (token.isEmpty() || token.length > 1024 || token.any { it.isWhitespace() }) throw unprocessable("The token looks malformed", "github_token_invalid")
         val gh = try {
@@ -518,11 +710,13 @@ private fun Route.meRoutes(s: Services) {
         }
         s.users.setGithub(u.id, gh.login, s.box.encrypt(token, u.username), dk.egernet.factory.github.githubTokenKind(token, gh.scopes), gh.scopes)
         s.access.invalidate(u.id)
+        call.audit(s, u, "github_token_set", "GitHub user ${gh.login}")
         call.respond(s.users.byId(u.id)!!.toDto())
     }
     delete("/me/github-token") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         s.users.setGithub(u.id, null, null)
+        call.audit(s, u, "github_token_removed")
         s.access.invalidate(u.id)
         call.respond(s.users.byId(u.id)!!.toDto())
     }
@@ -530,9 +724,16 @@ private fun Route.meRoutes(s: Services) {
     put("/me/image-provider") {
         val u = call.requireUser(s)
         val req = call.receive<ImageProviderReq>()
-        call.respond(s.images.save(u, req.provider, req.model, req.apiKey).toDto())
+        val saved = s.images.save(u, req.provider, req.model, req.apiKey)
+        call.audit(s, u, "image_provider_set", req.provider.take(60))
+        call.respond(saved.toDto())
     }
-    delete("/me/image-provider") { call.respond(s.images.remove(call.requireUser(s)).toDto()) }
+    delete("/me/image-provider") {
+        val u = call.requireUser(s)
+        val saved = s.images.remove(u)
+        call.audit(s, u, "image_provider_removed")
+        call.respond(saved.toDto())
+    }
     // The Codex device login (docs/ARCHITECTURE.md §4 "Codex login"): the URL and code go only to their owner.
     post("/me/image-provider/codex/login") {
         val u = call.requireUser(s)
@@ -561,16 +762,15 @@ private fun Route.meRoutes(s: Services) {
         call.respond(s.mcpTokens.listForUser(u.id).map { it.toDto(s.clock.instant()) })
     }
     post("/me/mcp-tokens") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         val req = call.receive<dk.egernet.factory.CreateMcpTokenReq>()
         val name = req.name.trim()
         if (name.isEmpty() || name.length > 60 || name.any { it.isISOControl() }) {
             throw badRequest("name must be 1 to 60 characters without control characters")
         }
-        val expiresInDays = req.expiresInDays
-        if (expiresInDays != null && expiresInDays !in 1..366) throw badRequest("expiresInDays must be between 1 and 366, or null")
-        val repo = requireSafeSegment(req.repo.trim(), "repository name")
-        withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
+        val expiresInDays = req.expiresInDays?.takeIf { it in 1..366 } ?: throw badRequest("expiresInDays is required: between 1 and 366")
+        val given = requireSafeSegment(req.repo.trim(), "repository name")
+        val repo = withContext(Dispatchers.IO) { s.access.requireVisible(u, given); s.access.canonicalRepo(u, given) }
         if (s.mcpTokens.countActive(u.id) >= MAX_MCP_TOKENS) {
             throw conflict("You have $MAX_MCP_TOKENS tokens; revoke one first", "too_many_mcp_tokens")
         }
@@ -580,9 +780,9 @@ private fun Route.meRoutes(s: Services) {
         val secret = dk.egernet.factory.mcp.McpAuthenticator.newToken()
         val now = s.clock.instant()
         val rec = s.mcpTokens.create(
-            u.id, repo, name, Tokens.sha256Hex(secret), now, expiresInDays?.let { now.plus(java.time.Duration.ofDays(it.toLong())) },
+            u.id, repo, name, Tokens.sha256Hex(secret), now, now.plus(java.time.Duration.ofDays(expiresInDays.toLong())), req.mayStartWork,
         )
-        s.twoFactorStore.audit(u.id, u.username, "mcp_token_created", "\"$name\" for $repo", call.remote())
+        call.audit(s, u, "mcp_token_created", "\"$name\" for $repo, expires ${rec.expiresAt}${if (req.mayStartWork) ", may start work" else ""}")
         log.info("User {} created personal MCP token {} (\"{}\") for {}", u.username, rec.id, name, repo)
         call.response.header(HttpHeaders.CacheControl, "no-store")
         call.respond(
@@ -595,21 +795,27 @@ private fun Route.meRoutes(s: Services) {
     delete("/me/mcp-tokens/{id}") {
         val u = call.requireUser(s)
         val rec = s.mcpTokens.revoke(uuidParam("id"), s.clock.instant(), userId = u.id) ?: throw notFound("Token not found")
-        s.twoFactorStore.audit(u.id, u.username, "mcp_token_revoked", "\"${rec.name}\" for ${rec.repo}", call.remote())
+        call.audit(s, u, "mcp_token_revoked", "\"${rec.name}\" for ${rec.repo}")
         log.info("User {} revoked personal MCP token {} (\"{}\")", u.username, rec.id, rec.name)
         call.respond(s.mcpTokens.listForUser(u.id).map { it.toDto(s.clock.instant()) })
     }
     post("/me/recovery-codes") {
         val u = call.requireUser(s)
         val req = call.receive<CodeReq>()
-        val codes = withContext(Dispatchers.IO) { s.twoFactor.regenerateRecoveryCodes(u, req.code, call.remote()) }
+        val codes = withContext(Dispatchers.IO) { s.twoFactor.regenerateRecoveryCodes(u, req.code, call.auditFrom(s), "session:${call.requireSession(s).first.id}") }
+        call.endOtherSessions(s, "new recovery codes")
         call.respond(RecoveryCodesDto(codes))
     }
 }
 
 // ------------------------------------------------------------------ projects, issues, runs
 
-private fun RoutingContext.repoParam(): String = requireSafeSegment(call.parameters["repo"] ?: "", "repository name")
+/** The project in the route as GitHub spells it ([dk.egernet.factory.github.Access.canonicalRepo]); for a full session only. */
+private suspend fun RoutingContext.repoParam(s: Services): String {
+    val user = call.requireUser(s)
+    val given = requireSafeSegment(call.parameters["repo"] ?: "", "repository name")
+    return withContext(Dispatchers.IO) { s.access.canonicalRepo(user, given) }
+}
 private fun RoutingContext.uuidParam(name: String): UUID =
     call.parameters[name]?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: throw notFound("Not found")
 
@@ -624,129 +830,164 @@ private fun Route.projectRoutes(s: Services) {
         val u = call.requireUser(s)
         val req = call.receive<dk.egernet.factory.CreateProjectReq>()
         val created = s.factory.createProject(u, req)
-        s.twoFactorStore.audit(u.id, u.username, "project_created", created.auditDetail, call.remote())
+        call.audit(s, u, "project_created", created.auditDetail)
         log.info("User {} created the repository {}", u.username, created.auditDetail)
         call.respond(HttpStatusCode.Created, created.project)
     }
-    get("/projects/{repo}") { call.respond(s.factory.getProject(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}") { call.respond(s.factory.getProject(call.requireUser(s), repoParam(s))) }
     get("/projects/{repo}/issues") {
         val u = call.requireUser(s)
-        call.respond(s.factory.listIssues(u, repoParam(), call.request.queryParameters["state"] ?: "open"))
+        call.respond(s.factory.listIssues(u, repoParam(s), call.request.queryParameters["state"] ?: "open"))
     }
     get("/projects/{repo}/issues/{number}") {
         val u = call.requireUser(s)
         val n = call.parameters["number"]?.toIntOrNull() ?: throw notFound("Issue not found")
-        call.respond(s.factory.getIssue(u, repoParam(), n))
+        call.respond(s.factory.getIssue(u, repoParam(s), n))
     }
     post("/projects/{repo}/issues") {
         val u = call.requireUser(s)
         val req = call.receive<CreateIssueReq>()
-        call.respond(HttpStatusCode.Created, s.factory.createIssue(u, repoParam(), req.title, req.body, req.kind))
+        call.respond(HttpStatusCode.Created, s.factory.createIssue(u, repoParam(s), req.title, req.body, req.kind))
     }
     get("/projects/{repo}/runs") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(s.factory.listRuns(u, repo, activeOnly = false))
     }
     // Member labels of a workspace project (docs/ARCHITECTURE.md §5 "Member labels"), with the caller's own token.
     post("/projects/{repo}/workspace/labels") {
-        call.respond(s.factory.createMemberLabels(call.requireUser(s), repoParam()))
+        call.respond(s.factory.createMemberLabels(call.requireUser(s), repoParam(s)))
     }
     post("/projects/{repo}/runs") {
         val u = call.requireUser(s)
         val req = call.receive<CreateRunReq>()
-        call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(), req.issueNumber, null))
+        call.respond(HttpStatusCode.Created, s.factory.startRun(u, repoParam(s), req.issueNumber, null))
     }
     // A review run of a pull request a person opened on GitHub (docs/ARCHITECTURE.md §6 "Review runs").
     post("/projects/{repo}/review-runs") {
         val u = call.requireUser(s)
         val req = call.receive<CreateReviewRunReq>()
-        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(), req.prNumber, null))
+        call.respond(HttpStatusCode.Created, s.factory.startReviewRun(u, repoParam(s), req.prNumber, null))
     }
     // Sandbox definition and its approval (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
-    get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/sandbox") { call.respond(s.sandboxes.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/sandbox/approval") {
-        val u = call.requireUser(s)
-        val repo = repoParam()
+        val u = call.requireStepUp(s)
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
-        call.respond(s.sandboxes.approve(u, repo, req.sha256))
+        val status = s.sandboxes.approve(u, repo, req.sha256)
+        call.audit(s, u, "sandbox_approved", "$repo, definition ${req.sha256.trim().take(64)}")
+        call.respond(status)
     }
-    delete("/projects/{repo}/sandbox/approval") { call.respond(s.sandboxes.revoke(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/sandbox/approval") {
+        val u = call.requireUser(s)
+        val repo = repoParam(s)
+        val status = s.sandboxes.revoke(u, repo)
+        call.audit(s, u, "sandbox_revoked", repo)
+        call.respond(status)
+    }
     // Deploy targets, their approval and the project's key (docs/DEPLOY.md, docs/ARCHITECTURE.md §8).
-    get("/projects/{repo}/deploy") { call.respond(s.deploys.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/deploy") { call.respond(s.deploys.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/deploy/approval") {
-        val u = call.requireUser(s)
-        val repo = repoParam()
+        val u = call.requireStepUp(s)
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
-        call.respond(s.deploys.approve(u, repo, req.sha256))
+        val status = s.deploys.approve(u, repo, req.sha256)
+        call.audit(s, u, "deploy_approved", "$repo, definition ${req.sha256.trim().take(64)}")
+        call.respond(status)
     }
-    delete("/projects/{repo}/deploy/approval") { call.respond(s.deploys.revoke(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/deploy/key") { call.respond(s.deploys.generateKey(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/deploy/key/rotate") { call.respond(s.deploys.rotateKey(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/deploy/approval") {
+        val u = call.requireUser(s)
+        val repo = repoParam(s)
+        val status = s.deploys.revoke(u, repo)
+        call.audit(s, u, "deploy_revoked", repo)
+        call.respond(status)
+    }
+    post("/projects/{repo}/deploy/key") {
+        val u = call.requireStepUp(s)
+        val repo = repoParam(s)
+        val status = s.deploys.generateKey(u, repo)
+        call.audit(s, u, "deploy_key_created", repo)
+        call.respond(status)
+    }
+    post("/projects/{repo}/deploy/key/rotate") {
+        val u = call.requireStepUp(s)
+        val repo = repoParam(s)
+        val status = s.deploys.rotateKey(u, repo)
+        call.audit(s, u, "deploy_key_rotated", repo)
+        call.respond(status)
+    }
     post("/projects/{repo}/deploy/targets/{name}/check") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val name = call.parameters["name"].orEmpty()
         call.respond(s.deploys.check(u, repo, name))
     }
     // The sandbox VM, its approval, check and lease (docs/SANDBOX-VMS.md, docs/ARCHITECTURE.md §8).
-    get("/projects/{repo}/sandbox-vm") { call.respond(s.sandboxVms.status(call.requireUser(s), repoParam())) }
+    get("/projects/{repo}/sandbox-vm") { call.respond(s.sandboxVms.status(call.requireUser(s), repoParam(s))) }
     post("/projects/{repo}/sandbox-vm/approval") {
-        val u = call.requireUser(s)
-        val repo = repoParam()
+        val u = call.requireStepUp(s)
+        val repo = repoParam(s)
         val req = call.receive<ApproveSandboxReq>()
         if (!Regex("^[0-9a-fA-F]{64}$").matches(req.sha256.trim())) throw badRequest("sha256 must be 64 hex digits")
-        call.respond(s.sandboxVms.approve(u, repo, req.sha256))
+        val status = s.sandboxVms.approve(u, repo, req.sha256)
+        call.audit(s, u, "sandbox_vm_approved", "$repo, definition ${req.sha256.trim().take(64)}")
+        call.respond(status)
     }
-    delete("/projects/{repo}/sandbox-vm/approval") { call.respond(s.sandboxVms.revoke(call.requireUser(s), repoParam())) }
-    post("/projects/{repo}/sandbox-vm/check") { call.respond(s.sandboxVms.check(call.requireUser(s), repoParam())) }
-    delete("/projects/{repo}/sandbox-vm/lease") { call.respond(s.sandboxVms.forceRelease(call.requireUser(s), repoParam())) }
+    delete("/projects/{repo}/sandbox-vm/approval") {
+        val u = call.requireUser(s)
+        val repo = repoParam(s)
+        val status = s.sandboxVms.revoke(u, repo)
+        call.audit(s, u, "sandbox_vm_revoked", repo)
+        call.respond(status)
+    }
+    post("/projects/{repo}/sandbox-vm/check") { call.respond(s.sandboxVms.check(call.requireUser(s), repoParam(s))) }
+    delete("/projects/{repo}/sandbox-vm/lease") { call.respond(s.sandboxVms.forceRelease(call.requireUser(s), repoParam(s))) }
     projectFileRoutes(s)
     // Project icons (docs/ARCHITECTURE.md §8 "Project icons"): admins set them, everyone who sees the repo sees them.
     put("/projects/{repo}/icon") {
         val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         call.respond(
             s.factory.setProjectIcon(u, repo) {
                 val declared = call.request.header(HttpHeaders.ContentLength)?.toLongOrNull()
                 if (declared != null && declared > ProjectIcons.MAX_BYTES) throw ProjectIcons.tooLarge()
                 // Enforced while streaming: never more than the limit is buffered.
-                readLimited(call.receiveChannel(), ProjectIcons.MAX_BYTES) ?: throw ProjectIcons.tooLarge()
+                call.receiveUploadBytes(ProjectIcons.MAX_BYTES) ?: throw ProjectIcons.tooLarge()
             },
         )
     }
     // A one-time copy of an image file on the repository's default branch, read with the admin's own token.
     post("/projects/{repo}/icon/from-repository") {
         val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<IconFromRepositoryReq>()
         call.respond(s.factory.setProjectIconFromRepository(u, repo, req.path))
     }
     // Project settings (docs/ARCHITECTURE.md §6 "Merge policy"): admins set them, everyone who sees the repo sees them.
     put("/projects/{repo}/settings") {
-        val u = call.requireAdmin(s)
-        val repo = repoParam()
+        val u = call.requireAdminStepUp(s)
+        val repo = repoParam(s)
         val req = call.receive<ProjectSettingsReq>()
-        call.respond(s.factory.setProjectSettings(u, repo, req))
+        val saved = s.factory.setProjectSettings(u, repo, req)
+        call.audit(s, u, "project_settings_changed", "$repo: ${AppJson.encodeToString(ProjectSettingsReq.serializer(), req)}")
+        call.respond(saved)
     }
     delete("/projects/{repo}/icon") {
         val u = call.requireAdmin(s)
-        call.respond(s.factory.deleteProjectIcon(u, repoParam()))
+        call.respond(s.factory.deleteProjectIcon(u, repoParam(s)))
     }
     get("/projects/{repo}/icon") {
         val u = call.requireUser(s)
-        val m = s.factory.visibleProjectIcon(u, repoParam())
+        val m = s.factory.visibleProjectIcon(u, repoParam(s))
         val bytes = s.factory.projectIconData(m.repo)
         // Only the four raster types and validated SVGs are ever served; an SVG gets a CSP without any network access.
         if (bytes == null || m.mediaType !in ProjectIcons.STORED_TYPES) throw notFound("Icon not found")
-        // Immutable only for the current version's URL; a stale or missing `v` must revalidate.
-        val current = call.request.queryParameters["v"] == ProjectIcons.version(m.sha256)
         call.respondStoredFile(
             bytes, m.mediaType, "inline", "${m.repo}-icon.${ProjectIcons.extension(m.mediaType)}",
-            cacheControl = if (current) IMMUTABLE else "private, no-cache",
             csp = if (m.mediaType == SvgIcons.MEDIA_TYPE) ProjectIcons.SVG_CSP else STORED_FILE_CSP,
         )
     }
@@ -758,12 +999,12 @@ private fun Route.projectFileRoutes(s: Services) {
     val pf = s.projectFiles
     get("/projects/{repo}/files") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         call.respond(withContext(Dispatchers.IO) { pf.list(u, repo) })
     }
     post("/projects/{repo}/file-uploads") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         // Visibility and rights before the body is read.
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         val req = call.receive<dk.egernet.factory.CreateProjectFileUploadReq>()
@@ -772,55 +1013,55 @@ private fun Route.projectFileRoutes(s: Services) {
     }
     get("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         call.respond(withContext(Dispatchers.IO) { pf.upload(u, repo, id) })
     }
     put("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         val offset = call.request.queryParameters["offset"]?.toLongOrNull()?.takeIf { it >= 0 }
             ?: throw badRequest("offset must be the number of bytes the upload has received")
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         // Streamed straight to the part file through a fixed buffer; never the whole body in memory.
-        val body = call.receiveChannel().toInputStream()
+        val body = call.receiveUploadStream()
         call.respond(withContext(Dispatchers.IO) { body.use { pf.append(u, repo, id, offset, it) } })
     }
     post("/projects/{repo}/file-uploads/{id}/complete") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
-        call.respond(withContext(Dispatchers.IO) { pf.complete(u, repo, id, call.remote()) })
+        call.respond(withContext(Dispatchers.IO) { pf.complete(u, repo, id, call.remote(s)) })
     }
     delete("/projects/{repo}/file-uploads/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         withContext(Dispatchers.IO) { pf.discard(u, repo, id) }
         call.respond(HttpStatusCode.NoContent)
     }
     put("/projects/{repo}/files/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
         withContext(Dispatchers.IO) { pf.requireManager(u, repo) }
         val req = call.receive<dk.egernet.factory.UpdateProjectFileReq>()
-        call.respond(withContext(Dispatchers.IO) { pf.update(u, repo, id, req.note, req.downloadable, call.remote()) })
+        call.respond(withContext(Dispatchers.IO) { pf.update(u, repo, id, req.note, req.downloadable, call.remote(s)) })
     }
     delete("/projects/{repo}/files/{id}") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
-        withContext(Dispatchers.IO) { pf.delete(u, repo, id, call.remote()) }
+        withContext(Dispatchers.IO) { pf.delete(u, repo, id, call.remote(s)) }
         call.respond(HttpStatusCode.NoContent)
     }
-    // The only route that returns a project file's bytes: an opaque download, streamed from disk.
-    get("/projects/{repo}/files/{id}/content") {
+    // The only route that returns a project file's bytes: an opaque download, streamed from disk. The web UI sends a form.
+    suspend fun RoutingContext.download() {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val id = uuidParam("id")
-        val (f, input) = withContext(Dispatchers.IO) { pf.openForDownload(u, repo, id, call.remote()) }
+        val (f, input) = withContext(Dispatchers.IO) { pf.openForDownload(u, repo, id, call.remote(s)) }
         input.use { ins ->
             call.response.header("X-Content-Type-Options", "nosniff")
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
@@ -831,13 +1072,15 @@ private fun Route.projectFileRoutes(s: Services) {
             }
         }
     }
+    get("/projects/{repo}/files/{id}/content") { download() }
+    post("/projects/{repo}/files/{id}/content") { download() }
     put("/projects/{repo}/file-managers") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { pf.requireVisible(u, repo) }
         if (!u.isAdmin) throw forbidden("Only admins can choose who manages a project's files")
         val req = call.receive<dk.egernet.factory.ProjectFileManagersReq>()
-        call.respond(withContext(Dispatchers.IO) { pf.setManagers(u, repo, req.usernames, call.remote()) })
+        call.respond(withContext(Dispatchers.IO) { pf.setManagers(u, repo, req.usernames, call.remote(s)) })
     }
 }
 
@@ -881,7 +1124,10 @@ private fun Route.runRoutes(s: Services) {
     post("/runs/{id}/approve") {
         val u = call.requireUser(s)
         val id = uuidParam("id")
-        call.respond(s.factory.approveRun(u, id, call.approveReq().closeIssue))
+        val req = call.approveReq()
+        val run = s.factory.approveRun(u, id, req.closeIssue, req.headSha, req.base, fresh = call.secondFactorFresh(s))
+        call.audit(s, u, "run_approved", "run $id in ${run.repo}: ${run.status}")
+        call.respond(run)
     }
     // The owner marks a run that needs a human as a partial delivery (the issue stays open) or a complete one.
     put("/runs/{id}/partial") {
@@ -917,10 +1163,30 @@ private fun Route.runRoutes(s: Services) {
     delete("/runs/{id}/sandbox-vm/preview") { call.respond(s.runs.toDto(s.sandboxVms.releasePreview(call.requireUser(s), uuidParam("id")))) }
     // "Merge anyway" despite checks that have not passed (docs/ARCHITECTURE.md §6 "Checks before a merge"): owner only.
     post("/runs/{id}/merge-anyway") {
-        val u = call.requireUser(s)
+        val u = call.requireStepUp(s)
         val id = uuidParam("id")
         val req = call.receive<MergeAnywayReq>()
-        call.respond(s.factory.mergeAnywayRun(u, id, req.headSha))
+        val run = s.factory.mergeAnywayRun(u, id, req.headSha)
+        call.audit(s, u, "run_merged_anyway", "run $id in ${run.repo}, commit ${req.headSha.take(64)}")
+        call.respond(run)
+    }
+    // Workflow files a push waits for (docs/ARCHITECTURE.md §6 "Workflow files"): owner only; allowing them asks for the second factor.
+    get("/runs/{id}/workflow-review") { call.respond(s.factory.workflowReview(call.requireUser(s), uuidParam("id"))) }
+    post("/runs/{id}/workflow-review/approve") {
+        val u = call.requireStepUp(s)
+        val id = uuidParam("id")
+        val req = call.receive<dk.egernet.factory.RunWorkflowReviewReq>()
+        val run = s.factory.decideWorkflows(u, id, req.key, allow = true)
+        call.audit(s, u, "run_workflows_allowed", "run $id in ${run.repo}, files ${req.key.take(64)}")
+        call.respond(run)
+    }
+    post("/runs/{id}/workflow-review/reject") {
+        val u = call.requireUser(s)
+        val id = uuidParam("id")
+        val req = call.receive<dk.egernet.factory.RunWorkflowReviewReq>()
+        val run = s.factory.decideWorkflows(u, id, req.key, allow = false)
+        call.audit(s, u, "run_workflows_rejected", "run $id in ${run.repo}, files ${req.key.take(64)}")
+        call.respond(run)
     }
     post("/runs/{id}/cancel") { call.respond(s.factory.cancelRun(call.requireUser(s), uuidParam("id"))) }
     // A run waiting for the network (docs/ARCHITECTURE.md §6 "Transient failures").
@@ -938,7 +1204,11 @@ private fun Route.runRoutes(s: Services) {
     get("/runs/{id}/retry") { call.respond(s.factory.retryOptions(call.requireUser(s), uuidParam("id"))) }
     post("/runs/{id}/retry") {
         val u = call.requireUser(s)
-        call.respond(s.factory.retryRun(u, uuidParam("id"), call.retryReq().mode))
+        val id = uuidParam("id")
+        val mode = call.retryReq().mode
+        val run = s.factory.retryRun(u, id, mode, fresh = call.secondFactorFresh(s))
+        if (FactoryService.mayMerge(mode)) call.audit(s, u, "run_updated_and_merged", "run $id in ${run.repo}: ${run.status}")
+        call.respond(run)
     }
 }
 
@@ -968,16 +1238,16 @@ private suspend fun Services.withPolicy(d: dk.egernet.factory.ReleaseDto): dk.eg
 private fun Route.releaseRoutes(s: Services) {
     get("/projects/{repo}/releases") {
         val u = call.requireUser(s)
-        call.respond(s.releases.list(u, repoParam()).map { s.releaseDto(u, it) })
+        call.respond(s.releases.list(u, repoParam(s)).map { s.releaseDto(u, it) })
     }
     post("/projects/{repo}/releases") {
         val u = call.requireUser(s)
         val req = call.receive<CreateReleaseReq>()
-        call.respond(HttpStatusCode.Created, s.releaseDto(u, s.releases.create(u, repoParam(), req.name, req.description, req.mode)))
+        call.respond(HttpStatusCode.Created, s.releaseDto(u, s.releases.create(u, repoParam(s), req.name, req.description, req.mode)))
     }
     post("/projects/{repo}/releases/assign") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = call.receive<AssignReq>()
         val releaseId = req.releaseId?.let { runCatching { UUID.fromString(it) }.getOrNull() ?: throw badRequest("releaseId is not a valid id") }
         s.releases.assign(u, repo, req.issueNumbers, releaseId, req.pullNumbers)
@@ -1051,12 +1321,17 @@ private fun Route.releaseRoutes(s: Services) {
     post("/releases/{id}/approve") {
         val u = call.requireUser(s)
         val id = uuidParam("id")
-        call.respond(s.releaseDto(u, s.releases.approve(u, id, despiteChecks = call.approveReleaseReq().despiteChecks)))
+        val req = call.approveReleaseReq()
+        val release = s.releases.approve(u, id, req.despiteChecks, req.approvalKey, fresh = call.secondFactorFresh(s))
+        call.audit(s, u, "release_approved", "\"${release.name}\" in ${release.repo}: ${release.status}" + if (req.despiteChecks) ", despite its checks" else "")
+        call.respond(s.releaseDto(u, release))
     }
     // Withdraws an approval that waits for checks (docs/ARCHITECTURE.md §6 "Approved, waiting for checks"): owner or admin.
     delete("/releases/{id}/approval") {
         val u = call.requireUser(s)
-        call.respond(s.releaseDto(u, s.releases.withdrawApproval(u, uuidParam("id"))))
+        val release = s.releases.withdrawApproval(u, uuidParam("id"))
+        call.audit(s, u, "release_approval_withdrawn", "\"${release.name}\" in ${release.repo}")
+        call.respond(s.releaseDto(u, release))
     }
     // Release mode (docs/ARCHITECTURE.md §6 "Release mode"): manual or automatic, until the release is finished.
     put("/releases/{id}/mode") {
@@ -1089,7 +1364,9 @@ private fun Route.releaseRoutes(s: Services) {
         val id = uuidParam("id")
         val number = call.parameters["number"]?.toIntOrNull()?.takeIf { it > 0 } ?: throw badRequest("Issue number must be a positive integer")
         // No body (older clients) = start over, as before retry modes existed.
-        call.respond(s.releaseDto(u, s.releases.retry(u, id, number, call.retryReq().mode)))
+        val mode = call.retryReq().mode
+        if (FactoryService.mayMerge(mode) && !call.secondFactorFresh(s) && s.releases.retryTouchesProtected(u, id, number)) throw stepUpRequired()
+        call.respond(s.releaseDto(u, s.releases.retry(u, id, number, mode)))
     }
     put("/releases/{id}/issues/order") {
         val u = call.requireUser(s)
@@ -1111,7 +1388,7 @@ private fun Route.sessionRoutes(s: Services) {
     val cfg = s.cfg
     get("/projects/{repo}/sessions") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         val list = s.sessions.list(repo, call.request.queryParameters["kind"], activeOnly = false)
         val visible = withContext(Dispatchers.IO) { list.filter { s.access.canSee(u, it.repo, it.contextRepos) } }
@@ -1119,7 +1396,7 @@ private fun Route.sessionRoutes(s: Services) {
     }
     post("/projects/{repo}/sessions") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val req = runCatching { call.receive<CreateSessionReq>() }.getOrDefault(CreateSessionReq())
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(HttpStatusCode.Created, s.agents.dto(s.agents.createChat(u, repo, req.model)))
@@ -1161,6 +1438,11 @@ private fun Route.sessionRoutes(s: Services) {
             call.respond(HttpStatusCode.Accepted, s.agents.sendToStageAgent(u, rec, req.text))
             return@post
         }
+        // A typed command that merges is an approval like the button; it runs after this answer, so it is asked for here.
+        if (rec.ownerId == u.id && FactoryService.commandMayMerge(req.text)) {
+            if (!call.secondFactorFresh(s)) throw stepUpRequired()
+            call.audit(s, u, "command_approved", "${rec.repo}: ${req.text.trim().take(300)}")
+        }
         s.agents.sendInput(u, rec, req.text, ids)
         call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
     }
@@ -1178,7 +1460,7 @@ private fun Route.sessionRoutes(s: Services) {
         if (declared != null && declared > cfg.attachmentMaxBytes) throw att.fileTooLarge()
         if (declared != null && declared + unsent.sumOf { it.size } > cfg.attachmentMaxMessageBytes) throw att.messageTooLarge()
         // Enforced while streaming: never more than the limit is buffered.
-        val bytes = readLimited(call.receiveChannel(), cfg.attachmentMaxBytes) ?: throw att.fileTooLarge()
+        val bytes = call.receiveUploadBytes(cfg.attachmentMaxBytes) ?: throw att.fileTooLarge()
         val meta = withContext(Dispatchers.IO) { att.upload(rec.id, u.id, call.request.queryParameters["name"], bytes) }
         call.respond(HttpStatusCode.Created, meta.toDto())
     }
@@ -1232,7 +1514,7 @@ private fun Route.sessionRoutes(s: Services) {
 }
 
 /** Reads a request body, giving up (null) as soon as it exceeds [max] bytes. */
-private suspend fun readLimited(ch: io.ktor.utils.io.ByteReadChannel, max: Long): ByteArray? {
+internal suspend fun readLimited(ch: io.ktor.utils.io.ByteReadChannel, max: Long): ByteArray? {
     val out = java.io.ByteArrayOutputStream()
     val buf = ByteArray(64 * 1024)
     while (true) {
@@ -1247,24 +1529,20 @@ private suspend fun readLimited(ch: io.ktor.utils.io.ByteReadChannel, max: Long)
     return out.toByteArray()
 }
 
-/** Cache-Control for stored bytes that never change under their URL. */
-private const val IMMUTABLE = "private, max-age=31536000, immutable"
-
 /** The CSP of stored files: no script, nothing loaded except images from our origin, sandboxed. */
 private const val STORED_FILE_CSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
 
 /**
  * Sends stored bytes (attachments, screenshots, generated images) with the headers that keep them inert in our origin:
- * no sniffing, a CSP without script, same-origin only, cached privately (the bytes of an id never change).
+ * no sniffing, a CSP without script, same-origin only, kept in no cache.
  */
 private suspend fun ApplicationCall.respondStoredFile(
-    bytes: ByteArray, mediaType: String, disposition: String, name: String, cacheControl: String = IMMUTABLE,
-    csp: String = STORED_FILE_CSP,
+    bytes: ByteArray, mediaType: String, disposition: String, name: String, csp: String = STORED_FILE_CSP,
 ) {
     response.header("X-Content-Type-Options", "nosniff")
     response.header("Content-Security-Policy", csp)
     response.header("Cross-Origin-Resource-Policy", "same-origin")
-    response.header(HttpHeaders.CacheControl, cacheControl)
+    response.header(HttpHeaders.CacheControl, "private, no-store")
     response.header(HttpHeaders.ContentDisposition, contentDisposition(disposition, name))
     respondBytes(bytes, ContentType.parse(mediaType))
 }
@@ -1299,7 +1577,7 @@ private fun Route.imageRoutes(s: Services) {
     }
     get("/projects/{repo}/issues/{number}/images") {
         val u = call.requireUser(s)
-        val repo = repoParam()
+        val repo = repoParam(s)
         val n = call.parameters["number"]?.toIntOrNull() ?: throw notFound("Issue not found")
         withContext(Dispatchers.IO) { s.access.requireVisible(u, repo) }
         call.respond(s.images.forIssue(u, repo, n))
@@ -1320,7 +1598,7 @@ private fun Route.adminRoutes(s: Services) {
     // The upgrade waiting to be installed, and what it waits for (docs/ARCHITECTURE.md §9 "Automatic upgrades").
     get("/admin/upgrade") { call.requireAdmin(s); call.respond(withContext(Dispatchers.IO) { s.upgradeGate.status() }) }
     put("/admin/settings") {
-        call.requireAdmin(s)
+        val admin = call.requireAdmin(s)
         val req = call.receive<SettingsDto>()
         val modelRe = dk.egernet.factory.db.MODEL_RE
         if (!modelRe.matches(req.chatModel)) throw badRequest("Invalid chatModel")
@@ -1329,7 +1607,9 @@ private fun Route.adminRoutes(s: Services) {
         req.pipelineModels.values.forEach { if (!modelRe.matches(it)) throw badRequest("Invalid model '$it'") }
         if (req.maxFixRounds !in 0..10) throw badRequest("maxFixRounds must be between 0 and 10")
         val merged = req.copy(pipelineModels = dk.egernet.factory.DEFAULT_PIPELINE_MODELS + req.pipelineModels)
-        call.respond(s.settings.put(merged))
+        val saved = s.settings.put(merged)
+        call.audit(s, admin, "settings_changed", AppJson.encodeToString(SettingsDto.serializer(), saved))
+        call.respond(saved)
     }
     get("/admin/users") { call.requireAdmin(s); call.respond(s.users.all().map { it.toDto() }) }
     get("/admin/mcp-tokens") {
@@ -1340,16 +1620,59 @@ private fun Route.adminRoutes(s: Services) {
         val admin = call.requireAdmin(s)
         val rec = s.mcpTokens.revoke(uuidParam("id"), s.clock.instant()) ?: throw notFound("Token not found")
         val by = if (rec.userId != admin.id) " by admin ${admin.username}" else ""
-        s.twoFactorStore.audit(rec.userId, rec.ownerUsername, "mcp_token_revoked", "\"${rec.name}\" for ${rec.repo}$by", call.remote())
+        s.twoFactorStore.audit(rec.userId, rec.ownerUsername, "mcp_token_revoked", "\"${rec.name}\" for ${rec.repo}$by", call.remote(s), call.auditFrom(s).session)
         log.info("Admin {} revoked personal MCP token {} (\"{}\") of {}", admin.username, rec.id, rec.name, rec.ownerUsername)
         call.respond(s.mcpTokens.listAll().map { it.toDto(s.clock.instant()) })
     }
     post("/admin/users/{id}/reset-2fa") {
-        val admin = call.requireAdmin(s)
+        val admin = call.requireAdminStepUp(s)
         val target = s.users.byId(uuidParam("id")) ?: throw notFound("User not found")
-        s.twoFactor.reset(admin, target, call.remote())
-        s.webSessions.deleteAllFor(target.id)
+        s.twoFactor.reset(admin, target, call.auditFrom(s))
+        s.webSessions.endAll(target.id)
+        val computers = s.knownDevices.removeAll(target.id)
+        if (computers > 0) call.audit(s, target, "device_removed", "$computers: second factor reset by ${admin.username}")
         call.respond(s.users.byId(target.id)!!.toDto())
+    }
+    // Closing an account ends its sessions and stops its agents; its tokens stop working (docs/ARCHITECTURE.md §4 "Removed users").
+    post("/admin/users/{id}/disable") {
+        val admin = call.requireAdminStepUp(s)
+        val target = s.users.byId(uuidParam("id")) ?: throw notFound("User not found")
+        if (target.id == admin.id) throw conflict("You cannot close your own account")
+        s.users.setDisabled(target.id, s.clock.instant())
+        call.audit(s, admin, "user_closed", target.username)
+        s.accountEnded(target.id)
+        call.respond(s.users.byId(target.id)!!.toDto())
+    }
+    post("/admin/users/{id}/enable") {
+        val admin = call.requireAdminStepUp(s)
+        val target = s.users.byId(uuidParam("id")) ?: throw notFound("User not found")
+        s.users.setDisabled(target.id, null)
+        call.audit(s, admin, "user_opened", target.username)
+        call.respond(s.users.byId(target.id)!!.toDto())
+    }
+    get("/admin/audit") {
+        call.requireAdmin(s)
+        fun text(name: String) = call.request.queryParameters[name]?.trim()?.takeIf { it.isNotEmpty() }
+        val before = text("before")?.let { it.toLongOrNull() ?: throw badRequest("before must be a number") }
+        val rows = withContext(Dispatchers.IO) { s.auditLog.list(before, AUDIT_PAGE, text("user"), text("event")) }
+        call.respond(rows)
+    }
+    // Names that now belong to another repository (docs/ARCHITECTURE.md §4 "Repository identity").
+    suspend fun blockedRepositories() = withContext(Dispatchers.IO) {
+        s.repositories.blocked().map { BlockedRepositoryDto(it.name, it.githubId, it.blockedId!!, it.blockedSince!!.iso(), s.repositoryStore.data(it.name)) }
+    }
+    get("/admin/repositories") {
+        call.requireAdmin(s)
+        call.respond(blockedRepositories())
+    }
+    post("/admin/repositories/{name}") {
+        val admin = call.requireAdminStepUp(s)
+        val name = call.parameters["name"]!!
+        val req = call.receive<RepositoryDecisionRequest>()
+        val same = when (req.decision) { "same" -> true; "different" -> false; else -> throw badRequest("decision must be same or different") }
+        withContext(Dispatchers.IO) { s.decideRepository(name, req.githubId, same) }
+        call.audit(s, admin, "repository_decided", "$name: ${req.decision} (GitHub id ${req.githubId})")
+        call.respond(blockedRepositories())
     }
     // Sandboxes (docs/ARCHITECTURE.md §5 "Sandboxes", §8).
     get("/admin/sandboxes") { call.respond(s.sandboxes.overview(call.requireAdmin(s))) }
@@ -1372,8 +1695,8 @@ private fun Route.adminRoutes(s: Services) {
     }
     delete("/admin/project-files/{repo}") {
         val admin = call.requireAdmin(s)
-        val repo = repoParam()
-        withContext(Dispatchers.IO) { s.projectFiles.purge(admin, repo, call.remote()) }
+        val repo = repoParam(s)
+        withContext(Dispatchers.IO) { s.projectFiles.purge(admin, repo, call.remote(s)) }
         call.respond(HttpStatusCode.NoContent)
     }
     get("/admin/software-requests") { call.requireAdmin(s); call.respond(s.softwareRequests.all()) }
@@ -1386,10 +1709,62 @@ private fun Route.adminRoutes(s: Services) {
     }
 }
 
+// ------------------------------------------------------------------ confirmations
+
+/**
+ * Deciding what an agent asked for (docs/ARCHITECTURE.md §7 "Confirmations"). Like every route here only for a full web
+ * session (the login cookie); a request that carries a bearer is refused even with one, so no MCP credential ever decides.
+ */
+private fun Route.confirmationRoutes(s: Services) {
+    fun ApplicationCall.person(): UserRecord {
+        if (request.headers[HttpHeaders.Authorization] != null) throw unauthorized("Confirmations are decided in the web UI only")
+        return requireUser(s)
+    }
+    get("/confirmations") { call.respond(s.confirmations.list(call.person())) }
+    get("/confirmations/{id}/diff") { call.respond(s.confirmations.diff(call.person(), uuidParam("id"))) }
+    fun ApplicationCall.auditDecision(u: UserRecord, event: String, c: dk.egernet.factory.ConfirmationDto) =
+        audit(s, u, event, "${c.kind} in ${c.repo}: ${c.title} (${c.id}, ${c.status})")
+    post("/confirmations/{id}/confirm") {
+        val u = call.person()
+        if (!call.secondFactorFresh(s)) throw stepUpRequired()
+        val c = s.confirmations.confirm(u, uuidParam("id"))
+        call.auditDecision(u, "confirmed", c)
+        call.respond(c)
+    }
+    post("/confirmations/{id}/decline") {
+        val u = call.person()
+        val c = s.confirmations.decline(u, uuidParam("id"))
+        call.auditDecision(u, "declined", c)
+        call.respond(c)
+    }
+}
+
 // ------------------------------------------------------------------ websockets
 
 /** WebSocket close code for a session socket whose chat was closed (deleted). */
 private const val SESSION_CLOSED: Short = 4404
+
+/** WebSocket close code when the login the socket was opened with ended. */
+private const val SIGNED_OUT: Short = 4401
+
+/** WebSocket close code when the computer the socket was opened from was forgotten. */
+private const val UNKNOWN_DEVICE: Short = 4403
+
+/** Closes this socket the moment the web session or the known computer it was opened with ends, however that happens. */
+private fun io.ktor.server.websocket.DefaultWebSocketServerSession.endWithSession(s: Services) {
+    fun end(code: Short, why: String) {
+        s.scope.launch {
+            withTimeoutOrNull(2_000) { close(CloseReason(code, why)) }
+            // A client that does not answer the close gets nothing more either.
+            this@endWithSession.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+    val registrations = listOfNotNull(
+        s.webSessions.onEnd(call.requireSession(s).first.id) { end(SIGNED_OUT, "signed out") },
+        call.attributes.getOrNull(DeviceOfCall)?.let { d -> s.knownDevices.onForget(d) { end(UNKNOWN_DEVICE, "unknown computer") } },
+    )
+    coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { registrations.forEach { it.close() } }
+}
 
 private fun Route.wsRoutes(s: Services) {
     route("/ws") {
@@ -1398,6 +1773,8 @@ private fun Route.wsRoutes(s: Services) {
             onCall { call ->
                 try {
                     call.requireUser(s)
+                    // A browser that offers protocols gives up unless one of them is accepted.
+                    if (KnownDevices.PROTOCOL in call.offeredProtocols()) call.response.header(HttpHeaders.SecWebSocketProtocol, KnownDevices.PROTOCOL)
                 } catch (e: ApiException) {
                     call.respond(e.status, ErrorBody(ErrorDetail(e.code, e.message, e.lockedUntil)))
                 }
@@ -1405,6 +1782,7 @@ private fun Route.wsRoutes(s: Services) {
         })
         webSocket("/sessions/{id}") {
             val u = call.requireUser(s)
+            endWithSession(s)
             val id = call.parameters["id"]?.let { runCatching { UUID.fromString(it) }.getOrNull() }
             val rec = id?.let { s.sessions.get(it) }
             if (rec == null || !withContext(Dispatchers.IO) { s.access.canSee(u, rec.repo, rec.contextRepos) }) {
@@ -1444,6 +1822,7 @@ private fun Route.wsRoutes(s: Services) {
         }
         webSocket("/feed") {
             val u = call.requireUser(s)
+            endWithSession(s)
             s.bus.feed.collect { item ->
                 if (item is FeedItem.Usage) {
                     // Private: only the user whose usage changed hears about it, and the frame says nothing more.
@@ -1526,5 +1905,6 @@ private fun cacheHeaders(call: ApplicationCall, isIndex: Boolean, rel: String) {
     when {
         isIndex -> call.response.header(HttpHeaders.CacheControl, "no-cache")
         rel.startsWith("assets/") -> call.response.header(HttpHeaders.CacheControl, "public, max-age=31536000, immutable")
+        else -> call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
     }
 }

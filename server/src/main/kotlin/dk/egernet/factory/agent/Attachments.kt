@@ -258,11 +258,16 @@ class Attachments(private val cfg: Config, val store: AttachmentStore) {
     // ------------------------------------------------------------ the agent's copy on disk
 
     fun dir(sessionId: UUID): Path = cfg.dataDir.resolve("attachments").resolve(sessionId.toString())
-    fun path(m: AttachmentMeta): Path = dir(m.sessionId).resolve(diskName(m.id, m.name))
+    /** Set when agents run at the runner: their copies are there. */
+    var runnerFiles: dk.egernet.factory.runner.RunnerFiles? = null
+    fun path(m: AttachmentMeta): Path = runnerFiles?.dropPath("attachments", m.sessionId, diskName(m.id, m.name)) ?: dir(m.sessionId).resolve(diskName(m.id, m.name))
 
     /** Writes the attachment to its path unless an intact copy is there already. Blocking. */
     fun materialise(m: AttachmentMeta): Path {
         val p = path(m)
+        runnerFiles?.let { f ->
+            return f.drop("attachments", m.sessionId, diskName(m.id, m.name), store.data(m.id) ?: error("attachment ${m.id} has no data"))
+        }
         if (Files.isRegularFile(p) && Files.size(p) == m.size) return p
         val data = store.data(m.id) ?: error("attachment ${m.id} has no data")
         Files.createDirectories(p.parent)
@@ -296,6 +301,10 @@ class Attachments(private val cfg: Config, val store: AttachmentStore) {
      * cache of rows that are already gone, so a failure is only logged. Blocking.
      */
     fun removeSession(sessionId: UUID) {
+        runnerFiles?.let { f ->
+            runCatching { f.removeDrops("attachments", sessionId) }.onFailure { log.warn("Could not remove attachment files of closed session {}: {}", sessionId, it.message) }
+            return
+        }
         val d = dir(sessionId)
         if (!Files.exists(d)) return
         try {

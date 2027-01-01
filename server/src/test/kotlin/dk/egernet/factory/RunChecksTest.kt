@@ -217,22 +217,23 @@ class RunChecksTest {
     }
 
     @Test
-    fun `when the head moves while waiting the new head's checks decide`() {
+    fun `when the head moves while waiting the approval ends, whatever the new head's checks say`() {
         val red = waitingRun("Moves red")
         val firstHead = headOf(red)
         gh.addCommit("demo-app", red.branch!!, "a human fix")
         gh.setCheckRun("demo-app", red.branch!!, "build", "completed", "failure")
         val blocked = ended(red.id)
         assertEquals(RunStatus.NEEDS_HUMAN, blocked.status)
-        assertEquals(headOf(blocked), s.runs.toDto(blocked).checks!!.sha)
-        assertTrue(headOf(blocked) != firstHead)
+        assertEquals(firstHead, s.runs.toDto(blocked).checks!!.sha)
+        assertEquals(headOf(blocked), blocked.mergeTarget!!.headSha)
 
         val green = waitingRun("Moves green")
         gh.addCommit("demo-app", green.branch!!, "another commit")
         gh.setCheckRun("demo-app", green.branch!!, "build", "completed", "success")
-        val merged = ended(green.id)
-        assertEquals(RunStatus.MERGED, merged.status, merged.error)
-        assertEquals("sha-${green.branch}-1", gh.squashMergeShas[merged.prNumber!!])
+        val lapsed = ended(green.id)
+        assertEquals(RunStatus.NEEDS_HUMAN, lapsed.status)
+        assertTrue("has a new commit" in lapsed.mergeTarget!!.lapsed!!, lapsed.error)
+        assertEquals(0, gh.mergeCallsOf(lapsed.prNumber!!))
     }
 
     @Test
@@ -481,9 +482,8 @@ class RunChecksTest {
         val red = ended(start(issue("Override moved")).id)
         val seen = headOf(red)
         gh.addCommit("demo-app", red.branch!!, "pushed after the owner looked")
-        val after = runBlocking { s.orchestrator.mergeAnyway(alice, red.id, seen) }
-        assertEquals(RunStatus.NEEDS_HUMAN, after.status)
-        assertEquals("The pull request's head changed since you confirmed; approve again to evaluate the new commit.", after.error)
+        assertEquals(409 to "approval_target_changed", code { s.orchestrator.mergeAnyway(alice, red.id, seen) })
+        assertEquals(RunStatus.NEEDS_HUMAN, s.runs.get(red.id)!!.status)
         assertNull(gh.squashMergeShas[red.prNumber!!])
     }
 
@@ -775,7 +775,10 @@ class RunChecksTest {
         assertEquals("passed", d.checks!!.state)
         assertNull(s.orchestrator.job(run.id))
         assertEquals(0, gh.mergeCallsOf(run.prNumber!!))
-        val merged = runBlocking { s.orchestrator.approve(alice, run.id) }
+        val target = d.mergeTarget!!
+        assertEquals(headOf(run) to false, target.headSha to target.reviewed)
+        assertEquals(409 to "approval_target_unreviewed", code { s.orchestrator.approve(alice, run.id) })
+        val merged = runBlocking { s.orchestrator.approve(alice, run.id, headSha = target.headSha, base = target.base) }
         assertEquals(RunStatus.MERGED, merged.status, merged.error)
     }
 
@@ -793,14 +796,12 @@ class RunChecksTest {
     }
 
     @Test
-    fun `the owner's approval during a watch clears it and evaluates the current head`() {
+    fun `the owner's approval during a watch clears it and waits for the checks`() {
         val run = failedRun("Approved while watched")
         gh.setCheckRun("demo-app", run.branch!!, "build", "in_progress")
         val approved = runBlocking { s.orchestrator.approve(alice, run.id) }
         assertEquals(RunStatus.WAITING_FOR_CHECKS, approved.status)
         assertNull(s.runs.get(run.id)!!.checksWatchSha)
-        // Unpinned: a new commit is followed as for any wait.
-        gh.addCommit("demo-app", run.branch!!, "another commit")
         gh.setCheckRun("demo-app", run.branch!!, "build", "completed", "success")
         val done = ended(run.id)
         assertEquals(RunStatus.MERGED, done.status, done.error)

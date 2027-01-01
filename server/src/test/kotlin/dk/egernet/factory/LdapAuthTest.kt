@@ -93,7 +93,7 @@ class LdapAuthTest {
     @Test
     fun `dn template bind`() {
         val p = LdapAuthProvider(LdapConfig(url = url, userDnTemplate = template))
-        assertEquals(dk.egernet.factory.auth.AuthResult("alice", "Alice Andersen"), p.authenticate("alice", "secret"))
+        assertEquals(dk.egernet.factory.auth.AuthResult("alice", "Alice Andersen", anyCase = true, directoryDn = aliceDn), p.authenticate("alice", "secret"))
         assertNull(p.authenticate("alice", "wrong"))
         assertNull(p.authenticate("alice", ""), "empty password must not become an anonymous bind")
         assertTrue(recorder.compares.isEmpty(), "no group configured, no compare")
@@ -114,7 +114,7 @@ class LdapAuthTest {
     @Test
     fun `group check in dn template mode`() {
         val p = LdapAuthProvider(LdapConfig(url = url, userDnTemplate = template, requiredGroups = listOf(agern)))
-        assertEquals(dk.egernet.factory.auth.AuthResult("alice", "Alice Andersen"), p.authenticate("alice", "secret"))
+        assertEquals(dk.egernet.factory.auth.AuthResult("alice", "Alice Andersen", anyCase = true, directoryDn = aliceDn), p.authenticate("alice", "secret"))
         assertEquals(listOf(agern to aliceDn), recorder.compares)
         val warnings = captureAuthLog { assertNull(p.authenticate("bob", "bobpw")) }
         assertEquals(listOf("ldap: bob is not in $agern"), warnings)

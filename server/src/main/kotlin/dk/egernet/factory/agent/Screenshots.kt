@@ -93,6 +93,8 @@ class Screenshots(
          * below it is not a plain directory. Blocking.
          */
         fun prepareDir(root: Path, role: String): Path {
+            // At the runner every reviewer has a new copy with an empty directory (Workspaces.prepareReview).
+            if (root.startsWith(dk.egernet.factory.runner.WorkPaths.ROOT)) return root.resolve(hostDir(role))
             ImageService.ensureRunDir(root)
             val dir = SafeFiles.plainDirectories(root, ImageService.RUN_DIR, DIR, role)
             SafeFiles.deleteTree(dir)
@@ -139,7 +141,11 @@ class Screenshots(
             throw badRequest("pair must be 1–40 characters: lowercase letters, digits and hyphens, starting with a letter or digit")
         }
 
-        val bytes = withContext(Dispatchers.IO) { read(workspaces.runDir(owner.username, run.repo, run.id), stage.role, given) }
+        val bytes = withContext(Dispatchers.IO) { 
+            val dir = workspaces.runDir(owner.username, run.repo, run.id)
+            if (workspaces.trees.isolated) readIsolated(dir, workspaces.reviewDir(owner.username, run.repo, sessionId), stage.role, given)
+            else read(dir, stage.role, given)
+        }
         val type = Sniff.mediaType(bytes)
         val dims = if (type in INLINE_IMAGE_TYPES) Sniff.dimensions(type, bytes) else null
         if (dims == null) throw ApiException(HttpStatusCode.UnsupportedMediaType, "unsupported_type", "Only PNG, JPEG, GIF or WebP images are accepted")
@@ -183,6 +189,32 @@ class Screenshots(
                 }
             }
         }
+    }
+
+    /**
+     * [read] at the runner: the reviewer sees its copy [copy] at the run's path [worktree], and there the run's review
+     * output, which is read from the run.
+     */
+    private fun readIsolated(worktree: Path, copy: Path, role: String, given: String): ByteArray {
+        val p = try { Paths.get(given) } catch (e: InvalidPathException) { throw outside() }
+        val rels = (if (p.isAbsolute) listOf(p) else listOf(worktree.resolve(hostDir(role)).resolve(p), worktree.resolve(p)))
+            .map { it.normalize() }.filter { it.startsWith(worktree) }.map { worktree.relativize(it) }
+        if (rels.isEmpty()) throw outside()
+        val trees = workspaces.trees
+        for (rel in rels) {
+            val base = if (rel.startsWith(SandboxManager.REVIEW_OUTPUT_HOST)) worktree else copy
+            val f = try { trees.resolve(base, base.resolve(rel)) } catch (e: dk.egernet.factory.git.OutsideTreeException) { throw outside() } ?: continue
+            if (!f.isFile) throw outside()
+            if (listOf(hostDir(role), reviewDir(role)).none { f.real.startsWith(base.resolve(it)) }) throw badRequest(notOwnDirMessage(role))
+            val limit = cfg.screenshotMaxBytes
+            val tooLarge = "The image is larger than ${Attachments.humanSize(limit)}"
+            if (f.size > limit) throw tooLarge(tooLarge)
+            val bytes = trees.read(f.real, limit + 1)
+            if (bytes.size > limit) throw tooLarge(tooLarge)
+            if (bytes.isEmpty()) throw badRequest("The file is empty")
+            return bytes
+        }
+        throw ApiException(HttpStatusCode.NotFound, "not_found", "No such file: $given")
     }
 
     /**

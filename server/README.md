@@ -88,7 +88,8 @@ tests `FACTORY_2FA=off` is accepted when `dev` is the only provider.
     builder pick up the owner's messages after their current tool call, or as a further turn when they
     were finishing. `fake:screenshots` makes the ux and ui-design reviewers attach a screenshot;
     `fake:ui-change` makes the builder also commit `web/src/FakeBanner.tsx`, so without screenshots the
-    run shows the warning "UI change reviewed without screenshots"; `fake:pair` makes the ux reviewer attach a
+    run shows the warning "UI change reviewed without screenshots"; `fake:workflow` makes it also commit
+    `.github/workflows/fake.yml`, so the run waits for its owner before the push; `fake:pair` makes the ux reviewer attach a
     before/after pair (`fake-pair`; only the after in later rounds) and the spec-writer add a "Reproduce in the UI"
     section; `fake:norepro` makes the ux reviewer report that it could not reproduce the state.
 
@@ -102,7 +103,8 @@ tests `FACTORY_2FA=off` is accepted when `dev` is the only provider.
     `factory_sandbox_exec` (`echo built in the sandbox && ls`) through MCP and report both answers.
 
     A chat message containing `fake:deploy` makes the chat agent call `factory_deploy_targets` and then
-    `factory_deploy_exec` with the command `echo deployed` on the first target it lists, and report both answers
+    `factory_deploy_exec` with the command `echo deployed` on the first target it lists, and report both answers;
+    the second only asks, so confirm it on `/confirmations` to see it run
     (needs an approved `.agern/deploy.yml` and a key, see `FACTORY_DEPLOY=fake` below).
 
     Put `fake:sandbox-vm` in the issue body to make the builder, after its commit, call
@@ -235,7 +237,7 @@ src/test/resources/fake-claude            the CLI stub described above
 ## Security notes
 
 * Agent processes get an environment built from scratch (`PATH`, `HOME`, `LANG`, `TERM`, the
-  owner's Claude credential, git auth via `GIT_CONFIG_*`, `GH_TOKEN`, git author). Nothing else
+  owner's Claude credential, git author). No GitHub credential, and nothing else
   from the server environment is inherited.
 * Only the owner of a session or run can drive it (input, interrupt, approve, messages to a running
   spec-writer or builder); admins can stop and cancel. Everyone else who can read the repository on GitHub may observe. The MCP endpoint applies

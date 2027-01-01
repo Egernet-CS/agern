@@ -10,7 +10,7 @@ The same content is shown in Agern at `/help/github-token` (linked from Settings
 
 *In Agern: `/help/github-token#summary`*
 
-**Classic token:** `repo`, `workflow`, `read:org` (recommended). [Create a classic token on GitHub](https://github.com/settings/tokens/new?scopes=repo,workflow,read:org&description=Agern)
+**Classic token:** `repo`, `workflow`. [Create a classic token on GitHub](https://github.com/settings/tokens/new?scopes=repo,workflow&description=Agern)
 
 **Fine-grained token:**
 
@@ -21,7 +21,7 @@ The same content is shown in Agern at `/help/github-token` (linked from Settings
 
 [Create a fine-grained token on GitHub](https://github.com/settings/personal-access-tokens/new)
 
-The organization may have to approve a fine-grained token, or you may have to authorise a classic token for its single sign-on (SSO). An agent can do everything the token allows, so limiting a fine-grained token to selected repositories is the way to narrow what Agern and its agents can touch.
+The organization may have to approve a fine-grained token, or you may have to authorise a classic token for its single sign-on (SSO). Agents never get the token: Agern uses it for them, for what its tools offer. Limiting a fine-grained token to selected repositories narrows what Agern can touch.
 
 ## Seeing projects in the organization
 
@@ -29,7 +29,7 @@ The organization may have to approve a fine-grained token, or you may have to au
 
 Agern lists the repositories of the organization that your token can see as projects; private repositories only when the token may read them.
 
-- **Classic:** `repo`; recommended: `read:org`. Agern itself does not need `read:org`; the `gh` CLI the agents use expects it.
+- **Classic:** `repo`.
 - **Fine-grained:** Repository permissions: **Metadata**: read. Organization permissions: none. Resource owner: the organization; repository access: the repositories Agern should show.
 - **If missing:** Only public repositories, or none, are listed: the Projects page says "Only public repositories are listed." or "No repositories are listed.", and Settings warns "This token can only see public repositories and cannot push".
 
@@ -37,11 +37,11 @@ Agern lists the repositories of the organization that your token can see as proj
 
 *In Agern: `/help/github-token#chat`*
 
-The chat agent reads the project’s code and creates, comments on and labels issues; a workspace project also creates its member labels.
+The chat agent reads the project’s code, issues and pull requests and creates issues; when you ask for it, Agern pushes the chat’s branch and opens a pull request. A workspace project also creates its member labels.
 
 - **Classic:** `repo`.
-- **Fine-grained:** Repository permissions: **Contents**: read, **Issues**: read & write, **Metadata**: read. Organization permissions: none.
-- **If missing:** The chat agent cannot read the code or create, comment on or label issues; GitHub’s refusal is shown in the chat. Creating a workspace’s member labels fails with `labels_forbidden` ("Your GitHub token cannot create labels in …").
+- **Fine-grained:** Repository permissions: **Contents**: read & write, **Issues**: read & write, **Metadata**: read, **Pull requests**: read & write. Organization permissions: none.
+- **If missing:** The chat agent cannot read the code, create issues or have its branch pushed; GitHub’s refusal is shown in the chat. Creating a workspace’s member labels fails with `labels_forbidden` ("Your GitHub token cannot create labels in …").
 
 ## Runs: branches and pull requests
 

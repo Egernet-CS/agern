@@ -57,7 +57,6 @@ class ProjectIconTest {
     @AfterTest fun tearDown() = world.close()
 
     private val urlPattern = Regex("""^/api/projects/demo-app/icon\?v=[0-9a-f]{16}$""")
-    private val immutable = "private, max-age=31536000, immutable"
 
     private suspend fun ApplicationTestBuilder.login(user: String, pw: String): HttpClient {
         val c = createClient { install(HttpCookies) }
@@ -118,10 +117,10 @@ class ProjectIconTest {
         assertEquals("same-origin", got.headers["Cross-Origin-Resource-Policy"])
         assertTrue(got.headers["Content-Disposition"]!!.startsWith("inline"), got.headers["Content-Disposition"])
         assertTrue(got.headers["Content-Disposition"]!!.contains("demo-app-icon.png"), got.headers["Content-Disposition"])
-        assertEquals(immutable, got.headers["Cache-Control"])
+        assertEquals("private, no-store", got.headers["Cache-Control"])
         // Without or with a stale version the response must be revalidated.
-        assertEquals("private, no-cache", bob.get("/api/projects/demo-app/icon").headers["Cache-Control"])
-        assertEquals("private, no-cache", bob.get("/api/projects/demo-app/icon?v=0000000000000000").headers["Cache-Control"])
+        assertEquals("private, no-store", bob.get("/api/projects/demo-app/icon").headers["Cache-Control"])
+        assertEquals("private, no-store", bob.get("/api/projects/demo-app/icon?v=0000000000000000").headers["Cache-Control"])
 
         // Stored in PostgreSQL under the repository name, with the bytes' hash.
         val meta = world.services.projectIcons.meta("demo-app")
@@ -137,7 +136,7 @@ class ProjectIconTest {
         assertNotEquals(url, url2)
         assertTrue(urlPattern.matches(url2))
         assertContentEquals(second, bob.get(url2).readRawBytes())
-        assertEquals("private, no-cache", bob.get(url).headers["Cache-Control"], "the old URL is stale now")
+        assertEquals("private, no-store", bob.get(url).headers["Cache-Control"], "the old URL is stale now")
 
         // JPEG and GIF are accepted, whatever the client claims the type is.
         val jpeg = encoded(20, 20, "jpg")
@@ -289,8 +288,8 @@ class ProjectIconTest {
         assertTrue(!csp.contains("'self'") && !csp.contains("script"), csp)
         val disposition = got.headers["Content-Disposition"]!!
         assertTrue(disposition.startsWith("inline") && disposition.contains("demo-app-icon.svg"), disposition)
-        assertEquals(immutable, got.headers["Cache-Control"])
-        assertEquals("private, no-cache", bob.get("/api/projects/demo-app/icon").headers["Cache-Control"])
+        assertEquals("private, no-store", got.headers["Cache-Control"])
+        assertEquals("private, no-store", bob.get("/api/projects/demo-app/icon").headers["Cache-Control"])
 
         // Back to a PNG and to an SVG with only width/height.
         val pngAgain = json(root.putIcon(first).bodyAsText()).jsonObject.iconUrl()!!

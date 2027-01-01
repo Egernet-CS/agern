@@ -24,9 +24,9 @@ sealed interface McpAuth {
 
 /**
  * Resolves the bearer of `POST /mcp` (docs/ARCHITECTURE.md §7): a live per-process token from [registry] first (never
- * throttled, so agents keep working whatever happens on 127.0.0.1); otherwise, unless the client address is blocked, a
- * personal token from [tokens], checked on every request (not revoked, not expired, its user exists and can still see
- * the project). Bearers that match nothing at all count as failed guesses per client address in [limiter].
+ * throttled, so agents keep working whatever happens on 127.0.0.1) whose owner's account is still open; otherwise, unless the client address is blocked, a
+ * personal token from [tokens], checked on every request (not revoked, not expired, its user's account is open, has
+ * its second factor and can still see the project). Bearers that match nothing at all count as failed guesses per client address in [limiter].
  */
 class McpAuthenticator(
     private val registry: McpRegistry,
@@ -35,6 +35,7 @@ class McpAuthenticator(
     private val access: Access,
     private val audit: TwoFactorStore,
     private val githubOrg: String,
+    private val twoFactorRequired: Boolean,
     private val clock: Clock,
     val limiter: AttemptLimiter = AttemptLimiter(MAX_FAILURES, WINDOW, clock),
 ) {
@@ -42,7 +43,11 @@ class McpAuthenticator(
 
     suspend fun authenticate(bearer: String?, remote: String): McpAuth {
         val token = bearer?.trim()?.takeIf { it.isNotEmpty() }
-        token?.let { registry.lookup(it) }?.let { return McpAuth.Granted(it) }
+        token?.let { registry.lookup(it) }?.let { grant ->
+            // The agent may outlive its owner's account.
+            if (!withContext(Dispatchers.IO) { users.isActive(grant.ownerId) }) return McpAuth.Unauthorized(NO_ACCOUNT)
+            return McpAuth.Granted(grant)
+        }
         limiter.blockedUntil(remote)?.let { return McpAuth.Throttled(it) }
         if (token == null) return McpAuth.Unauthorized(UNAUTHORIZED)
         return withContext(Dispatchers.IO) { personal(token, remote) }
@@ -58,12 +63,13 @@ class McpAuthenticator(
         if (row.revokedAt != null) return McpAuth.Unauthorized("This token was revoked")
         if (row.expired(now)) return McpAuth.Unauthorized("This token has expired")
         val user = users.byId(row.userId)
-        if (user == null || !access.canSee(user, row.repo)) {
+        if (user == null || !user.active || (twoFactorRequired && !user.totpEnabled)) return McpAuth.Unauthorized(NO_ACCOUNT)
+        if (!access.canSee(user, row.repo)) {
             return McpAuth.Unauthorized("The token's user can no longer see $githubOrg/${row.repo}")
         }
         tokens.touch(row.id, now)
         return McpAuth.Granted(
-            McpGrant(null, user.id, row.repo, null, McpRegistry.PERSONAL_TOOLS, PersonalTokenRef(row.id, row.name)),
+            McpGrant(null, user.id, access.canonicalRepo(user, row.repo), null, McpRegistry.PERSONAL_TOOLS, PersonalTokenRef(row.id, row.name), mayStartWork = row.mayStartWork),
         )
     }
 
@@ -79,6 +85,7 @@ class McpAuthenticator(
         /** Every personal token starts with this; nothing else is looked up in the database. */
         const val PREFIX = "agern_pat_"
         const val UNAUTHORIZED = "Unauthorized"
+        const val NO_ACCOUNT = "The token's user can no longer use Agern"
         const val MAX_FAILURES = 20
         val WINDOW: Duration = Duration.ofMinutes(15)
 

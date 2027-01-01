@@ -120,6 +120,8 @@ class FakeProcess(val spec: LaunchSpec, private val onInput: (FakeProcess, Strin
     @Volatile var inputClosed = false
 
     fun emit(obj: JsonObject) { ch.trySend(obj.toString()) }
+    /** A line that need not be JSON. */
+    fun emitRaw(line: String) { ch.trySend(line) }
     fun exit(code: Int) {
         ch.close()
         exit.complete(code)
@@ -195,6 +197,12 @@ class FakeLauncher(var stage: (FakeProcess) -> Unit = { it.init(); it.result("ok
     val launched = CopyOnWriteArrayList<FakeProcess>()
     /** Every chat `user` message written to a process (the stream-json `message.content`). */
     val chatInputs = CopyOnWriteArrayList<kotlinx.serialization.json.JsonElement>()
+    /** Answers a chat's message; default: echo it. */
+    @Volatile var chat: (FakeProcess, String) -> Unit = { proc, text ->
+        proc.init(proc.spec.resumeClaudeSessionId ?: "chat-claude-${proc.spec.sessionId}")
+        proc.assistantText("echo: $text")
+        proc.result("echo: $text")
+    }
     /** Answers an advisor's message (the full text written to stdin); default: echo, like a chat. Runs on its own thread. */
     @Volatile var advisor: (FakeProcess, String) -> Unit = { proc, text ->
         proc.init(proc.spec.resumeClaudeSessionId ?: "advisor-claude-${proc.spec.sessionId}")
@@ -214,11 +222,7 @@ class FakeLauncher(var stage: (FakeProcess) -> Unit = { it.init(); it.result("ok
                         ?: content.jsonPrimitive.content
                     if (proc.spec.kind == "advisor") {
                         thread(isDaemon = true) { advisor(proc, text) }
-                    } else {
-                        proc.init(proc.spec.resumeClaudeSessionId ?: "chat-claude-${proc.spec.sessionId}")
-                        proc.assistantText("echo: $text")
-                        proc.result("echo: $text")
-                    }
+                    } else chat(proc, text)
                 }
             }
         } else FakeProcess(spec)
@@ -368,6 +372,14 @@ class FakeGitOps : GitOps {
         newBlobsError?.let { throw dk.egernet.factory.git.GitException(it) }
         return newBlobsAnswer
     }
+    /** What [workflowFiles] answers for (base branch, the other branch it may come from), and every such question. */
+    @Volatile var workflowAnswer: (String, String?) -> List<dk.egernet.factory.git.WorkflowFile> = { _, _ -> emptyList() }
+    val workflowChecks = CopyOnWriteArrayList<Pair<String, String?>>()
+    override fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, baseBranch: String, alsoFrom: String?, home: Path): List<dk.egernet.factory.git.WorkflowFile> {
+        workflowChecks += baseBranch to alsoFrom
+        return workflowAnswer(baseBranch, alsoFrom)
+    }
+    override fun workflowDiff(worktree: Path, sha: String, baseBranch: String, paths: List<String>, home: Path) = "+on: push\n"
     /** The SHA-1 git blob id of [file]'s content, as `git hash-object` computes it (streamed). */
     override fun blobId(worktree: Path, file: Path, home: Path): String = gitBlobId(file)
     /** When set, [removeWorktree] deletes the directory (like the real one) and records it in [removedWorktrees]. */
@@ -501,6 +513,8 @@ class TestWorld(
     gitOps: GitOps? = null,
     /** The project file store's free-space probe (null: the real file system's). */
     projectFilesFreeSpace: ((Path) -> Long)? = null,
+    /** Agents and work trees at this runner. */
+    runner: dk.egernet.factory.runner.RunnerClient? = null,
 ) {
     val dataDir: Path = Files.createTempDirectory("agern-test")
     val cfg = tweak(testConfig(dataDir, twoFactor).let { if (sandbox) it.copy(sandbox = it.sandbox.copy(mode = "podman")) else it })
@@ -519,7 +533,7 @@ class TestWorld(
     /** Exceptions that escaped a background coroutine of [services]; [close] fails the test when there are any. */
     val backgroundFailures = CopyOnWriteArrayList<Throwable>()
     val services = Services(
-        cfg, TestDb.fresh(), github, gitOps ?: realGitOps ?: git, launcher ?: this.launcher, loginThrottle = loginThrottle, clock = clock,
+        cfg, TestDb.fresh(), github, gitOps ?: realGitOps ?: git, launcher ?: runner?.let { dk.egernet.factory.runner.RunnerLauncher(it, dk.egernet.factory.runner.RunnerFiles(it, dataDir)) } ?: this.launcher, runner, loginThrottle = loginThrottle, clock = clock,
         releaseStarter = releaseStarter, sandboxRuntime = if (sandbox) sandboxRuntime else null, imageProviders = imageProviders,
         deployTransport = if (cfg.deploy.enabled) deployTransport else null,
         sandboxVmTransport = if (cfg.sandboxVm.enabled) vmTransport else null,
@@ -604,6 +618,16 @@ class FailingPushGit(private val inner: GitOps) : GitOps by inner {
         failPush?.let { throw dk.egernet.factory.git.GitException(it) }
         pushes += branch
         inner.push(id, worktree, branch, home)
+    }
+    override fun pushCommit(id: AgentIdentity, worktree: Path, branch: String, sha: String, home: Path) {
+        failPush?.let { throw dk.egernet.factory.git.GitException(it) }
+        pushes += branch
+        inner.pushCommit(id, worktree, branch, sha, home)
+    }
+    override fun pushFastForwardCommit(id: AgentIdentity, worktree: Path, branch: String, sha: String, home: Path) {
+        failPush?.let { throw dk.egernet.factory.git.GitException(it) }
+        inner.pushFastForwardCommit(id, worktree, branch, sha, home)
+        pushes += "ff $branch"
     }
     override fun pushFastForward(id: AgentIdentity, worktree: Path, branch: String, home: Path) {
         failPush?.let { throw dk.egernet.factory.git.GitException(it) }

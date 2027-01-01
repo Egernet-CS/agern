@@ -10,12 +10,14 @@
 #   agern setup-db [--db N] [--user N]  create the PostgreSQL role and database (local, root)
 #   agern auto-upgrade on|off|status    automatic upgrades when idle or between the issues of a
 #                                       release (.deb installs, root; status needs no root)
-#   agern sandbox enable|disable|status|prune|selftest   build/test sandboxes in rootless Podman (.deb)
+#   agern agent-image build|status      the image agents run in (.deb)
+#   agern https setup HOSTNAME|ca       HTTPS with Caddy on this machine; its root certificate (.deb)
+#   agern sandbox enable|disable|status|prune|selftest   build/test sandboxes (.deb)
 #   agern run                           run the server in the foreground (used by the service)
 #
-# upgrade options: [VERSION | --version VERSION] [--force]; on .deb installs also
-#   [--channel stable|main] [--file PATH.deb]. --force reinstalls the installed version, allows
-#   a downgrade and upgrades even while agents are working.
+# upgrade options: [VERSION | --version VERSION] [--force]; on .deb installs also --file PATH.deb
+#   [--allow-unsigned]. --force reinstalls the installed version, upgrades even while agents are
+#   working, and lets you confirm a downgrade on the terminal.
 #
 # Two layouts, detected from where this script lives:
 #   tarball (install.sh)   <prefix>/versions/<version>/agern, <prefix>/{current,previous,agern.conf}
@@ -31,8 +33,10 @@
 #
 # Security: when run as root this script never sources or evaluates a file the service user can
 # write. /etc/agern/agern.env is parsed as KEY=value data (only known keys are read), and only
-# when it is root-owned and not writable by group or others. Packages are installed only from a
-# GitHub release whose SHA-256 matches the release's SHA256SUMS, or from a file the admin names.
+# when it is root-owned and not writable by group or others. A release is installed only when its
+# MANIFEST is signed by a key in the installed release-signers file and the package matches the
+# manifest; everything (upgrade, automatic upgrade, rollback) goes through verify_manifest and
+# verify_file. The one exception is a local file root names together with --allow-unsigned.
 #
 # Bash 3.2 compatible (macOS /bin/bash).
 # shellcheck disable=SC2015 # 'test && ok || bad': ok/meh always succeed
@@ -42,7 +46,6 @@ set -euo pipefail
 AGERN_REPO_DEFAULT_BASE="https://github.com/Egernet-CS/agern/releases"
 LAUNCHD_LABEL="dk.egernet.agern"
 SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
-DEB_FILE_RE='^agern_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?_all\.deb$'
 
 # ---------------------------------------------------------------------------------------------
 # helpers
@@ -55,6 +58,220 @@ warn() { printf '%sagern: warning: %s\n' "$J_WARN" "$*" >&2; }
 die()  { printf '%sagern: error: %s\n' "$J_ERR" "$*" >&2; exit 1; }
 
 is_root() { [ "$(id -u)" -eq 0 ]; }
+
+# >>> release verification >>>
+# The same block is in packaging/agern and packaging/install.sh, and scripts/sign-release.sh reads it
+# from packaging/agern; scripts/signed-release-test.sh fails when the copies differ.
+#
+# A release carries MANIFEST (what was released: version, channel, date, commit, and the SHA-256 and
+# size of every file) and MANIFEST.sig, an 'ssh-keygen -Y sign' signature made offline by a release
+# key. The public keys that count are in release-signers of the *installed* version, root-owned, never
+# in anything downloaded. These functions print a reason and return 1; every caller stops on that.
+RELEASE_SIGNER_ID=agern-release
+RELEASE_NAMESPACE=agern-release-manifest
+RELEASE_MANIFEST_MAX=65536
+RELEASE_SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+RELEASE_SIGNER_RE='^agern-release namespaces="agern-release-manifest" (ssh-ed25519|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( .*)?$'
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum <"$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 <"$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 <"$1" | awk '{print $NF}'
+    fi
+}
+
+# trusted_path PATH — PATH is no symlink, is not writable by group or others, and belongs to root
+# (or, in an unprivileged run, to the caller).
+trusted_path() {
+    local o m
+    [ -e "$1" ] && [ ! -L "$1" ] || return 1
+    o=$(stat -c %u "$1" 2>/dev/null || stat -f %u "$1") || return 1
+    m=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1") || return 1
+    [ "$o" = 0 ] || [ "$o" = "$(id -u)" ] || return 1
+    case $m in *[2367]? | *[2367]) return 1 ;; esac
+    return 0
+}
+
+# signers_ready FILE — FILE is a trusted allowed_signers file with at least one release key, and
+# nothing in it but comments and lines of the one accepted form.
+signers_ready() {
+    local f=$1 line n=0
+    if [ ! -f "$f" ]; then
+        warn "no trusted release keys: $f does not exist, so no release can be verified (docs/INSTALL-LINUX.md, \"Release signatures\")"
+        return 1
+    fi
+    if ! trusted_path "$f" || ! trusted_path "$(dirname "$f")"; then
+        warn "$f is not trusted: it and its directory must belong to root, not be symbolic links and not be writable by group or others"
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in '' | '#'*) continue ;; esac
+        if ! [[ $line =~ $RELEASE_SIGNER_RE ]]; then
+            warn "$f has a line that is not a release key; not using the file"
+            return 1
+        fi
+        n=$((n + 1))
+    done <"$f"
+    if [ "$n" -eq 0 ]; then
+        warn "no trusted release key is configured in $f, so no release can be verified (docs/INSTALL-LINUX.md, \"Release signatures\")"
+        return 1
+    fi
+    return 0
+}
+
+release_channel_of() { case $1 in *-*) echo prerelease ;; *) echo stable ;; esac; }
+
+# verify_manifest MANIFEST SIGNATURE SIGNERS — checks the signature first and reads the manifest only
+# after that. Sets M_VERSION, M_CHANNEL (stable | prerelease), M_DATE, M_COMMIT, M_CONTROL (what the signer
+# says about the control build, scripts/control-build.sh) and M_FILES (lines '<sha256> <size> <name>').
+verify_manifest() {
+    local m=$1 s=$2 signers=$3 f line v out format="" product=""
+    local file_re='^([0-9a-f]{64}) ([1-9][0-9]{0,11}) ([A-Za-z0-9][A-Za-z0-9._+~-]*)$'
+    local control_re='^(identical|skipped \([A-Za-z0-9 .,:;/_#-]{1,200}\))$'
+    M_VERSION="" M_CHANNEL="" M_DATE="" M_COMMIT="" M_CONTROL="" M_FILES=""
+    signers_ready "$signers" || return 1
+    command -v ssh-keygen >/dev/null 2>&1 || { warn "ssh-keygen not found: install openssh-client to verify releases"; return 1; }
+    for f in "$m" "$s"; do
+        if [ ! -f "$f" ] || [ -L "$f" ]; then warn "the release has no signed manifest ($(basename "$f") is missing)"; return 1; fi
+        if [ "$(($(wc -c <"$f")))" -gt "$RELEASE_MANIFEST_MAX" ]; then warn "$(basename "$f") is too large"; return 1; fi
+    done
+    if ! out=$(ssh-keygen -Y verify -f "$signers" -I "$RELEASE_SIGNER_ID" -n "$RELEASE_NAMESPACE" -s "$s" <"$m" 2>&1); then
+        warn "the release manifest is not signed by a trusted release key (${out:-no reason given})"
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        v=${line#*=}
+        case $line in
+            format=*) [ -z "$format" ] && [ "$v" = 1 ] && format=1 || { warn "unknown manifest format '$v'"; return 1; } ;;
+            product=*) [ -z "$product" ] && [ "$v" = agern ] && product=$v || { warn "the manifest is not for agern"; return 1; } ;;
+            version=*) [ -z "$M_VERSION" ] && [[ $v =~ $RELEASE_SEMVER_RE ]] && M_VERSION=$v || { warn "bad version in the manifest"; return 1; } ;;
+            channel=*) [ -z "$M_CHANNEL" ] && [[ $v =~ ^(stable|prerelease)$ ]] && M_CHANNEL=$v || { warn "bad channel in the manifest"; return 1; } ;;
+            date=*) [ -z "$M_DATE" ] && [[ $v =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && M_DATE=$v || { warn "bad date in the manifest"; return 1; } ;;
+            commit=*) [ -z "$M_COMMIT" ] && [[ $v =~ ^[0-9a-f]{40}$ ]] && M_COMMIT=$v || { warn "bad commit in the manifest"; return 1; } ;;
+            control-build=*) [ -z "$M_CONTROL" ] && [[ $v =~ $control_re ]] && M_CONTROL=$v || { warn "bad control-build in the manifest"; return 1; } ;;
+            file=*)
+                [[ $v =~ $file_re ]] || { warn "bad file line in the manifest"; return 1; }
+                case "$M_FILES" in *" ${v##* }"$'\n'*) warn "the manifest lists ${v##* } twice"; return 1 ;; esac
+                M_FILES="$M_FILES$v"$'\n'
+                ;;
+            *) warn "unknown line in the manifest"; return 1 ;;
+        esac
+    done <"$m"
+    if [ -z "$format" ] || [ -z "$product" ] || [ -z "$M_VERSION" ] || [ -z "$M_CHANNEL" ] || [ -z "$M_DATE" ] ||
+        [ -z "$M_COMMIT" ] || [ -z "$M_FILES" ]; then
+        warn "the manifest is incomplete"
+        return 1
+    fi
+    if [ "$M_CHANNEL" != "$(release_channel_of "$M_VERSION")" ]; then
+        warn "the manifest's channel $M_CHANNEL does not fit version $M_VERSION"
+        return 1
+    fi
+    case $M_CONTROL in skipped*) warn "release $M_VERSION was signed without a control build of agern.jar: ${M_CONTROL#skipped }" ;; esac
+    return 0
+}
+
+# manifest_file NAME — sets M_SHA and M_SIZE of NAME in the verified manifest.
+manifest_file() {
+    local sha size name
+    M_SHA="" M_SIZE=""
+    while read -r sha size name; do
+        if [ "$name" = "$1" ]; then M_SHA=$sha M_SIZE=$size; fi
+    done <<<"$M_FILES"
+    [ -n "$M_SHA" ] || { warn "the signed manifest does not list $1"; return 1; }
+}
+
+# verify_file FILE NAME — FILE has exactly the size and SHA-256 the verified manifest gives for NAME.
+verify_file() {
+    local f=$1 name=$2 size sha
+    manifest_file "$name" || return 1
+    if [ ! -f "$f" ] || [ -L "$f" ]; then warn "$f is missing"; return 1; fi
+    size=$(($(wc -c <"$f")))
+    sha=$(sha256_of "$f") || return 1
+    if [ "$size" != "$M_SIZE" ] || [ "$sha" != "$M_SHA" ]; then
+        warn "$name does not match the signed manifest (expected $M_SHA, $M_SIZE bytes; got $sha, $size bytes)"
+        return 1
+    fi
+    return 0
+}
+
+# check_release WANT — the verified manifest is what was asked for: version WANT, or with an empty
+# WANT any release of the stable channel.
+check_release() {
+    if [ -n "$1" ]; then
+        [ "$M_VERSION" = "$1" ] || { warn "asked for version $1, but the signed manifest is for $M_VERSION"; return 1; }
+    else
+        [ "$M_CHANNEL" = stable ] || { warn "asked for the latest stable release, but the signed manifest is for the $M_CHANNEL $M_VERSION"; return 1; }
+    fi
+    return 0
+}
+# semver_cmp A B — prints lt, eq or gt (semantic version precedence; build metadata is ignored).
+semver_cmp() {
+    local LC_ALL=C a=${1%%+*} b=${2%%+*} ca cb pa="" pb="" x y
+    ca=${a%%-*} cb=${b%%-*}
+    [ "$ca" = "$a" ] || pa=${a#*-}
+    [ "$cb" = "$b" ] || pb=${b#*-}
+    while [ -n "$ca$cb" ]; do
+        x=${ca%%.*} y=${cb%%.*}
+        case $ca in *.*) ca=${ca#*.} ;; *) ca="" ;; esac
+        case $cb in *.*) cb=${cb#*.} ;; *) cb="" ;; esac
+        x=$(semver_id_cmp "${x:-0}" "${y:-0}")
+        [ "$x" = eq ] || { echo "$x"; return 0; }
+    done
+    if [ "$pa" = "$pb" ]; then echo eq; return 0; fi
+    [ -n "$pa" ] || { echo gt; return 0; }
+    [ -n "$pb" ] || { echo lt; return 0; }
+    while :; do
+        if [ -z "$pa" ]; then [ -z "$pb" ] && echo eq || echo lt; return 0; fi
+        if [ -z "$pb" ]; then echo gt; return 0; fi
+        x=${pa%%.*} y=${pb%%.*}
+        case $pa in *.*) pa=${pa#*.} ;; *) pa="" ;; esac
+        case $pb in *.*) pb=${pb#*.} ;; *) pb="" ;; esac
+        x=$(semver_id_cmp "$x" "$y")
+        [ "$x" = eq ] || { echo "$x"; return 0; }
+    done
+}
+semver_id_cmp() { # one dot-separated identifier: numbers by value, before words; words by ASCII
+    local LC_ALL=C a=$1 b=$2 na=1 nb=1
+    case $a in '' | *[!0-9]*) na=0 ;; esac
+    case $b in '' | *[!0-9]*) nb=0 ;; esac
+    if [ "$na$nb" = 11 ]; then
+        a=${a#"${a%%[!0]*}"} b=${b#"${b%%[!0]*}"}
+        if [ ${#a} -ne ${#b} ]; then [ ${#a} -lt ${#b} ] && echo lt || echo gt; return 0; fi
+    elif [ "$na$nb" = 10 ]; then echo lt; return 0
+    elif [ "$na$nb" = 01 ]; then echo gt; return 0; fi
+    if [ "$a" = "$b" ]; then echo eq; elif [[ $a < $b ]]; then echo lt; else echo gt; fi
+}
+
+# build_date FILE — the date= line of an installed BUILD file, or nothing (older packages have none).
+build_date() {
+    [ -r "$1" ] || return 0
+    sed -n 's/^date=\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z\)$/\1/p' "$1" | head -n 1
+}
+
+# allow_version VERSION DATE INSTALLED INSTALLED_DATE FORCE — refuses a version, or a build date (when
+# both are known), older than the installed one: an old signed release stays validly signed, so this is
+# what stops it from being replayed. With FORCE=1 a person can confirm it on a terminal.
+allow_version() {
+    local v=$1 d=$2 inst=$3 idate=$4 force=$5 why="" answer=""
+    [ -n "$inst" ] || return 0
+    if [ "$(semver_cmp "$v" "$inst")" = lt ]; then
+        why="version $v is older than the installed $inst"
+    elif [ -n "$d" ] && [ -n "$idate" ] && [ "${d//[!0-9]/}" -lt "${idate//[!0-9]/}" ]; then
+        why="version $v was built $d, which is older than the installed build ($inst, $idate)"
+    fi
+    [ -n "$why" ] || return 0
+    if [ "$force" != 1 ]; then warn "$why (use --force to downgrade)"; return 1; fi
+    if [ ! -t 0 ]; then warn "$why; a downgrade must be confirmed on a terminal"; return 1; fi
+    warn "$why. Security fixes may be lost and database changes are not undone."
+    printf 'Type the version (%s) to downgrade: ' "$v" >&2
+    IFS= read -r answer || answer=""
+    [ "$answer" = "$v" ] || { warn "not confirmed; nothing was changed"; return 1; }
+    return 0
+}
+# <<< release verification <<<
 
 # Directory of this script with symlinks resolved (bin/agern -> ../current/agern -> versions/X/agern).
 script_dir() {
@@ -84,6 +301,7 @@ if [ -z "${AGERN_PREFIX:-}" ] && [ -f "$SELF_DIR/../share/agern/agern.jar" ]; th
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then AGERN_SERVICE=systemd; else AGERN_SERVICE=none; fi
     JAR="$SHARE_DIR/agern.jar"
     PID_FILE=/run/agern/agern.pid
+    VERSIONS_STATE="$CACHE_DIR/versions.state"
 else
     LAYOUT=tarball
     if [ -n "${AGERN_PREFIX:-}" ]; then
@@ -100,17 +318,31 @@ else
     AGERN_USER=agern
     AGERN_SERVICE=none
     if [ -r "$PREFIX/agern.conf" ]; then
+        # Sourced, so it must be as trustworthy as this script.
+        if is_root && ! { trusted_path "$PREFIX" && trusted_path "$PREFIX/agern.conf"; }; then
+            die "not reading $PREFIX/agern.conf as root: it and $PREFIX must belong to root and not be writable by group or others"
+        fi
         # shellcheck source=/dev/null
         . "$PREFIX/agern.conf"
     fi
     JAR="$PREFIX/current/agern.jar"
     PID_FILE="$PREFIX/run/agern.pid"
+    VERSIONS_STATE="$PREFIX/versions.state"
 fi
 LOG_FILE="${AGERN_LOG_DIR:-/var/log/agern}/agern.log"
 SYSTEMD_UNIT=agern.service
 UPGRADE_TIMER=agern-upgrade.timer
 UPGRADE_PATH=agern-upgrade.path
 LAUNCHD_PLIST="/Library/LaunchDaemons/$LAUNCHD_LABEL.plist"
+
+# The trusted release keys: those of the installed version, never of a downloaded one.
+signers_file() {
+    if [ "$LAYOUT" = deb ]; then
+        printf '%s\n' "$SHARE_DIR/release-signers"
+    else
+        printf '%s/release-signers\n' "$(cd -P "$PREFIX/current" 2>/dev/null && pwd -P || printf '%s' "$PREFIX/current")"
+    fi
+}
 
 # Keys read from the env file by everything except 'agern run'. They are set as plain shell
 # variables (not exported), so nothing in the file can change PATH, LD_PRELOAD and the like for
@@ -120,18 +352,11 @@ KNOWN_KEYS="$KNOWN_KEYS FACTORY_GITHUB_ORG FACTORY_AUTH FACTORY_2FA FACTORY_ADMI
 KNOWN_KEYS="$KNOWN_KEYS FACTORY_DATA_DIR FACTORY_CLAUDE_BIN FACTORY_AGENT_PATH FACTORY_PUBLIC_URL"
 KNOWN_KEYS="$KNOWN_KEYS AGERN_JAVA AGERN_JAVA_OPTS JAVA_HOME AGERN_UPGRADE_CHANNEL AGERN_UPGRADE_MAX_WAIT_HOURS"
 KNOWN_KEYS="$KNOWN_KEYS FACTORY_SANDBOX FACTORY_SANDBOX_PODMAN_URL FACTORY_SANDBOX_CGROUP_PARENT FACTORY_SANDBOX_REGISTRIES"
-KNOWN_KEYS="$KNOWN_KEYS AGERN_SANDBOX_PRUNE_HOURS AGERN_SANDBOX_TEST_IMAGE FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS "
+KNOWN_KEYS="$KNOWN_KEYS AGERN_SANDBOX_PRUNE_HOURS AGERN_SANDBOX_TEST_IMAGE FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS"
+KNOWN_KEYS="$KNOWN_KEYS FACTORY_TRUSTED_PROXIES FACTORY_PROXY_SECRET FACTORY_SESSION_IDLE_MINUTES FACTORY_SESSION_MAX_HOURS "
 
 # Is FILE safe for root to parse: owned by root and not writable by group or others?
-root_owned_file() {
-    local f=$1 o m
-    [ -f "$f" ] && [ ! -L "$f" ] || return 1
-    o=$(stat -c %u "$f" 2>/dev/null || stat -f %u "$f")
-    m=$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")
-    [ "$o" = 0 ] || return 1
-    case $m in *[2367]? | *[2367]) return 1 ;; esac
-    return 0
-}
+root_owned_file() { [ -f "$1" ] && trusted_path "$1"; }
 
 # load_env_file FILE [all]
 # Reads KEY=VALUE lines (systemd EnvironmentFile style: no shell expansion, optional surrounding
@@ -179,7 +404,7 @@ ensure_env() {
 
 server_host() { # the address this host reaches the server on
     ensure_env
-    local host=${FACTORY_HOST:-0.0.0.0}
+    local host=${FACTORY_HOST:-127.0.0.1}
     case $host in '' | 0.0.0.0 | '::' | '[::]') host=127.0.0.1 ;; esac
     case $host in *:*) case $host in \[*) ;; *) host="[$host]" ;; esac ;; esac
     printf '%s\n' "$host"
@@ -229,21 +454,40 @@ installed_version() {
         if [ "$which" = current ]; then
             [ -r "$SHARE_DIR/VERSION" ] && tr -d '[:space:]' <"$SHARE_DIR/VERSION"
         elif [ -f "$CACHE_DIR/previous.deb" ]; then
-            deb_to_semver "$(dpkg-deb -f "$CACHE_DIR/previous.deb" Version 2>/dev/null || true)"
+            kept_version "$CACHE_DIR/previous.deb"
         fi
         return 0
     fi
     if [ -r "$PREFIX/$which/VERSION" ]; then tr -d '[:space:]' <"$PREFIX/$which/VERSION"; fi
 }
 
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        openssl dgst -sha256 "$1" | awk '{print $NF}'
-    fi
+# What is known about versions on this host, one 'key=version' line each, written only by root (or the
+# owner of an unprivileged install):
+#   healthy=V   V was seen running and answering /api/health with its version
+#   failed=V    V did not come up after its installation: never a rollback target, never installed
+#               automatically again ('agern upgrade --version V' by hand still can)
+#   skip=V      a person rolled back from V: not installed automatically again
+vs_has() { [ -f "$VERSIONS_STATE" ] && trusted_path "$VERSIONS_STATE" && grep -Fxq "$1=$2" "$VERSIONS_STATE"; }
+vs_edit() { # vs_edit VERSION [KEY...] — replaces everything recorded about VERSION
+    local v=$1 k tmp="$VERSIONS_STATE.tmp"
+    shift
+    [[ $v =~ $SEMVER_RE ]] || return 0
+    {
+        if [ -f "$VERSIONS_STATE" ] && trusted_path "$VERSIONS_STATE"; then
+            grep -E '^(healthy|failed|skip)=' "$VERSIONS_STATE" | grep -Fxv -e "healthy=$v" -e "failed=$v" -e "skip=$v" | tail -n 200 || true
+        fi
+        for k in "$@"; do printf '%s=%s\n' "$k" "$v"; done
+    } >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$VERSIONS_STATE" || warn "could not write $VERSIONS_STATE"
+}
+mark_healthy() { vs_edit "$1" healthy; }
+mark_failed() { vs_edit "$1" failed; }
+
+# version_proven VERSION — VERSION has been running healthy here (now, or as recorded) and never
+# failed its health check: only such a version is kept as a rollback target.
+version_proven() {
+    [ -n "$1" ] && ! vs_has failed "$1" || return 1
+    vs_has healthy "$1" && return 0
+    [ "$(running_version)" = "$1" ]
 }
 
 need_root_for_service() {
@@ -263,12 +507,46 @@ svc_is_running() {
         systemd) systemctl is-active --quiet "$SYSTEMD_UNIT" ;;
         launchd) launchctl print "system/$LAUNCHD_LABEL" 2>/dev/null | grep -q 'state = running' ;;
         *)
-            [ -r "$PID_FILE" ] || return 1
             local pid
-            pid=$(cat "$PID_FILE" 2>/dev/null || true)
+            pid=$(read_pid)
             [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
             ;;
     esac
+}
+
+# Prints the pid in the pid file, or nothing. The file can be left over from an installation where the
+# service user could write it: a link is not followed, only a number counts, and (tarball installs)
+# only a process of the service user.
+read_pid() {
+    local pid="" uid
+    [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 0
+    IFS= read -r pid <"$PID_FILE" 2>/dev/null || true
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || return 0
+    if [ "$LAYOUT" = tarball ]; then
+        uid=$(stat -c %u "/proc/$pid" 2>/dev/null || ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        [ -n "$uid" ] && [ "$uid" = "$(id -u "$AGERN_USER" 2>/dev/null)" ] || return 0
+    fi
+    printf '%s\n' "$pid"
+}
+
+# as_service_user CMD... — runs CMD as the service user: root drops its privileges first, anybody
+# else (an unprivileged install) already is that user.
+as_service_user() {
+    if ! is_root; then "$@"
+    elif command -v runuser >/dev/null 2>&1; then runuser -u "$AGERN_USER" -- "$@"
+    else sudo -n -u "$AGERN_USER" -- "$@"; fi
+}
+
+# The directory of the pid file belongs to whoever controls the service: root, when root does (older
+# installations gave it to the service user).
+prepare_run_dir() {
+    mkdir -p "$PREFIX/run"
+    if is_root; then
+        [ ! -L "$PREFIX/run" ] || die "$PREFIX/run is a symbolic link"
+        chown 0 "$PREFIX/run" && chmod 0755 "$PREFIX/run" || die "cannot take over $PREFIX/run"
+    fi
+    [ -w "$PREFIX/run" ] || die "this needs root; try: sudo agern start"
+    rm -f "$PID_FILE"
 }
 
 no_service_manager_deb() {
@@ -289,12 +567,23 @@ svc_start() {
         *)
             [ "$LAYOUT" = deb ] && no_service_manager_deb
             if svc_is_running; then
-                info "already running (pid $(cat "$PID_FILE"))"
+                info "already running (pid $(read_pid))"
                 return 0
             fi
-            mkdir -p "$PREFIX/run" "$AGERN_LOG_DIR"
-            nohup "$PREFIX/bin/agern" run </dev/null >>"$LOG_FILE" 2>&1 &
-            echo $! >"$PID_FILE"
+            prepare_run_dir
+            [ -d "$AGERN_LOG_DIR" ] || mkdir -p "$AGERN_LOG_DIR"
+            # The log belongs to the service user, so it is opened by that user, never by root
+            # (one it cannot write, left by an earlier root, is moved aside). The server's own pid,
+            # kept through both execs, goes to the pid file, which root opened.
+            local envs=("AGERN_PREFIX=$PREFIX") i=0
+            if is_root; then envs+=("HOME=$AGERN_DATA_DIR" "PATH=$PATH"); fi
+            # shellcheck disable=SC2016 # expanded by the inner shell
+            (
+                trap '' HUP
+                cd /
+                as_service_user env "${envs[@]}" sh -c 'echo "$$"; [ ! -e "$2" ] || [ -w "$2" ] || mv -f "$2" "$2.old"; exec "$1" run </dev/null >>"$2" 2>&1' sh "$PREFIX/bin/agern" "$LOG_FILE"
+            ) </dev/null >"$PID_FILE" 2>/dev/null &
+            while [ ! -s "$PID_FILE" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
             ;;
     esac
 }
@@ -311,13 +600,15 @@ svc_stop() {
             [ "$LAYOUT" = deb ] && no_service_manager_deb
             svc_is_running || { rm -f "$PID_FILE"; return 0; }
             local pid i=0
-            pid=$(cat "$PID_FILE")
-            kill -TERM "$pid" 2>/dev/null || true
+            pid=$(read_pid)
+            # shellcheck disable=SC2016 # expanded by the inner shell
+            as_service_user sh -c 'kill -TERM "$1"' sh "$pid" 2>/dev/null || true
             while kill -0 "$pid" 2>/dev/null; do
                 i=$((i + 1))
                 if [ "$i" -ge 60 ]; then
                     warn "pid $pid did not stop within 30 s; killing it"
-                    kill -KILL "$pid" 2>/dev/null || true
+                    # shellcheck disable=SC2016
+                    as_service_user sh -c 'kill -KILL "$1"' sh "$pid" 2>/dev/null || true
                     break
                 fi
                 sleep 0.5
@@ -459,11 +750,19 @@ cmd_activate() {
     [ -n "$v" ] || die "usage: agern activate VERSION [--no-start]"
     [ "${2:-}" = "--no-start" ] && start=0
     [ -f "$PREFIX/versions/$v/agern.jar" ] || die "$PREFIX/versions/$v is not an unpacked release"
-    local old_cur old_prev
+    local old_cur old_prev proven=0
     old_cur=$(link_target current)
     old_prev=$(link_target previous)
     if [ "$old_cur" != "versions/$v" ]; then
-        set_link previous "$old_cur"
+        # Only a version that has been running healthy becomes the rollback target; otherwise the one
+        # before it stays.
+        if [ -n "$old_cur" ] && version_proven "${old_cur#versions/}"; then
+            proven=1
+            mark_healthy "${old_cur#versions/}"
+            set_link previous "$old_cur"
+        elif [ "$old_prev" = "versions/$v" ]; then
+            set_link previous ""
+        fi
         set_link current "versions/$v"
     fi
     mkdir -p "$PREFIX/bin"
@@ -475,43 +774,89 @@ cmd_activate() {
     fi
     info "restarting with version $v"
     if svc_restart && wait_healthy "$v"; then
+        mark_healthy "$v"
         prune_versions
-        local prev
-        prev=$(link_target previous)
+        local prev=""
+        [ "$proven" = 1 ] && prev=$(link_target previous)
         info "now running $v${prev:+ (previous: ${prev#versions/}, 'agern rollback' switches back)}"
         return 0
     fi
+    mark_failed "$v"
     if [ -z "$old_cur" ] || [ "$old_cur" = "versions/$v" ]; then
-        die "version $v did not come up and there is nothing to roll back to (see 'agern logs')"
+        die "version $v did not come up and there is nothing to switch back to (see 'agern logs')"
     fi
-    warn "version $v did not come up; rolling back to ${old_cur#versions/}"
+    # Undoes the switch above; ${old_cur#versions/} was not touched and nothing is installed.
+    warn "version $v did not come up; switching back to ${old_cur#versions/}"
     set_link current "$old_cur"
+    if [ "$old_prev" = "versions/$v" ]; then old_prev=""; fi
     set_link previous "$old_prev"
     if svc_restart && wait_healthy "${old_cur#versions/}"; then
         prune_versions
         die "upgrade to $v failed and was rolled back; ${old_cur#versions/} is running again (see 'agern logs')"
     fi
-    die "upgrade to $v failed and the rollback to ${old_cur#versions/} did not come up either (see 'agern logs')"
+    die "upgrade to $v failed and ${old_cur#versions/} did not come up again either (see 'agern logs')"
+}
+
+# verify_installed_release VERSION — the unpacked versions/VERSION is a signed release: its kept
+# manifest and tarball verify, and the files are exactly those in the tarball.
+verify_installed_release() {
+    local v=$1 d="$PREFIX/versions/$1" x
+    verify_manifest "$d/release/MANIFEST" "$d/release/MANIFEST.sig" "$(signers_file)" || return 1
+    check_release "$v" || return 1
+    verify_file "$d/release/agern-$v.tar.gz" "agern-$v.tar.gz" || return 1
+    x="$TMP_DIR/verify"
+    rm -rf "$x"
+    mkdir "$x" && tar -xzf "$d/release/agern-$v.tar.gz" -C "$x" && mv "$x/agern-$v/.env.example" "$x/agern-$v/env.example" || return 1
+    if ! diff -rq -x release "$x/agern-$v" "$d" >/dev/null 2>&1; then
+        warn "the files in $d are not those of the signed release $v"
+        return 1
+    fi
+    rm -rf "$x"
 }
 
 cmd_rollback_tarball() {
     need_root_for_service rollback
     acquire_lock
+    make_tmp_dir
     local cur prev
     cur=$(link_target current)
     prev=$(link_target previous)
     [ -n "$prev" ] && [ -d "$PREFIX/$prev" ] || die "no previous version to roll back to"
-    info "rolling back from ${cur#versions/} to ${prev#versions/}"
+    ! vs_has failed "${prev#versions/}" || die "${prev#versions/} failed its health check here; not rolling back to it"
+    verify_installed_release "${prev#versions/}" || die "the kept version ${prev#versions/} could not be verified; nothing was changed"
+    info "rolling back from ${cur#versions/} to ${prev#versions/} (signature OK)"
+    if version_proven "${cur#versions/}"; then set_link previous "$cur"; else set_link previous ""; fi
     set_link current "$prev"
-    set_link previous "$cur"
-    svc_restart
-    wait_healthy "${prev#versions/}" || die "${prev#versions/} did not come up (see 'agern logs'); 'agern rollback' again switches back"
-    info "now running ${prev#versions/} (rollback again to return to ${cur#versions/})"
+    if ! { svc_restart && wait_healthy "${prev#versions/}"; }; then
+        mark_failed "${prev#versions/}"
+        die "${prev#versions/} did not come up (see 'agern logs')"
+    fi
+    mark_healthy "${prev#versions/}"
+    info "now running ${prev#versions/}"
 }
 
-download() { # download URL FILE
-    curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1" || die "download failed: $1"
+# download URL FILE MAX_BYTES
+download() {
+    curl -fsSL --retry 3 --connect-timeout 15 --max-filesize "$3" -o "$2" "$1" || die "download failed: $1"
 }
+
+# fetch_manifest DIR_URL FILE — downloads a release's manifest and signature to FILE and FILE.sig and
+# verifies them. Nothing of the release is looked at before that.
+fetch_manifest() {
+    signers_ready "$(signers_file)" || die "no release can be verified, so nothing was downloaded or changed"
+    rm -f "$2" "$2.sig"
+    info "fetching $1/MANIFEST"
+    download "$1/MANIFEST" "$2" "$RELEASE_MANIFEST_MAX"
+    download "$1/MANIFEST.sig" "$2.sig" "$RELEASE_MANIFEST_MAX"
+    verify_manifest "$2" "$2.sig" "$(signers_file)" || die "$1 is not a release signed by a trusted key; nothing was changed"
+}
+
+release_url() { # release_url WANT — the directory of release WANT, or of the latest stable one
+    if [ -n "$1" ]; then printf '%s/download/v%s\n' "$(release_base)" "$1"; else printf '%s/latest/download\n' "$(release_base)"; fi
+}
+
+# A private directory inside the prefix (not /tmp): downloads are verified and unpacked in it.
+make_tmp_dir() { TMP_DIR=$(mktemp -d "$PREFIX/.tmp.XXXXXX") || die "cannot create a directory in $PREFIX"; }
 
 release_base() {
     local base=${AGERN_RELEASE_BASE_URL:-$AGERN_REPO_DEFAULT_BASE}
@@ -524,60 +869,47 @@ cmd_upgrade_tarball() { # want force
     command -v curl >/dev/null 2>&1 || die "curl is required"
     command -v tar >/dev/null 2>&1 || die "tar is required"
     acquire_lock
-    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agern-upgrade.XXXXXX")
+    make_tmp_dir
 
-    local base sums_url
-    base=$(release_base)
-    if [ -n "$want" ]; then
-        sums_url="$base/download/v$want/SHA256SUMS"
-    else
-        sums_url="$base/latest/download/SHA256SUMS"
-    fi
-    info "fetching $sums_url"
-    download "$sums_url" "$TMP_DIR/SHA256SUMS"
+    local url tarball version current rel="$TMP_DIR/release"
+    url=$(release_url "$want")
+    mkdir "$rel"
+    fetch_manifest "$url" "$rel/MANIFEST"
+    check_release "$want" || die "nothing was changed"
+    version=$M_VERSION
+    info "release $version, built $M_DATE from commit $M_COMMIT (signature OK)"
 
-    local tarball version expected actual
-    tarball=$(awk '{sub(/^\*/, "", $2); print $2}' "$TMP_DIR/SHA256SUMS" | grep -E '^agern-.+\.tar\.gz$' | head -n 1 || true)
-    [ -n "$tarball" ] || die "SHA256SUMS lists no agern-<version>.tar.gz"
-    version=${tarball#agern-}
-    version=${version%.tar.gz}
-    [[ $version =~ $SEMVER_RE ]] || die "unexpected release file name: $tarball"
-    if [ -n "$want" ] && [ "$version" != "$want" ]; then die "release v$want contains $tarball"; fi
-
-    local current
     current=$(installed_version current)
     if [ "$version" = "$current" ] && [ "$force" = 0 ]; then
         info "version $version is already installed (use --force to reinstall it)"
         return 0
     fi
+    allow_version "$version" "$M_DATE" "$current" "$(build_date "$PREFIX/current/BUILD")" "$force" || die "nothing was changed"
 
-    local tar_url
-    tar_url="$(dirname "$sums_url")/$tarball"
-    info "downloading $tar_url"
-    download "$tar_url" "$TMP_DIR/$tarball"
-    expected=$(awk -v f="$tarball" '{n=$2; sub(/^\*/, "", n); if (n == f) {print $1; exit}}' "$TMP_DIR/SHA256SUMS")
-    actual=$(sha256_of "$TMP_DIR/$tarball")
-    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-        die "checksum mismatch for $tarball (expected ${expected:-none}, got $actual); nothing was changed"
-    fi
-    info "checksum OK ($actual)"
+    tarball="agern-$version.tar.gz"
+    manifest_file "$tarball" || die "nothing was changed"
+    info "downloading $url/$tarball"
+    download "$url/$tarball" "$rel/$tarball" "$M_SIZE"
+    verify_file "$rel/$tarball" "$tarball" || die "nothing was changed"
 
     mkdir "$TMP_DIR/x"
-    tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR/x"
+    tar -xzf "$rel/$tarball" -C "$TMP_DIR/x" || die "cannot unpack $tarball"
     local dir="$TMP_DIR/x/agern-$version"
     [ -f "$dir/agern.jar" ] && [ -f "$dir/install.sh" ] || die "$tarball does not look like an Agern release"
     [ "$(tr -d '[:space:]' <"$dir/VERSION")" = "$version" ] || die "$tarball: VERSION file does not say $version"
 
-    # The new release's installer places the files and calls its own 'agern activate'
-    # (restart, health check, automatic switch back on failure).
-    AGERN_PREFIX="$PREFIX" bash "$dir/install.sh" --upgrade
+    # The new release's installer verifies the release once more, places the files and calls its own
+    # 'agern activate' (restart, health check, automatic switch back on failure).
+    AGERN_PREFIX="$PREFIX" bash "$dir/install.sh" --upgrade --release-dir "$rel" --version-checked
 }
 
 # ---------------------------------------------------------------------------------------------
 # deb layout: upgrade, rollback, automatic upgrades
 #
-# /var/cache/agern (root, 0755) keeps current.deb (the installed package) and previous.deb (the
-# one before it, for 'agern rollback'); downloads land in partial/ (root, 0700) until verified.
+# /var/cache/agern (root, 0755) keeps current.deb (the installed package) and previous.deb (the last
+# version before it that ran healthy, for 'agern rollback'), each with its signed manifest next to it
+# (<package>.manifest and <package>.manifest.sig), verified again before every install. Downloads land
+# in partial/ (root, 0700) until verified. Unsigned packages are never kept.
 
 deb_lock() { # deb_lock [quiet] — one upgrade/rollback at a time
     mkdir -p "$CACHE_DIR"
@@ -592,6 +924,7 @@ deb_partial() {
     mkdir -p "$CACHE_DIR/partial"
     chmod 0755 "$CACHE_DIR"
     chmod 0700 "$CACHE_DIR/partial"
+    trusted_path "$CACHE_DIR" && trusted_path "$CACHE_DIR/partial" || die "$CACHE_DIR must belong to root and not be writable by others"
     printf '%s\n' "$CACHE_DIR/partial"
 }
 
@@ -606,169 +939,91 @@ deb_check_file() {
     printf '%s\n' "$ver"
 }
 
-# resolve_release CHANNEL WANT — reads the release's SHA256SUMS. Sets REL_DIR_URL, REL_FILE,
-# REL_SHA, REL_SEMVER, REL_DEB (dpkg version). Downloads nothing else.
+# A package file and its manifest always move together.
+kept_rm() { rm -f "$1" "$1.manifest" "$1.manifest.sig"; }
+kept_mv() {
+    kept_rm "$2"
+    mv -f "$1.manifest" "$2.manifest" && mv -f "$1.manifest.sig" "$2.manifest.sig" && mv -f "$1" "$2"
+}
+kept_cp() {
+    kept_rm "$2"
+    cp "$1" "$2" && cp "$1.manifest" "$2.manifest" && cp "$1.manifest.sig" "$2.manifest.sig" &&
+        chmod 0644 "$2" "$2.manifest" "$2.manifest.sig"
+}
+# The version a kept package says it is (for messages; what counts is verify_package).
+kept_version() {
+    [ -f "$1" ] && [ -r "$1.manifest" ] || return 0
+    sed -n 's/^version=\([0-9A-Za-z.-]*\)$/\1/p' "$1.manifest" | head -n 1
+}
+
+# verify_package FILE — FILE is the package of the signed release described by FILE.manifest(.sig).
+# dpkg only gets to read FILE after its signature, size and SHA-256 are right.
+verify_package() {
+    local f=$1 ver
+    verify_manifest "$f.manifest" "$f.manifest.sig" "$(signers_file)" || return 1
+    verify_file "$f" "agern_${M_VERSION}_all.deb" || return 1
+    ver=$(deb_check_file "$f") || return 1
+    [ "$ver" = "$(semver_to_deb "$M_VERSION")" ] || { warn "$f contains version $ver, not $M_VERSION"; return 1; }
+}
+
+# resolve_release WANT — downloads and verifies the manifest of release WANT, or of the latest stable
+# release. Sets REL_URL, REL_FILE, REL_SEMVER, REL_DEB (dpkg version) and REL_DATE.
 resolve_release() {
-    local channel=$1 want=$2 base dir sums
-    base=$(release_base)
-    if [ -n "$want" ]; then dir="$base/download/v$want"
-    elif [ "$channel" = main ]; then dir="$base/download/main-latest"
-    else dir="$base/latest/download"; fi
-    sums="$(deb_partial)/SHA256SUMS"
-    download "$dir/SHA256SUMS" "$sums"
-    REL_FILE=$(awk '{sub(/^\*/, "", $2); print $2}' "$sums" | grep -E "$DEB_FILE_RE" | head -n 1 || true)
-    [ -n "$REL_FILE" ] || die "$dir/SHA256SUMS lists no agern_<version>_all.deb"
-    REL_SHA=$(awk -v f="$REL_FILE" '{n=$2; sub(/^\*/, "", n); if (n == f) {print $1; exit}}' "$sums")
-    [[ $REL_SHA =~ ^[0-9a-f]{64}$ ]] || die "no valid checksum for $REL_FILE in $dir/SHA256SUMS"
-    REL_SEMVER=${REL_FILE#agern_}
-    REL_SEMVER=${REL_SEMVER%_all.deb}
-    if [ -n "$want" ] && [ "$REL_SEMVER" != "$want" ]; then die "release v$want contains $REL_FILE"; fi
+    local part
+    part=$(deb_partial) || exit 1
+    REL_URL=$(release_url "$1")
+    fetch_manifest "$REL_URL" "$part/MANIFEST"
+    check_release "$1" || die "nothing was changed"
+    REL_SEMVER=$M_VERSION REL_DATE=$M_DATE
+    REL_FILE="agern_${REL_SEMVER}_all.deb"
     REL_DEB=$(semver_to_deb "$REL_SEMVER")
-    REL_DIR_URL=$dir
-    rm -f "$sums"
+    manifest_file "$REL_FILE" || die "nothing was changed"
 }
 
-# Downloads the resolved release and verifies it; prints the path of the verified package.
+# fetch_release — downloads the resolved release's package to $CACHE_DIR/$REL_FILE, verified and with
+# its manifest next to it.
 fetch_release() {
-    local part out actual ver
+    local part out
+    part=$(deb_partial) || exit 1
     out="$CACHE_DIR/$REL_FILE"
-    # Kept from an earlier run that postponed the install (root-only directory): no second download
-    # when it still matches the release's checksum and version.
-    if root_owned_file "$out" && [ "$(sha256_of "$out")" = "$REL_SHA" ] &&
-        [ "$(deb_check_file "$out" 2>/dev/null || true)" = "$REL_DEB" ]; then
-        info "using the already downloaded $out (checksum OK)" >&2
-        printf '%s\n' "$out"
-        return 0
-    fi
-    part=$(deb_partial)
-    rm -f "$part/$REL_FILE"
-    info "downloading $REL_DIR_URL/$REL_FILE" >&2
-    download "$REL_DIR_URL/$REL_FILE" "$part/$REL_FILE"
-    actual=$(sha256_of "$part/$REL_FILE")
-    if [ "$actual" != "$REL_SHA" ]; then
+    verify_manifest "$part/MANIFEST" "$part/MANIFEST.sig" "$(signers_file)" && check_release "$REL_SEMVER" || die "nothing was changed"
+    # Kept from an earlier run that postponed the install: no second download when it still matches.
+    if root_owned_file "$out" && verify_file "$out" "$REL_FILE" 2>/dev/null; then
+        info "using the already downloaded $out"
+        rm -f "$out.manifest" "$out.manifest.sig"
+    else
+        kept_rm "$out"
         rm -f "$part/$REL_FILE"
-        die "checksum mismatch for $REL_FILE (expected $REL_SHA, got $actual); nothing was changed"
-    fi
-    ver=$(deb_check_file "$part/$REL_FILE")
-    [ "$ver" = "$REL_DEB" ] || die "$REL_FILE contains version $ver, expected $REL_DEB"
-    info "checksum OK ($actual)" >&2
-    chmod 0644 "$part/$REL_FILE"
-    mv -f "$part/$REL_FILE" "$out"
-    printf '%s\n' "$out"
-}
-
-# fetch_kept DIR_URL SEMVER DEBVER — downloads agern_<semver>_all.deb from a release directory into
-# current.deb when its SHA-256 matches that release's SHA256SUMS and it has exactly version DEBVER.
-fetch_kept() {
-    local dir=$1 sv=$2 inst=$3 part sha
-    part=$(deb_partial)
-    rm -f "$part/SHA256SUMS.keep" "$part/keep.deb"
-    if curl -fsSL --retry 2 --connect-timeout 15 -o "$part/SHA256SUMS.keep" "$dir/SHA256SUMS" 2>/dev/null &&
-        sha=$(awk -v f="agern_${sv}_all.deb" '{n=$2; sub(/^\*/, "", n); if (n == f) {print $1; exit}}' "$part/SHA256SUMS.keep") &&
-        [ -n "$sha" ] &&
-        curl -fsSL --retry 2 --connect-timeout 15 -o "$part/keep.deb" "$dir/agern_${sv}_all.deb" 2>/dev/null &&
-        [ "$(sha256_of "$part/keep.deb")" = "$sha" ] &&
-        [ "$(dpkg-deb -f "$part/keep.deb" Version 2>/dev/null || true)" = "$inst" ]; then
-        chmod 0644 "$part/keep.deb"
-        mv -f "$part/keep.deb" "$CACHE_DIR/current.deb"
-        rm -f "$part/SHA256SUMS.keep"
-        return 0
-    fi
-    rm -f "$part/SHA256SUMS.keep" "$part/keep.deb"
-    return 1
-}
-
-# repack_installed DEBVER — rebuilds the installed package into current.deb from dpkg's own records:
-# the file list and maintainer scripts in /var/lib/dpkg/info and the files under /usr. Everything
-# read is root-owned (checked); nothing the service user can write goes into the package. Refuses
-# when 'dpkg --verify' reports a changed file.
-repack_installed() {
-    local inst=$1 info=/var/lib/dpkg/info part root p f
-    [ "$(deb_installed_version)" = "$inst" ] || return 1
-    [ -r "$info/agern.list" ] || return 1
-    # Documentation that dpkg was told not to install (path-exclude, e.g. Ubuntu's minimized images)
-    # is reported missing; it is left out of the copy. Any other difference: no copy.
-    if dpkg --verify agern 2>&1 | grep -q -v -E '^missing +/usr/share/(doc|man|locale)/'; then
-        warn "installed files differ from the package ('dpkg --verify agern'); not rebuilding a copy from them"
-        return 1
-    fi
-    part=$(deb_partial)
-    root="$part/repack"
-    rm -rf "$root"
-    mkdir -p "$root/DEBIAN"
-    while IFS= read -r p; do
-        case $p in /. | /usr) continue ;; /usr/*) ;; *) warn "unexpected path in the file list: $p"; rm -rf "$root"; return 1 ;; esac
-        if [ -L "$p" ]; then
-            warn "unexpected symbolic link $p"; rm -rf "$root"; return 1
-        elif [ -d "$p" ]; then
-            mkdir -p "$root$p"
-        elif [ -f "$p" ]; then
-            root_owned_file "$p" || { warn "$p is not root-owned or is writable by others"; rm -rf "$root"; return 1; }
-            mkdir -p "$root$(dirname "$p")"
-            cp -p "$p" "$root$p"
-        else
-            case $p in /usr/share/doc/* | /usr/share/man/* | /usr/share/locale/*) continue ;; esac
-            warn "$p from the file list is missing"; rm -rf "$root"; return 1
+        manifest_file "$REL_FILE" || die "nothing was changed"
+        info "downloading $REL_URL/$REL_FILE"
+        download "$REL_URL/$REL_FILE" "$part/$REL_FILE" "$M_SIZE"
+        if ! verify_file "$part/$REL_FILE" "$REL_FILE"; then
+            rm -f "$part/$REL_FILE"
+            die "nothing was changed"
         fi
-    done <"$info/agern.list"
-    find "$root" -type d -exec chmod 0755 {} +
-    dpkg-query -s agern | grep -v -e '^Status:' -e '^Conffiles:' >"$root/DEBIAN/control"
-    for f in postinst prerm postrm md5sums; do
-        if [ -f "$info/agern.$f" ]; then
-            root_owned_file "$info/agern.$f" || { rm -rf "$root"; return 1; }
-            cp "$info/agern.$f" "$root/DEBIAN/$f"
-        fi
-    done
-    chmod 0644 "$root/DEBIAN/control"
-    if [ -f "$root/DEBIAN/md5sums" ]; then
-        # Only the files that are in the copy.
-        while IFS= read -r line; do
-            [ -f "$root/${line#*  }" ] && printf '%s\n' "$line"
-        done <"$root/DEBIAN/md5sums" >"$root/DEBIAN/md5sums.new"
-        mv -f "$root/DEBIAN/md5sums.new" "$root/DEBIAN/md5sums"
-        chmod 0644 "$root/DEBIAN/md5sums"
+        chmod 0644 "$part/$REL_FILE" && mv -f "$part/$REL_FILE" "$out" || die "cannot write $out"
     fi
-    for f in postinst prerm postrm; do [ ! -f "$root/DEBIAN/$f" ] || chmod 0755 "$root/DEBIAN/$f"; done
-    if dpkg-deb --build --root-owner-group -Zxz "$root" "$part/repack.deb" >/dev/null 2>&1 &&
-        [ "$(dpkg-deb -f "$part/repack.deb" Version 2>/dev/null || true)" = "$inst" ]; then
-        chmod 0644 "$part/repack.deb"
-        mv -f "$part/repack.deb" "$CACHE_DIR/current.deb"
-        rm -rf "$root"
-        return 0
-    fi
-    rm -rf "$root" "$part/repack.deb"
-    return 1
+    cp "$part/MANIFEST" "$out.manifest" && cp "$part/MANIFEST.sig" "$out.manifest.sig" &&
+        chmod 0644 "$out.manifest" "$out.manifest.sig" || die "cannot write $out.manifest"
 }
 
-# Makes sure current.deb holds the installed version (for a later rollback): the cached copy, the
-# same version from its GitHub release (verified), or a copy rebuilt from the installed files.
+# deb_keep_installed SEMVER — makes sure current.deb is the signed package of the installed version (for
+# a later rollback): the kept copy, or the same version from its release, verified. A package
+# rebuilt from the installed files could not be verified later, so there is no such fallback.
 deb_keep_installed() {
-    local inst=$1 cand sv
-    [ -n "$inst" ] || return 0
-    if [ -f "$CACHE_DIR/current.deb" ] && [ "$(dpkg-deb -f "$CACHE_DIR/current.deb" Version 2>/dev/null || true)" = "$inst" ]; then
+    local sv=$1
+    if [ "$(kept_version "$CACHE_DIR/current.deb")" = "$sv" ] && (verify_package "$CACHE_DIR/current.deb"); then
         return 0
     fi
-    sv=$(deb_to_semver "$inst")
-    cand="$CACHE_DIR/agern_${sv}_all.deb"
-    if [ -f "$cand" ] && [ "$(dpkg-deb -f "$cand" Version 2>/dev/null || true)" = "$inst" ]; then
-        cp -f "$cand" "$CACHE_DIR/current.deb"
-        return 0
-    fi
-    local dir
-    case $inst in
-        *~main*) dir="$(release_base)/download/main-latest" ;;   # only while it is still the newest main build
-        *) dir="$(release_base)/download/v$sv" ;;
-    esac
-    if fetch_kept "$dir" "$sv" "$inst"; then
+    kept_rm "$CACHE_DIR/current.deb"
+    # In a subshell: its 'die' only means that there is no copy.
+    if [[ $sv =~ $RELEASE_SEMVER_RE ]] && (resolve_release "$sv" && fetch_release) && kept_cp "$CACHE_DIR/agern_${sv}_all.deb" "$CACHE_DIR/current.deb"; then
         info "kept a copy of the installed version $sv (downloaded and verified) for 'agern rollback'"
         return 0
     fi
-    if repack_installed "$inst"; then
-        info "kept a copy of the installed version $sv (rebuilt from the installed files) for 'agern rollback'"
-        return 0
-    fi
-    warn "no copy of the installed version $sv could be kept; after this upgrade 'agern rollback' cannot return to it"
-    rm -f "$CACHE_DIR/current.deb"
+    kept_rm "$CACHE_DIR/current.deb"
+    warn "no signed copy of the installed version $sv is available; after this upgrade neither 'agern rollback' nor an automatic rollback can return to it"
+    return 0
 }
 
 config_complete() { # the service is started by the package only when this holds
@@ -785,36 +1040,58 @@ apt_install() {
     DEBIAN_FRONTEND=noninteractive apt-get install "${opts[@]}" "$f"
 }
 
-# deb_install FILE [rollback] — installs FILE with apt (dependencies resolve, downgrades allowed),
-# rotates current.deb/previous.deb, waits for the restarted service and, when the new version does
-# not come up, reinstalls the one before it.
+# deb_install FILE [upgrade|rollback|unsigned] — verifies FILE (a file in the root-only cache) and
+# installs that same file with apt (dependencies resolve, downgrades allowed), rotates
+# current.deb/previous.deb, waits for the restarted service and, when the new version does not come up,
+# reinstalls the one before it. 'unsigned' only comes from 'agern upgrade --file --allow-unsigned'.
 deb_install() {
-    local f=$1 mode=${2:-upgrade} new inst sv
-    new=$(deb_check_file "$f")
+    local f=$1 mode=${2:-upgrade} new sv inst inst_sv="" proven=0
     inst=$(deb_installed_version)
-    [ "$mode" = rollback ] || deb_keep_installed "$inst"
+    [ -n "$inst" ] && inst_sv=$(deb_to_semver "$inst")
+    if version_proven "$inst_sv"; then
+        proven=1
+        mark_healthy "$inst_sv"
+    fi
+
+    if [ "$mode" = unsigned ]; then
+        new=$(deb_check_file "$f") || die "nothing was changed"
+        sv=$(deb_to_semver "$new")
+    else
+        verify_package "$f" || die "$f could not be verified; nothing was changed"
+        sv=$M_VERSION
+        new=$(semver_to_deb "$sv")
+    fi
+    if [ "$mode" != rollback ] && [ -n "$inst" ] && [ "$inst" != "$new" ]; then
+        if [ "$proven" = 1 ]; then
+            deb_keep_installed "$inst_sv"
+        else
+            info "the installed $inst_sv has not been seen running healthy; it is not kept for 'agern rollback'"
+        fi
+    fi
 
     info "installing agern $new (installed: ${inst:-none})"
-    apt_install "$f" || die "installing $f failed; ${inst:-nothing} is still installed"
+    apt_install "$f" || die "installing $f failed; installed now: $(deb_installed_version || true)"
 
-    # Rotate the kept packages: what was installed becomes previous.deb, FILE becomes current.deb.
-    local tmp="$CACHE_DIR/.rotate.$$"
+    # Rotate the kept packages: only a version that ran healthy becomes previous.deb.
+    local cur="$CACHE_DIR/current.deb" prev="$CACHE_DIR/previous.deb" tmp="$CACHE_DIR/rotate.deb"
     if [ "$mode" = rollback ]; then
-        mv -f "$CACHE_DIR/current.deb" "$tmp" 2>/dev/null || true
-        mv -f "$CACHE_DIR/previous.deb" "$CACHE_DIR/current.deb"
-        if [ -f "$tmp" ]; then mv -f "$tmp" "$CACHE_DIR/previous.deb"; else rm -f "$CACHE_DIR/previous.deb"; fi
+        kept_rm "$tmp"
+        if [ "$proven" = 1 ] && [ "$(kept_version "$cur")" = "$inst_sv" ]; then kept_mv "$cur" "$tmp" || kept_rm "$tmp"; fi
+        kept_mv "$prev" "$cur" || kept_rm "$cur"
+        if [ -f "$tmp" ]; then kept_mv "$tmp" "$prev" || kept_rm "$prev"; fi
     else
-        if [ -f "$CACHE_DIR/current.deb" ] && [ "$inst" != "$new" ]; then
-            mv -f "$CACHE_DIR/current.deb" "$CACHE_DIR/previous.deb"
-        elif [ "$inst" != "$new" ]; then
-            rm -f "$CACHE_DIR/previous.deb"   # older than what was installed: not a rollback target
+        if [ "$inst" != "$new" ]; then
+            if [ "$proven" = 1 ] && [ "$(kept_version "$cur")" = "$inst_sv" ]; then
+                kept_mv "$cur" "$prev" || kept_rm "$prev"
+            elif [ "$proven" = 1 ] || [ "$(kept_version "$prev")" = "$sv" ]; then
+                kept_rm "$prev"   # older than what was replaced, or the new version itself
+            fi
         fi
-        cp -f "$f" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$CACHE_DIR/current.deb"
+        if [ "$mode" = unsigned ]; then kept_rm "$cur"; else kept_cp "$f" "$cur" || kept_rm "$cur"; fi
     fi
     # Only current.deb and previous.deb are kept.
-    find "$CACHE_DIR" -maxdepth 1 -name 'agern_*_all.deb' -type f -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 -name 'agern_*_all.deb*' -type f -delete 2>/dev/null || true
 
-    sv=$(deb_to_semver "$new")
     if ! config_complete; then
         info "agern $new is installed; the configuration is incomplete, so the service was not started"
         return 0
@@ -828,13 +1105,19 @@ deb_install() {
         return 0
     fi
     if wait_healthy "$sv"; then
-        info "now running $sv${inst:+ (previous: $(deb_to_semver "$inst"); 'agern rollback' switches back)}"
+        mark_healthy "$sv"
+        local back
+        back=$(kept_version "$prev")
+        info "now running $sv${back:+ ('agern rollback' returns to $back)}"
         return 0
     fi
-    if [ "$mode" != rollback ] && [ -n "$inst" ] && [ "$inst" != "$new" ] && [ -f "$CACHE_DIR/previous.deb" ]; then
-        warn "version $sv did not come up; reinstalling $(deb_to_semver "$inst")"
-        deb_install "$CACHE_DIR/previous.deb" rollback || true
-        die "upgrade to $sv failed and was rolled back (see 'agern logs')"
+    mark_failed "$sv"
+    if [ "$mode" != rollback ] && [ -n "$inst" ] && [ "$inst" != "$new" ] && [ "$(kept_version "$prev")" = "$inst_sv" ]; then
+        warn "version $sv did not come up; reinstalling $inst_sv"
+        if (deb_install "$prev" rollback); then
+            die "upgrade to $sv failed and was rolled back to $inst_sv; $sv is not installed automatically again (see 'agern logs')"
+        fi
+        die "upgrade to $sv failed and the rollback to $inst_sv did not work either (see 'agern logs')"
     fi
     die "version $sv did not come up (see 'agern logs')"
 }
@@ -853,53 +1136,83 @@ deb_check_idle() {
     die "not restarting now, the server is $(describe_activity). Try again later, or use --force (interrupted runs fail)"
 }
 
+MAIN_BUILDS_HINT="builds of main are not signed and are for testing only: download one yourself and install it with 'sudo agern upgrade --file <package> --allow-unsigned'"
 valid_channel() {
-    case $1 in stable | main) return 0 ;; esac
-    die "unknown channel '$1' (stable or main)"
+    case $1 in
+        stable) return 0 ;;
+        main) die "the main channel cannot be installed from: $MAIN_BUILDS_HINT" ;;
+    esac
+    die "unknown channel '$1' (only stable)"
 }
 
-cmd_upgrade_deb() { # channel want file force
-    local channel=$1 want=$2 file=$3 force=$4 inst f
+# upgrade_file FILE FORCE ALLOW_UNSIGNED — a package root names. It is copied to the root-only cache
+# first, so what is checked is what is installed.
+upgrade_file() {
+    local file=$1 force=$2 unsigned=$3 inst=$4 part loc f fv sv date="" dir
+    [ -f "$file" ] || die "$file does not exist"
+    part=$(deb_partial) || exit 1
+    loc="$part/local.deb"
+    kept_rm "$loc"
+    if [ "$unsigned" = 1 ]; then
+        warn "=================================================================="
+        warn "INSTALLING AN UNSIGNED PACKAGE (--allow-unsigned)"
+        warn "Nothing proves who built $file. It runs as root during the"
+        warn "installation. Continue only with a package you built or checked."
+        warn "=================================================================="
+        cp "$file" "$loc" || die "cannot copy $file"
+        fv=$(deb_check_file "$loc") || die "nothing was changed"
+        sv=$(deb_to_semver "$fv")
+        [[ $sv =~ $SEMVER_RE ]] || die "unexpected version '$sv' in $file"
+    else
+        dir=$(dirname "$file")
+        if [ ! -f "$dir/MANIFEST" ] || [ ! -f "$dir/MANIFEST.sig" ]; then
+            die "$file has no signature: put the release's MANIFEST and MANIFEST.sig next to it. To install a package that is not signed, and only if you built or checked it yourself, add --allow-unsigned"
+        fi
+        cp "$file" "$loc" && cp "$dir/MANIFEST" "$loc.manifest" && cp "$dir/MANIFEST.sig" "$loc.manifest.sig" || die "cannot copy $file"
+        verify_package "$loc" || die "nothing was changed"
+        sv=$M_VERSION date=$M_DATE
+        fv=$(semver_to_deb "$sv")
+    fi
+    if [ "$fv" = "$inst" ] && [ "$force" = 0 ]; then
+        info "version $fv is already installed (use --force to reinstall it)"
+        kept_rm "$loc"
+        return 0
+    fi
+    allow_version "$sv" "$date" "$(deb_to_semver "$inst")" "$(build_date "$SHARE_DIR/BUILD")" "$force" || die "nothing was changed"
+    deb_check_idle "$force"
+    f="$CACHE_DIR/agern_${sv}_all.deb"
+    if [ "$unsigned" = 1 ]; then
+        kept_rm "$f"
+        chmod 0644 "$loc" && mv -f "$loc" "$f" || die "cannot write $f"
+        deb_install "$f" unsigned
+    else
+        chmod 0644 "$loc" "$loc.manifest" "$loc.manifest.sig" && kept_mv "$loc" "$f" || die "cannot write $f"
+        deb_install "$f"
+    fi
+}
+
+cmd_upgrade_deb() { # want file force allow_unsigned
+    local want=$1 file=$2 force=$3 unsigned=$4 inst
     need_root upgrade
     command -v curl >/dev/null 2>&1 || die "curl is required"
     deb_lock
     inst=$(deb_installed_version)
     if [ -n "$file" ]; then
-        case $file in /*) ;; *) file="$(pwd -P)/$file" ;; esac
-        local fv
-        fv=$(deb_check_file "$file")
-        if [ "$fv" = "$inst" ] && [ "$force" = 0 ]; then info "version $fv is already installed (use --force to reinstall it)"; return 0; fi
-        if [ -n "$inst" ] && dpkg --compare-versions "$fv" lt "$inst" && [ "$force" = 0 ]; then
-            die "$file is version $fv, older than the installed $inst (use --force to downgrade)"
-        fi
-        deb_check_idle "$force"
-        # Install from a root-owned copy, so the file cannot change between check and install.
-        local part
-        part=$(deb_partial)
-        cp -f "$file" "$part/local.deb"
-        fv=$(deb_check_file "$part/local.deb")
-        f="$CACHE_DIR/agern_$(deb_to_semver "$fv")_all.deb"
-        chmod 0644 "$part/local.deb"
-        mv -f "$part/local.deb" "$f"
-        info "installing $file (no checksum: a file you named)"
-        deb_install "$f"
+        upgrade_file "$file" "$force" "$unsigned" "$inst"
         return
     fi
     ensure_env
-    [ -n "$channel" ] || channel=${AGERN_UPGRADE_CHANNEL:-stable}
-    valid_channel "$channel"
-    if [ -n "$want" ]; then info "looking for release v$want"; else info "looking for the latest release on the $channel channel"; fi
-    resolve_release "$channel" "$want"
+    if [ -n "$want" ]; then info "looking for release v$want"; else info "looking for the latest release"; fi
+    resolve_release "$want"
+    info "release $REL_SEMVER, built $REL_DATE from commit $M_COMMIT (signature OK)"
     if [ "$REL_DEB" = "$inst" ] && [ "$force" = 0 ]; then
         info "version $REL_SEMVER is already installed (use --force to reinstall it)"
         return 0
     fi
-    if [ -n "$inst" ] && dpkg --compare-versions "$REL_DEB" lt "$inst" && [ "$force" = 0 ]; then
-        die "the $channel release is $REL_SEMVER, older than the installed $(deb_to_semver "$inst") (use --force to downgrade)"
-    fi
+    allow_version "$REL_SEMVER" "$REL_DATE" "$(deb_to_semver "$inst")" "$(build_date "$SHARE_DIR/BUILD")" "$force" || die "nothing was changed"
     deb_check_idle "$force"
-    f=$(fetch_release)
-    deb_install "$f"
+    fetch_release
+    deb_install "$CACHE_DIR/$REL_FILE"
 }
 
 cmd_rollback_deb() {
@@ -907,13 +1220,20 @@ cmd_rollback_deb() {
     [ "${1:-}" = --force ] && force=1
     need_root rollback
     deb_lock
-    [ -f "$CACHE_DIR/previous.deb" ] || die "no previous package is kept in $CACHE_DIR, so there is nothing to roll back to (the last 'agern upgrade' could not keep a copy of the version it replaced). To go back, install an older release explicitly: sudo agern upgrade --version X.Y.Z --force, or --file <package> --force"
-    local prev inst
-    prev=$(deb_check_file "$CACHE_DIR/previous.deb")
-    inst=$(deb_installed_version)
+    local prev inst file="$CACHE_DIR/previous.deb"
+    [ -f "$file" ] || die "no previous package is kept in $CACHE_DIR, so there is nothing to roll back to (only a signed version that ran healthy before the last 'agern upgrade' is kept). To go back, install an older release explicitly: sudo agern upgrade --version X.Y.Z --force"
+    verify_package "$file" || die "the kept package could not be verified; nothing was changed"
+    prev=$M_VERSION
+    ! vs_has failed "$prev" || die "$prev failed its health check here; not rolling back to it"
+    inst=$(deb_to_semver "$(deb_installed_version)")
     deb_check_idle "$force"
-    info "rolling back from ${inst:-none} to $prev"
-    deb_install "$CACHE_DIR/previous.deb" rollback
+    info "rolling back from ${inst:-none} to $prev (signature OK)"
+    deb_install "$file" rollback
+    # A person did not want this version: the timer must not bring it back.
+    if [ -n "$inst" ] && [ "$inst" != "$prev" ] && ! vs_has failed "$inst"; then
+        if vs_has healthy "$inst"; then vs_edit "$inst" healthy skip; else vs_edit "$inst" skip; fi
+        info "automatic upgrades will not install $inst again (a newer release: yes)"
+    fi
 }
 
 # --- automatic upgrades ----------------------------------------------------------------------
@@ -921,13 +1241,19 @@ cmd_rollback_deb() {
 # State in /var/cache/agern/auto-upgrade.state (root-owned, written only here):
 #   pending_target=<dpkg version> pending_since=<epoch>  waiting for the server to become idle
 #   gave_up=<dpkg version>                                waited too long; not retried
+#   try_target=<dpkg version> try_count=<n> try_after=<epoch>  attempts that did not get as far as a
+#                                                         health check, and when the next may start
+# What a run does depends on nothing the agern user can write: agern-upgrade.path only starts it, and
+# /var/lib/agern/upgrade-request is never opened, listed or followed. The run always checks for the
+# latest signed stable release; it has no version, URL, force or rollback argument.
 
 STATE_FILE_NAME=auto-upgrade.state
-st_pending_target="" st_pending_since="" st_gave_up=""
+AUTO_MAX_TRIES=3
+st_pending_target="" st_pending_since="" st_gave_up="" st_try_target="" st_try_count="" st_try_after=""
 
 state_read() {
     local f="$CACHE_DIR/$STATE_FILE_NAME" line k v
-    st_pending_target="" st_pending_since="" st_gave_up=""
+    st_pending_target="" st_pending_since="" st_gave_up="" st_try_target="" st_try_count="" st_try_after=""
     root_owned_file "$f" || return 0
     while IFS= read -r line || [ -n "$line" ]; do
         k=${line%%=*}
@@ -937,16 +1263,39 @@ state_read() {
             pending_target) st_pending_target=$v ;;
             pending_since) [[ $v =~ ^[0-9]+$ ]] && st_pending_since=$v ;;
             gave_up) st_gave_up=$v ;;
+            try_target) st_try_target=$v ;;
+            try_count) [[ $v =~ ^[0-9]{1,3}$ ]] && st_try_count=$v ;;
+            try_after) [[ $v =~ ^[0-9]{1,12}$ ]] && st_try_after=$v ;;
         esac
     done <"$f"
+    return 0
 }
 
 state_write() {
     local f="$CACHE_DIR/$STATE_FILE_NAME"
     mkdir -p "$CACHE_DIR"
-    printf 'pending_target=%s\npending_since=%s\ngave_up=%s\n' "$st_pending_target" "$st_pending_since" "$st_gave_up" >"$f.tmp"
+    printf 'pending_target=%s\npending_since=%s\ngave_up=%s\ntry_target=%s\ntry_count=%s\ntry_after=%s\n' \
+        "$st_pending_target" "$st_pending_since" "$st_gave_up" "$st_try_target" "$st_try_count" "$st_try_after" >"$f.tmp"
     chmod 0644 "$f.tmp"
     mv -f "$f.tmp" "$f"
+}
+
+# note_try TARGET SEMVER PERMANENT — an attempt failed before any health check (download, apt): the next
+# one waits 30 minutes per failure so far, at most 4 hours. With PERMANENT=1 the version is given up
+# after AUTO_MAX_TRIES attempts.
+note_try() {
+    [ "$st_try_target" = "$1" ] || st_try_count=0
+    st_try_target=$1
+    st_try_count=$((${st_try_count:-0} + 1))
+    local n=$st_try_count
+    [ "$n" -le 8 ] || n=8
+    st_try_after=$(($(date +%s) + n * 1800))
+    [ "$st_try_count" -lt 900 ] || st_try_count=900
+    if [ "$3" = 1 ] && [ "$st_try_count" -ge "$AUTO_MAX_TRIES" ]; then
+        mark_failed "$2"
+        warn "installing $2 failed $st_try_count times; it is not tried automatically again ('agern upgrade' by hand still is possible)"
+    fi
+    state_write
 }
 
 # agern-upgrade.path stops watching (failed, result trigger-limit-hit) once its trigger limit is hit
@@ -965,6 +1314,7 @@ rearm_upgrade_path() {
 }
 
 auto_upgrade_run() {
+    [ $# -eq 0 ] || die "usage: agern auto-upgrade run (no options)"
     need_root auto-upgrade run
     need_deb auto-upgrade
     rearm_upgrade_path
@@ -975,9 +1325,9 @@ auto_upgrade_run() {
     valid_channel "$channel"
     [[ $max =~ ^[0-9]+$ ]] || die "AGERN_UPGRADE_MAX_WAIT_HOURS must be a whole number of hours"
     inst=$(deb_installed_version)
-    resolve_release "$channel" ""
+    resolve_release ""
     state_read
-    if [ -n "$inst" ] && ! dpkg --compare-versions "$REL_DEB" gt "$inst"; then
+    if [ -n "$inst" ] && [ "$(semver_cmp "$REL_SEMVER" "$(deb_to_semver "$inst")")" != gt ]; then
         info "up to date: $(deb_to_semver "$inst") installed, latest on the $channel channel is $REL_SEMVER"
         st_pending_target="" st_pending_since=""
         state_write
@@ -989,7 +1339,20 @@ auto_upgrade_run() {
         upgrade_report none "" "$channel"
         return 0
     fi
+    if vs_has failed "$REL_SEMVER" || vs_has skip "$REL_SEMVER"; then
+        info "not upgrading to $REL_SEMVER: it failed here or was rolled back earlier. A newer release is tried automatically; 'agern upgrade' installs this one by hand"
+        st_pending_target="" st_pending_since=""
+        state_write
+        upgrade_report none "" "$channel"
+        return 0
+    fi
+    allow_version "$REL_SEMVER" "$REL_DATE" "$(deb_to_semver "$inst")" "$(build_date "$SHARE_DIR/BUILD")" 0 || die "nothing was changed"
     now=$(date +%s)
+    if [ "$st_try_target" = "$REL_DEB" ] && [ -n "$st_try_after" ] && [ "$now" -lt "$st_try_after" ]; then
+        info "not upgrading to $REL_SEMVER yet: attempt ${st_try_count:-?} failed; the next is due in $(((st_try_after - now) / 60 + 1)) minutes"
+        upgrade_report none "" "$channel"
+        return 0
+    fi
     if [ "$st_pending_target" != "$REL_DEB" ] || [ -z "$st_pending_since" ]; then
         st_pending_target=$REL_DEB st_pending_since=$now
     fi
@@ -1012,8 +1375,19 @@ auto_upgrade_run() {
             return 0
             ;;
     esac
-    local f
-    f=$(fetch_release)
+    # In subshells from here on, so that a 'die' still gets recorded and reported.
+    local rc
+    set +e
+    (
+        set -e
+        fetch_release
+    )
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        note_try "$REL_DEB" "$REL_SEMVER" 0
+        exit "$rc"
+    fi
     # The download took a while: look again right before the restart. A running server is asked to
     # accept the install (it then starts no new work); one that does not answer the upgrade endpoint
     # (too old) is asked whether it is idle, as before.
@@ -1045,17 +1419,17 @@ auto_upgrade_run() {
     st_pending_target="" st_pending_since=""
     state_write
     info "upgrading automatically from ${inst:-none} to $REL_DEB ($channel channel)"
-    # In a subshell, so that its 'die' still lets the server hear about the failure (the releases that
-    # paused for the upgrade then wait for a person instead of resuming).
-    local rc
+    # The server hears about a failure (the releases that paused for the upgrade then wait for a person
+    # instead of resuming).
     set +e
     (
         set -e
-        deb_install "$f"
+        deb_install "$CACHE_DIR/$REL_FILE"
     )
     rc=$?
     set -e
     if [ "$rc" -ne 0 ]; then
+        vs_has failed "$REL_SEMVER" || note_try "$REL_DEB" "$REL_SEMVER" 1
         [ "$announced" = 1 ] && upgrade_report failed "$REL_SEMVER" "$channel"
         exit "$rc"
     fi
@@ -1134,9 +1508,9 @@ cmd_auto_upgrade() {
             local channel=""
             while [ $# -gt 0 ]; do
                 case $1 in
-                    --channel) shift; channel=${1:?--channel needs stable or main} ;;
+                    --channel) shift; channel=${1:?--channel needs a value} ;;
                     --channel=*) channel=${1#--channel=} ;;
-                    *) die "usage: agern auto-upgrade on [--channel stable|main]" ;;
+                    *) die "usage: agern auto-upgrade on [--channel stable]" ;;
                 esac
                 shift
             done
@@ -1144,9 +1518,11 @@ cmd_auto_upgrade() {
                 valid_channel "$channel"
                 set_env_key AGERN_UPGRADE_CHANNEL "$channel"
             fi
+            ensure_env
+            [ "${AGERN_UPGRADE_CHANNEL:-stable}" = stable ] || die "$AGERN_ENV_FILE has AGERN_UPGRADE_CHANNEL=$AGERN_UPGRADE_CHANNEL, but only signed releases are installed automatically: sudo agern auto-upgrade on --channel stable"
+            signers_ready "$(signers_file)" || warn "every automatic upgrade will be refused until a trusted release key is installed"
             systemctl reset-failed "$UPGRADE_PATH" >/dev/null 2>&1 || true
             systemctl enable --now "$UPGRADE_TIMER" "$UPGRADE_PATH"
-            ensure_env
             info "automatic upgrades on (channel ${AGERN_UPGRADE_CHANNEL:-stable}; checked every 15 minutes, installed when no agent is working or between the issues of a release)"
             ;;
         off)
@@ -1162,6 +1538,7 @@ cmd_auto_upgrade() {
             say "automatic upgrades: $([ "$enabled" = yes ] && echo on || echo off)"
             if [ "$ENV_LOADED" = 1 ]; then
                 say "channel:            ${AGERN_UPGRADE_CHANNEL:-stable}"
+                [ "${AGERN_UPGRADE_CHANNEL:-stable}" = stable ] || say "                    NOTHING IS INSTALLED from it: only signed releases are (sudo agern auto-upgrade on --channel stable)"
                 say "max wait for idle:  ${AGERN_UPGRADE_MAX_WAIT_HOURS:-24}h"
             else
                 say "channel:            unknown (cannot read $AGERN_ENV_FILE as $(id -un); run 'sudo agern auto-upgrade status')"
@@ -1181,6 +1558,7 @@ cmd_auto_upgrade() {
                 state_read
                 [ -n "$st_pending_target" ] && say "waiting to install: $(deb_to_semver "$st_pending_target") since $(date -d "@$st_pending_since" 2>/dev/null || echo "$st_pending_since")"
                 [ -n "$st_gave_up" ] && say "gave up on:         $(deb_to_semver "$st_gave_up") (install it with 'agern upgrade')"
+                [ -f "$VERSIONS_STATE" ] && sed -n -e "s/^failed=/failed here:        /p" -e "s/^skip=/rolled back from:   /p" "$VERSIONS_STATE" | tail -n 5
             fi
             upgrade_status_lines
             if [ "$AGERN_SERVICE" = systemd ]; then
@@ -1188,8 +1566,8 @@ cmd_auto_upgrade() {
                 journalctl -u agern-upgrade.service -n 8 --no-pager -o short-iso 2>/dev/null | sed 's/^/  /' || true
             fi
             ;;
-        run) auto_upgrade_run ;;
-        *) die "usage: agern auto-upgrade on [--channel stable|main] | off | status" ;;
+        run) auto_upgrade_run "$@" ;;
+        *) die "usage: agern auto-upgrade on [--channel stable] | off | status" ;;
     esac
 }
 
@@ -1257,30 +1635,41 @@ cmd_setup_db() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# sandboxes (.deb installs): per-run build/test containers in rootless Podman
+# the runner and sandboxes (.deb installs)
 #
-# agern-sandbox.socket + agern-sandbox.service run 'podman system service' as the agern user in a
-# unit of their own (agern.service keeps NoNewPrivileges and its empty capability bounding set,
-# under which rootless Podman cannot start: newuidmap/newgidmap need their file capabilities).
-# The server talks to it at SANDBOX_URL (podman --url). Off until 'agern sandbox enable'.
-# Everything that talks to Podman runs as the agern user (as_agern), never as root.
+# agern-runner.socket + agern-runner.service run agents and build sandboxes in rootless Podman as the user
+# agern-runner (docs/ARCHITECTURE.md §9 "Isolation"). The server talks to it over the socket and never to Podman. The
+# commands here that need Podman run it as that user, in the unit's own namespaces and cgroup (as_runner).
 
-SANDBOX_SOCKET_PATH=/run/agern-podman/podman.sock
-SANDBOX_URL="unix://$SANDBOX_SOCKET_PATH"
-SANDBOX_SOCKET_UNIT=agern-sandbox.socket
-SANDBOX_UNIT=agern-sandbox.service
-SANDBOX_PRUNE_TIMER=agern-sandbox-prune.timer
-SANDBOX_STORAGE="$AGERN_DATA_DIR/containers"
-SANDBOX_CGROUP_DEFAULT=/system.slice/agern-sandbox.service
-SANDBOX_SUBID_COUNT=65536
-SANDBOX_PODMAN_MIN=4.3
+RUNNER_USER=agern-runner
+RUNNER_HOME=/var/lib/agern-runner
+RUNNER_SOCKET_UNIT=agern-runner.socket
+RUNNER_UNIT=agern-runner.service
+RUNNER_ENV_FILE=/etc/agern/runner.env
+RUNNER_PRUNE_TIMER=agern-runner-prune.timer
+AGENT_IMAGE_DIR="${SHARE_DIR:-/usr/share/agern}/agent-image"
+# Debian 12's crun (1.8) cannot start a container of another id range below the runner's closed directory.
+SANDBOX_PODMAN_MIN=4.9
 SANDBOX_TEST_IMAGE_DEFAULT=docker.io/library/busybox:1.36.1
 SANDBOX_REGISTRIES_DEFAULT=docker.io,ghcr.io,quay.io,mcr.microsoft.com
 
-pkg_installed() { case $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) in ii*) return 0 ;; esac; return 1; }
+# as_runner COMMAND... — as agern-runner, in the runner's mount namespace and cgroup. Root only. Everything is run by
+# absolute path or after the privileges are dropped.
+as_runner() {
+    local pid cg
+    is_root || return 126
+    pid=$(systemctl show -p MainPID --value "$RUNNER_UNIT" 2>/dev/null || true)
+    cg=$(systemctl show -p ControlGroup --value "$RUNNER_UNIT" 2>/dev/null || true)
+    [ "${pid:-0}" -gt 0 ] 2>/dev/null && [ -n "$cg" ] || return 125
+    /bin/sh -c 'echo $$ >"/sys/fs/cgroup$1/service/cgroup.procs" || exit 125; pid=$2; shift 2
+        exec /usr/bin/nsenter -t "$pid" -m -- /usr/bin/setpriv --reuid '"$RUNNER_USER"' --regid '"$RUNNER_USER"' --clear-groups \
+            /usr/bin/env -i -C '"$RUNNER_HOME"' HOME='"$RUNNER_HOME"' PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+            XDG_RUNTIME_DIR=/run/agern-runner-podman CONTAINERS_CONF=/usr/share/agern/runner/containers.conf \
+            CONTAINERS_STORAGE_CONF=/usr/share/agern/runner/storage.conf "$@"' sh "$cg" "$pid" "$@" 8>&- 9>&-
+}
+rpodman() { as_runner podman "$@"; }
 
-# Runs a command as the service user with a minimal environment: root through runuser, the agern
-# user itself directly; anybody else cannot (status 126).
+# Runs a command as the server's user with a minimal environment: root through runuser, that user itself directly.
 as_agern() {
     local envs=("HOME=$AGERN_DATA_DIR" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "LANG=C.UTF-8")
     if [ "$(id -un)" = "$AGERN_USER" ]; then
@@ -1291,245 +1680,275 @@ as_agern() {
         return 126
     fi
 }
-can_reach_sandbox() { is_root || [ "$(id -un)" = "$AGERN_USER" ]; }
-# podman as the agern user, through the sandbox socket.
-spodman() { as_agern podman --url "$SANDBOX_URL" "$@"; }
 
-sandbox_podman_version() { # the installed podman's version, or nothing
-    local p
-    p=$(command -v podman 2>/dev/null) || return 0
-    root_may_exec "$p" || return 0
-    # (as a user without a home, e.g. nobody, podman may fail even here: then the version is unknown)
-    "$p" --version 2>/dev/null | awk '{print $NF; exit}' || true
+runner_start() {
+    [ "$AGERN_SERVICE" = systemd ] || die "agents need systemd (they run in $RUNNER_UNIT)"
+    systemctl enable --now "$RUNNER_SOCKET_UNIT" >/dev/null 2>&1 || die "could not start $RUNNER_SOCKET_UNIT"
+    systemctl start "$RUNNER_UNIT" || die "$RUNNER_UNIT does not start (journalctl -u $RUNNER_UNIT -n 50 --no-pager)"
 }
 
-# Packages rootless Podman needs here (names as on Debian 12/13 and Ubuntu 24.04). The rootless
-# network namespace uses slirp4netns on every version (containers.conf: default_rootless_network_cmd,
-# because Debian 13's AppArmor profile confines Podman 5's default, pasta, to /run/user and /tmp).
-sandbox_missing_packages() {
-    local p missing=""
-    for p in podman uidmap netavark aardvark-dns crun; do
-        pkg_installed "$p" || missing="$missing $p"
-    done
-    pkg_installed slirp4netns || missing="$missing slirp4netns"
-    printf '%s\n' "${missing# }"
-}
-
-# subid_range FILE — "start count" of the agern user's first range of at least SANDBOX_SUBID_COUNT
-# ids in FILE (entries by name or by uid), or nothing.
-subid_range() {
-    local f=$1 uid
-    [ -r "$f" ] || return 0
-    uid=$(id -u "$AGERN_USER" 2>/dev/null || echo none)
-    awk -F: -v u="$AGERN_USER" -v id="$uid" -v n="$SANDBOX_SUBID_COUNT" \
-        '($1 == u || $1 == id) && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $3 + 0 >= n + 0 { print $2, $3; exit }' "$f"
-}
-
-# subid_free — the first block start (100000 + k*65536, as useradd counts) that overlaps no range in
-# /etc/subuid or /etc/subgid and no uid or gid the name service lists (a subordinate range must
-# never map onto a real account: container files would belong to it).
-subid_free() {
-    {
-        cat /etc/subuid /etc/subgid 2>/dev/null || true
-        getent passwd 2>/dev/null | awk -F: '{ print "u:" $3 ":1" }' || true
-        getent group 2>/dev/null | awk -F: '{ print "g:" $3 ":1" }' || true
-    } | awk -F: -v n="$SANDBOX_SUBID_COUNT" '
-        NF >= 3 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { k++; s[k] = $2 + 0; e[k] = $2 + $3 }
-        END {
-            for (start = 100000; start + n <= 4294967294; start += 65536) {
-                free = 1
-                for (i = 1; i <= k; i++) if (start < e[i] && s[i] < start + n) { free = 0; break }
-                if (free) { printf "%.0f\n", start; exit }
-            }
-        }'
-}
-
-# Makes sure the agern user has subordinate uid and gid ranges; adds the missing ones with usermod
-# (which locks and edits /etc/subuid and /etc/subgid). Sets SUBIDS_CHANGED=1 when it added one.
-SUBIDS_CHANGED=0
-sandbox_ensure_subids() {
-    local u g start end args=()
-    u=$(subid_range /etc/subuid)
-    g=$(subid_range /etc/subgid)
-    if [ -n "$u" ] && [ -n "$g" ]; then
-        info "subordinate ids of $AGERN_USER: uids ${u% *}+${u#* }, gids ${g% *}+${g#* } (kept)"
-        return 0
-    fi
-    command -v usermod >/dev/null 2>&1 || die "usermod not found (package passwd)"
-    [ -e /etc/subuid ] || install -m 0644 -o root -g root /dev/null /etc/subuid
-    [ -e /etc/subgid ] || install -m 0644 -o root -g root /dev/null /etc/subgid
-    start=$(subid_free)
-    [ -n "$start" ] || die "no free block of $SANDBOX_SUBID_COUNT subordinate ids found"
-    end=$((start + SANDBOX_SUBID_COUNT - 1))
-    [ -z "$u" ] && args+=(--add-subuids "$start-$end")
-    [ -z "$g" ] && args+=(--add-subgids "$start-$end")
-    usermod "${args[@]}" "$AGERN_USER" || die "usermod ${args[*]} $AGERN_USER failed"
-    SUBIDS_CHANGED=1
-    info "allocated subordinate ids $start-$end to $AGERN_USER (${args[*]})"
-}
-
-sandbox_cgroup() { # the cgroup of agern-sandbox.service (systemd's, when it runs)
-    local cg=""
-    [ "$AGERN_SERVICE" = systemd ] && cg=$(systemctl show -p ControlGroup --value "$SANDBOX_UNIT" 2>/dev/null || true)
-    printf '%s\n' "${cg:-$SANDBOX_CGROUP_DEFAULT}"
-}
-
-sandbox_wait_socket() {
-    local i
-    for i in $(seq 1 30); do
-        spodman version --format '{{.Server.Version}}' >/dev/null 2>&1 && return 0
-        [ "$i" = 30 ] || sleep 1
-    done
-    return 1
-}
-
-sandbox_hints() {
-    say "  hints: journalctl -u $SANDBOX_UNIT -n 50 --no-pager"
-    say "         the agern user must be allowed to create user namespaces:"
+runner_hints() {
+    say "  hints: journalctl -u $RUNNER_UNIT -n 50 --no-pager"
+    say "         $RUNNER_USER must be allowed to create user namespaces:"
     say "         sysctl user.max_user_namespaces (> 0); kernel.unprivileged_userns_clone (Debian: 1)"
     say "         kernel.apparmor_restrict_unprivileged_userns (Ubuntu: 1 needs the AppArmor profiles of podman/crun)"
 }
 
-# sandbox_selftest CGROUP_PARENT — what the server does for a run, on a small scale, as the agern user
-# through the socket: pull an image from an allowed registry, a private network with a sidecar
-# reached by name, a sandbox with the server's options and limits and a bind-mounted directory under
-# the data directory, a process over the memory limit is killed; everything is removed afterwards.
-sandbox_selftest() {
-    local cg=$1 image=${AGERN_SANDBOX_TEST_IMAGE:-$SANDBOX_TEST_IMAGE_DEFAULT} regs reg tag dir="" out rc fails=$DOCTOR_FAILS started
-    started=$(date +%s)
-    regs=$(printf '%s' "${FACTORY_SANDBOX_REGISTRIES:-$SANDBOX_REGISTRIES_DEFAULT}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    reg=${image%%/*}
-    case ",$regs," in
-        *",$reg,"*) ;;
-        *) bad "test image $image is not from an allowed registry ($regs); set AGERN_SANDBOX_TEST_IMAGE in $AGERN_ENV_FILE"; return 1 ;;
-    esac
-    if ! out=$(spodman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.NetworkBackend}} {{.Store.GraphRoot}} {{.Version.Version}}' 2>&1); then
-        bad "the Podman service does not answer at $SANDBOX_URL: $out"
-        return 1
-    fi
-    local rootless cgv backend graphroot version
-    read -r rootless cgv backend graphroot version <<<"$out"
-    [ "$rootless" = true ] && ok "rootless Podman ${version:-?} (service), storage ${graphroot:-?}" || bad "the Podman service is not rootless ($out)"
-    [ "$cgv" = v2 ] && ok "cgroups v2" || bad "cgroups ${cgv:-?}: limits need cgroups v2"
-    [ "$backend" = netavark ] && ok "network backend netavark (DNS between containers with aardvark-dns)" || bad "network backend ${backend:-?}, expected netavark"
-    if ! out=$(spodman pull --quiet "$image" 2>&1); then
-        bad "pulling $image failed: $(printf '%s' "$out" | tail -n 3)"
-        return 1
-    fi
-    ok "pulled $image"
+# runner_check [--sandbox IMAGE] — does what the server does, through the runner's socket, as the server's user.
+runner_check() {
+    local java
+    java=$(resolve_java)
+    [ -n "$java" ] || die "java not found"
+    as_agern "$java" -cp "$JAR" dk.egernet.factory.runner.RunnerCheck "$@"
+}
 
-    tag="agern-selftest-$(date +%s)-$$"
-    dir=$(as_agern mktemp -d "$AGERN_DATA_DIR/.sandbox-selftest.XXXXXX") || { bad "cannot create a directory under $AGERN_DATA_DIR as $AGERN_USER"; return 1; }
-    local common=(--label "agern.selftest=$tag" --network "$tag" --security-opt no-new-privileges --pids-limit 64
-        --cpus 0.5 --memory 64m --memory-swap 64m --stop-timeout 5 --pull=missing)
-    [ -n "$cg" ] && common+=(--cgroup-parent "$cg")
-    # shellcheck disable=SC2016 # expanded in the container
-    local keepalive='trap '\''exit 0'\'' TERM INT; while :; do sleep 3600 & wait $!; done'
-    rc=0
-    if ! out=$(spodman network create --label "agern.selftest=$tag" "$tag" 2>&1); then
-        bad "network create: $out"; rc=1
-    elif ! out=$(spodman run --detach --name "$tag-peer" --network-alias peer "${common[@]}" "$image" \
-        sh -c 'mkdir -p /w && echo pong > /w/index.html && exec httpd -f -p 8080 -h /w' 2>&1); then
-        bad "starting a sidecar: $out"; rc=1
-    elif ! out=$(spodman run --detach --name "$tag" "${common[@]}" --workdir /workspace --entrypoint sh \
-        --mount "type=bind,source=$dir,target=/workspace" "$image" -c "$keepalive" 2>&1); then
-        bad "starting a sandbox: $out"; rc=1
-    else
-        ok "sandbox and sidecar started on a private network${cg:+ (cgroup parent $cg)}"
-        out=$(spodman exec --workdir /workspace "$tag" sh -lc 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max /sys/fs/cgroup/pids.max' 2>&1 | tr '\n' ' ') || true
-        if [ "$out" = "67108864 50000 100000 64 " ]; then
-            ok "limits applied in the container's cgroup (memory 64m, 0.5 CPUs, 64 pids)"
-        else
-            bad "limits not applied (memory.max, cpu.max, pids.max: ${out:-unreadable}); cgroup delegation of $SANDBOX_UNIT is not working"
+# --- the agent image -------------------------------------------------------------------------
+
+agent_image_wanted() { cat "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR/agern-agent" | sha256sum | cut -c1-16; }
+agent_image_current() { # the build id of the image in use, or nothing
+    local l
+    l=$(readlink "$RUNNER_HOME/images/agent" 2>/dev/null) || return 0
+    l=${l##*/}
+    printf '%s\n' "${l#agent-}"
+}
+
+agent_image_age() { # agent_image_age BUILD_ID — its age in whole days, or nothing
+    local t=${1##*.}
+    [[ $t =~ ^[0-9]{14}$ ]] || return 0
+    t=$(date -u -d "${t:0:8} ${t:8:2}:${t:10:2}:${t:12:2}" +%s 2>/dev/null) || return 0
+    echo $((($(date +%s) - t) / 86400))
+}
+
+# What the last failed build left for doctor; a build that succeeds removes the note.
+IMAGE_FAILED="${CACHE_DIR:-/var/cache/agern}/agent-image.failed"
+IMAGE_LOG="${CACHE_DIR:-/var/cache/agern}/agent-image.log"
+IMAGE_TIMER=agern-agent-image-refresh.timer
+image_failed() {
+    printf '%s, %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$1" >"$IMAGE_FAILED"
+    die "$1"
+}
+agent_image_retry() { # says whether systemd tries again by itself
+    local u
+    for u in agern-agent-image.service agern-agent-image-refresh.service; do
+        case $(systemctl show -p SubState --value "$u" 2>/dev/null || true) in
+            auto-restart*) printf 'it is tried again by itself soon; '; return 0 ;;
+            start) printf 'it is being built again now; '; return 0 ;;
+        esac
+    done
+}
+
+# Builds the image as agern-runner from the package's own files, unpacks it next to the one in use and switches to it.
+# Running agents keep theirs: an image is removed only when it is neither the current one, the one before, nor in use.
+agent_image_build() {
+    local if_needed=0 refresh=0 want cur dir cg avail why
+    case ${1:-} in --if-needed) if_needed=1 ;; --refresh) refresh=1 ;; '') ;; *) die "usage: agern agent-image build [--if-needed | --refresh]" ;; esac
+    need_root agent-image build
+    need_deb agent-image
+    mkdir -p "$CACHE_DIR"
+    exec 8>"$CACHE_DIR/agent-image.lock"
+    if ! flock -n 8; then info "another build of the agent image is running; waiting for it"; flock 8; fi
+    want=$(agent_image_wanted)
+    cur=$(agent_image_current)
+    if [ "$if_needed" = 1 ] && [ "${cur%%.*}" = "$want" ]; then info "the agent image is current ($cur)"; return 0; fi
+    # The weekly build must not take the space agents need (they do not start below 2 GB).
+    avail=$(df -Pk "$RUNNER_HOME" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [ "$refresh" = 1 ] && [ "${avail:-0}" -lt 10485760 ]; then image_failed "less than 10 GB free in $RUNNER_HOME; agents keep using ${cur:-no image}"; fi
+    (runner_start) || image_failed "$RUNNER_UNIT does not start (journalctl -u $RUNNER_UNIT)"
+    dir="agent-$want.$(date -u +%Y%m%d%H%M%S)"
+    # A leaf of its own: 'containers' holds cgroups with limits, so it cannot hold the build's processes itself.
+    cg=$(systemctl show -p ControlGroup --value "$RUNNER_UNIT")
+    as_runner mkdir -p "/sys/fs/cgroup$cg/build"
+    info "building the agent image (this downloads about 1 GB)"
+    if ! rpodman build --pull=missing --no-cache --network private --cgroup-parent "$cg/build" \
+        --tag localhost/agern-agent:latest --file "$AGENT_IMAGE_DIR/Containerfile" "$AGENT_IMAGE_DIR" 2>&1 | tee "$IMAGE_LOG" >&2; then
+        # The first error says more than podman's last line.
+        why=$(grep -v '^STEP' "$IMAGE_LOG" | grep -E 'npm (ERR!|error) code|^E: |[Ee]rror:' | head -n 1 | tr -cd '[:print:]' | cut -c1-200 || true)
+        rpodman image prune --force >/dev/null 2>&1 || true
+        image_failed "building the agent image failed${why:+ ($why)}; agents keep using ${cur:-no image}"
+    fi
+    # The mount points and files the container runtime needs exist already: the root file system is read-only and not the container's.
+    # shellcheck disable=SC2016 # expanded by the shell that agern-runner runs
+    as_runner /bin/sh -c 'set -eu; umask 022; mkdir -p images; cd images; [ ! -d .new ] || chmod -R u+w .new; rm -rf .new; mkdir .new
+        c=$(podman create localhost/agern-agent:latest); trap "podman rm $c >/dev/null" EXIT
+        podman export "$c" | tar -x --no-same-owner -C .new
+        cd .new; mkdir -p agern proc sys dev run tmp; : >etc/hosts; : >etc/resolv.conf; : >etc/hostname; : >run/.containerenv
+        test -x usr/local/bin/agern-agent; test -e usr/local/bin/claude; test -e usr/local/bin/codex
+        chmod -R u+w . ; cd ..; mv .new "$1"; ln -s "$1" .agent; mv -Tf .agent agent' sh "$dir" ||
+        image_failed "unpacking the agent image failed; agents keep using ${cur:-no image}"
+    # Only the unpacked copy is used.
+    rpodman rmi --force localhost/agern-agent:latest >/dev/null 2>&1 || true
+    rpodman image prune --force >/dev/null 2>&1 || true
+    if ! runner_check; then
+        if [ -n "$cur" ]; then
+            # shellcheck disable=SC2016
+            as_runner /bin/sh -c 'cd images && ln -s "agent-$1" .agent && mv -Tf .agent agent && chmod -R u+w "$2" && rm -rf "$2"' sh "$cur" "$dir" ||
+                image_failed "the check of the new agent image failed, and switching back to $cur too"
         fi
-        if spodman exec --workdir /workspace "$tag" sh -lc 'echo written > written-in-sandbox' >/dev/null 2>&1 &&
-            [ "$(stat -c %U "$dir/written-in-sandbox" 2>/dev/null)" = "$AGERN_USER" ]; then
-            ok "bind mount: a file written in /workspace belongs to $AGERN_USER on the host"
-        else
-            bad "bind mount: writing in /workspace failed or the file is not owned by $AGERN_USER ($(stat -c %U "$dir/written-in-sandbox" 2>&1))"
-        fi
-        # The sidecar may need a moment to listen; DNS itself answers as soon as it runs.
-        local i
-        for i in 1 2 3 4 5 6 7 8 9 10; do
-            out=$(spodman exec "$tag" sh -lc 'wget -q -T 5 -O - http://peer:8080/' 2>&1) || true
-            [ "$out" = pong ] && break
+        image_failed "the check of the new agent image failed; agents keep using ${cur:-the new one, there is no other}"
+    fi
+    # Nothing is removed when podman cannot say what is in use.
+    # shellcheck disable=SC2016
+    as_runner /bin/sh -c 'set -eu; cd images; ids=$(podman ps -aq); used=
+        [ -z "$ids" ] || used=$(podman inspect --type container --format "{{.Rootfs}}" $ids)
+        for d in agent-*; do
+            case $d in "$1" | "$2") continue ;; esac
+            case "$used" in *"/images/$d"*) continue ;; esac
+            chmod -R u+w "$d"; rm -rf "$d"
+        done' sh "$dir" "agent-$cur" 2>/dev/null || info "older agent images stay until the next build"
+    rm -f "$IMAGE_FAILED"
+    info "agents use $dir from now on"
+}
+
+cmd_agent_image() {
+    local sub=${1:-status}
+    [ $# -gt 0 ] && shift
+    case $sub in
+        build) agent_image_build "$@" ;;
+        status)
+            need_deb agent-image
+            is_root || die "this needs root; try: sudo agern agent-image status"
+            local cur
+            cur=$(agent_image_current)
+            say "agent image:     ${cur:-none (sudo agern agent-image build)}"
+            [ -z "$cur" ] || say "age:             $(agent_image_age "$cur") days"
+            [ -z "$cur" ] || [ "${cur%%.*}" = "$(agent_image_wanted)" ] || say "                 this package has a newer Containerfile: sudo agern agent-image build"
+            [ ! -f "$IMAGE_FAILED" ] || say "last failure:    $(cat "$IMAGE_FAILED") ($IMAGE_LOG)"
+            ;;
+        *) die "usage: agern agent-image build [--if-needed | --refresh] | status" ;;
+    esac
+}
+
+# --- HTTPS with Caddy ------------------------------------------------------------------------
+#
+# 'agern https setup' owns the whole /etc/caddy/Caddyfile, so it only replaces the one Debian ships or its own. Caddy's
+# admin endpoint is off: it listens on loopback without a password, and any local user could read the proxy secret there.
+# (So 'systemctl reload caddy' does not work; restart it.)
+
+CADDYFILE=/etc/caddy/Caddyfile
+CADDY_ROOT=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+CADDY_MARK="# Written by 'agern https setup'"
+HOSTNAME_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+
+caddyfile_free() { # nobody has written a Caddyfile of their own
+    local sum
+    [ -e "$CADDYFILE" ] || return 0
+    head -n 1 "$CADDYFILE" | grep -qF "$CADDY_MARK" && return 0
+    sum=$(dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null | awk -v f="$CADDYFILE" '$1 == f {print $2}')
+    [ -n "$sum" ] && [ "$(md5sum <"$CADDYFILE" | cut -d' ' -f1)" = "$sum" ]
+}
+
+# https_probe URL [CURL OPTION...] — the public login information over real HTTPS, certificate checked, also against
+# Caddy's own authority when there is one. Prints the answer; otherwise curl's exit status.
+https_probe() {
+    local url=$1/api/auth/providers rc=0
+    shift
+    curl -fsS --max-time 10 --noproxy '*' "$@" "$url" 2>/dev/null || rc=$?
+    if [ "$rc" = 60 ] && [ -r "$CADDY_ROOT" ]; then
+        rc=0
+        curl -fsS --max-time 10 --noproxy '*' --cacert "$CADDY_ROOT" "$@" "$url" 2>/dev/null || rc=$?
+    fi
+    return "$rc"
+}
+
+https_setup() {
+    local host="" cert="" key="" port p other tls tmp secret answer=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --cert) shift; cert=${1:?--cert needs a file} ;;
+            --key) shift; key=${1:?--key needs a file} ;;
+            -*) die "unknown option $1" ;;
+            *) [ -z "$host" ] || die "only one host name, please"; host=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') ;;
+        esac
+        shift
+    done
+    [ -n "$host" ] || die "usage: agern https setup HOSTNAME [--cert FILE --key FILE]"
+    [ "${#host}" -le 253 ] && [[ $host =~ $HOSTNAME_RE ]] || die "'$host' is not a host name (a name such as agern.lan, not an address or URL)"
+    if [ -n "$cert$key" ]; then
+        for p in "$cert" "$key"; do
+            [[ $p =~ ^/[A-Za-z0-9._/@+-]+$ ]] && [ -f "$p" ] || die "--cert and --key both need the absolute path of a file"
+        done
+        tls="$cert $key"
+    else tls=internal; fi
+    need_root https setup
+    need_deb https
+    [ "$AGERN_SERVICE" = systemd ] || die "this needs systemd"
+    ensure_env
+    [ "$ENV_LOADED" = 1 ] || die "cannot read $AGERN_ENV_FILE"
+    port=${FACTORY_PORT:-8080}
+    [[ $port =~ ^[0-9]+$ ]] || die "FACTORY_PORT must be a number"
+    caddyfile_free || die "$CADDYFILE is your own; not changing it. Add Agern to it by hand (docs/INSTALL-LINUX.md, section 7)"
+    for p in 80 443; do
+        other=$(ss -Hltnp "sport = :$p" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx caddy | head -n 1 || true)
+        [ -z "$other" ] || die "port $p is taken by $other; add Agern to that proxy by hand (docs/INSTALL-LINUX.md, section 7)"
+    done
+    if ! command -v caddy >/dev/null 2>&1; then
+        info "installing caddy"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy || { apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy; } || die "could not install caddy; nothing is changed"
+    fi
+    secret=${FACTORY_PROXY_SECRET:-$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')}
+    [[ $secret =~ ^[A-Za-z0-9_-]{32,200}$ ]] || die "FACTORY_PROXY_SECRET must be 32 to 200 letters, digits, - or _"
+    tmp=$(mktemp /etc/caddy/.agern.XXXXXX)
+    chmod 0640 "$tmp"
+    chgrp caddy "$tmp"
+    cat >"$tmp" <<EOF
+$CADDY_MARK; run it again to change it. It holds a secret: root:caddy, 0640.
+{
+	admin off
+	skip_install_trust
+}
+
+$host {
+	tls $tls
+	reverse_proxy 127.0.0.1:$port {
+		header_up X-Agern-Proxy $secret
+	}
+}
+EOF
+    if ! (cd / && runuser -u caddy -- env -i HOME=/var/lib/caddy PATH=/usr/sbin:/usr/bin:/sbin:/bin caddy validate --adapter caddyfile --config "$tmp") >/dev/null 2>"$tmp.log"; then
+        tail -n 3 "$tmp.log" | sed "s/$secret/[redacted]/g" >&2
+        rm -f "$tmp" "$tmp.log"
+        die "caddy does not accept the configuration (can the user caddy read the key?); nothing is changed"
+    fi
+    rm -f "$tmp.log"
+    mv -f "$tmp" "$CADDYFILE"
+    systemctl enable caddy.service >/dev/null 2>&1 || warn "could not enable caddy.service"
+    systemctl restart caddy.service || die "caddy does not start (journalctl -u caddy)"
+    set_env_key FACTORY_HOST 127.0.0.1
+    set_env_key FACTORY_PUBLIC_URL "https://$host"
+    set_env_key FACTORY_PROXY_SECRET "$secret"
+    info "caddy serves https://$host and Agern is told so in $AGERN_ENV_FILE"
+    sandbox_restart_server
+    if svc_is_running; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            answer=$(https_probe "https://$host" --resolve "$host:443:127.0.0.1") && break
             sleep 1
         done
-        if [ "$out" = pong ]; then ok "the sidecar is reachable by name (DNS on the run's network)"
-        else bad "sidecar 'peer' not reachable by name after 10 tries: $out"; sandbox_dns_diagnostics "$tag"; fi
-        # As the server runs commands (SandboxManager.shellCommand): oom_score_adj raised first, so the kernel
-        # kills the command and not the sandbox's keep-alive process.
-        # shellcheck disable=SC2016 # expanded in the container
-        out=$(spodman exec "$tag" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec sh -lc "$1"' sh \
-            'x=$(head -c 200000000 /dev/zero | tr "\0" a); echo survived' 2>&1) && rc=0 || rc=$?
-        if [ "$rc" != 0 ] && ! printf '%s' "$out" | grep -q survived; then
-            ok "a process allocating 200 MB in a 64 MB sandbox is killed (exit $rc)"
-        else
-            bad "the memory limit is not enforced (exit $rc: $out)"
-        fi
-        out=$(spodman inspect --format '{{.State.Status}}' "$tag" 2>&1) || true
-        [ "$out" = running ] && ok "the sandbox itself survived the killed process" || bad "the sandbox did not survive the killed process (state: $out)"
-        rc=0
+        case $answer in
+            *'"insecure":null'*) info "checked: https://$host answers, and people can sign in there" ;;
+            *) warn "https://$host does not let people sign in yet: ${answer:-no answer} ('sudo agern doctor', after a restart)" ;;
+        esac
     fi
-    spodman rm --force --ignore --volumes "$tag" "$tag-peer" >/dev/null 2>&1 || true
-    spodman network rm --force "$tag" >/dev/null 2>&1 || true
-    as_agern rm -rf "$dir" || true
-    if [ "$rc" != 0 ] || [ "$DOCTOR_FAILS" != "$fails" ]; then
-        sandbox_apparmor_hint "$started"
-        return 1
-    fi
-    return 0
+    say "Next: let the name $host lead to this machine (DNS), and allow port 443 from your network."
+    [ "$tls" != internal ] || say "      Give people the root certificate to trust: sudo agern https ca >agern-ca.crt (docs/INSTALL-LINUX.md, section 7)"
 }
 
-# AppArmor denials for the agern user's processes since EPOCH (root only: the kernel log), e.g. a
-# profile of pasta, crun or slirp4netns refusing a path under the sandbox service's directories.
-sandbox_apparmor_denials() {
-    is_root || return 0
-    local uid
-    uid=$(id -u "$AGERN_USER" 2>/dev/null) || return 0
-    journalctl -k --since "@$1" --no-pager -o cat 2>/dev/null | grep 'apparmor="DENIED"' | grep -E "(fsuid|ouid)=$uid( |\$)" | tail -n 5 || true
+cmd_https() {
+    local sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case $sub in
+        setup) https_setup "$@" ;;
+        ca)
+            need_deb https
+            need_root https ca
+            [ -f "$CADDY_ROOT" ] || die "Caddy has made no certificate authority on this machine"
+            info "SHA-256 fingerprint: $(openssl x509 -in "$CADDY_ROOT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)" >&2
+            cat "$CADDY_ROOT"
+            ;;
+        *) die "usage: agern https setup HOSTNAME [--cert FILE --key FILE] | ca" ;;
+    esac
 }
 
-# Prints the denials with what they mean, when there are any.
-sandbox_apparmor_hint() {
-    local denials
-    denials=$(sandbox_apparmor_denials "$1")
-    [ -n "$denials" ] || return 0
-    say "  AppArmor refused something to the agern user's container tools (kernel log):"
-    printf '%s\n' "$denials" | sed -e 's/.*\(apparmor="DENIED".*\)/        \1/' | cut -c1-240
-    say "        A profile of the distribution (see profile=\"…\") does not allow a path the sandbox service uses."
-    say "        Agern's own Podman configuration (/usr/share/agern/podman/containers.conf) avoids the ones known"
-    say "        (pasta on Debian 13); a local edit of that file or an updated profile may have brought it back."
-}
-
-# What a failed name lookup between containers needs looked at (printed by the self-test).
-sandbox_dns_diagnostics() {
-    local tag=$1 d
-    say "  diagnostics (DNS on network $tag):"
-    {
-        echo "--- /etc/resolv.conf and /etc/hosts in the sandbox:"
-        spodman exec "$tag" cat /etc/resolv.conf /etc/hosts 2>&1
-        echo "--- nslookup peer in the sandbox:"
-        spodman exec "$tag" nslookup peer 2>&1
-        echo "--- podman network inspect:"
-        spodman network inspect "$tag" 2>&1
-        echo "--- podman info (network):"
-        spodman info --format 'netavark {{.Host.NetworkBackendInfo.Version}} dns {{.Host.NetworkBackendInfo.Dns.Version}} {{.Host.NetworkBackendInfo.Dns.Path}} pasta/slirp {{.Host.Slirp4NetNS.Executable}} {{.Host.Pasta.Executable}}' 2>&1
-        echo "--- processes of the network stack:"
-        pgrep -a -f 'aardvark|netavark|slirp4netns|pasta|rootlessport' 2>&1 || echo "(none)"
-        if is_root; then
-            d=/run/agern-sandbox/containers/networks/aardvark-dns
-            echo "--- $d:"
-            ls -la "$d" 2>&1
-            for f in "$d"/*; do [ -f "$f" ] && { echo "# $f"; cat "$f"; }; done
-            echo "--- journalctl -u $SANDBOX_UNIT (last 40):"
-            journalctl -u "$SANDBOX_UNIT" -n 40 --no-pager -o cat 2>&1
-            echo "--- AppArmor denials (kernel log, last 20):"
-            journalctl -k --no-pager -o cat 2>/dev/null | grep -i 'apparmor="DENIED"' | tail -n 20
-        fi
-    } 2>&1 | sed 's/^/        /'
-    return 0
-}
+# --- sandboxes -------------------------------------------------------------------------------
 
 # delete_env_key KEY — removes uncommented KEY= lines from agern.env (owner and mode kept). Root only.
 delete_env_key() {
@@ -1562,86 +1981,33 @@ sandbox_restart_server() {
     fi
 }
 
+sandbox_selftest() {
+    local image=${AGERN_SANDBOX_TEST_IMAGE:-$SANDBOX_TEST_IMAGE_DEFAULT} regs
+    regs=$(printf '%s' "${FACTORY_SANDBOX_REGISTRIES:-$SANDBOX_REGISTRIES_DEFAULT}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case ",$regs," in
+        *",${image%%/*},"*) ;;
+        *) bad "test image $image is not from an allowed registry ($regs); set AGERN_SANDBOX_TEST_IMAGE in $AGERN_ENV_FILE"; return 1 ;;
+    esac
+    say "self-test (as $AGERN_USER, through the runner):"
+    runner_check --sandbox "$image" || { runner_hints; return 1; }
+}
+
 sandbox_enable() {
     need_root sandbox enable
     need_deb sandbox
-    [ "$(uname -s)" = Linux ] || die "sandboxes need Linux"
-    local missing pv cg was
-    missing=$(sandbox_missing_packages)
-    if [ -n "$missing" ]; then
-        die "rootless Podman needs packages that are not installed: $missing
-Install them, then run 'sudo agern sandbox enable' again (nothing was changed):
-  sudo apt install $missing"
-    fi
-    pv=$(sandbox_podman_version)
-    [ -n "$pv" ] || die "podman is installed but cannot be run"
-    dpkg --compare-versions "$pv" ge "$SANDBOX_PODMAN_MIN" || die "Podman $pv is too old; $SANDBOX_PODMAN_MIN or newer is needed"
-    [ -f /sys/fs/cgroup/cgroup.controllers ] || die "sandboxes need cgroups v2 (the unified hierarchy, the default on Debian 12/13 and Ubuntu 24.04)"
-    [ "$AGERN_SERVICE" = systemd ] || die "sandboxes need systemd (they run in agern-sandbox.service)"
-    systemctl cat "$SANDBOX_SOCKET_UNIT" >/dev/null 2>&1 || die "$SANDBOX_SOCKET_UNIT is not installed (reinstall the agern package)"
     ensure_env
     [ "$ENV_LOADED" = 1 ] || die "cannot read $AGERN_ENV_FILE"
-    was=${FACTORY_SANDBOX:-off}
-    info "Podman $pv"
-
-    sandbox_ensure_subids
-    # Created by the agern user, never by root: root does not write inside the data directory.
-    as_agern mkdir -p -m 0700 "$SANDBOX_STORAGE" || die "cannot create $SANDBOX_STORAGE as $AGERN_USER"
-    [ "$(owner_of "$SANDBOX_STORAGE")" = "$AGERN_USER" ] || die "$SANDBOX_STORAGE is not owned by $AGERN_USER"
-
-    systemctl daemon-reload
-    if [ "$SUBIDS_CHANGED" = 1 ] && systemctl is-active --quiet "$SANDBOX_UNIT"; then
-        systemctl restart "$SANDBOX_UNIT"   # new id mapping
-    fi
-    systemctl enable --now "$SANDBOX_SOCKET_UNIT" >/dev/null 2>&1 || die "could not enable $SANDBOX_SOCKET_UNIT"
-    if ! systemctl start "$SANDBOX_UNIT" || ! sandbox_wait_socket; then
-        sandbox_hints
-        [ "$was" = podman ] || systemctl disable --now "$SANDBOX_SOCKET_UNIT" "$SANDBOX_UNIT" >/dev/null 2>&1 || true
-        die "the sandbox service did not start or does not answer at $SANDBOX_URL"
-    fi
-    ok "$SANDBOX_SOCKET_UNIT enabled, $SANDBOX_UNIT running"
-    cg="$(sandbox_cgroup)/containers"
-
-    say "self-test (as $AGERN_USER, through $SANDBOX_URL):"
-    if ! sandbox_selftest "$cg"; then
-        sandbox_hints
-        if [ "$was" != podman ]; then
-            systemctl disable --now "$SANDBOX_SOCKET_UNIT" "$SANDBOX_UNIT" >/dev/null 2>&1 || true
-            die "the self-test failed; sandboxes stay off ($AGERN_ENV_FILE unchanged, units stopped)"
-        fi
-        die "the self-test failed (sandboxes were already on; the settings are unchanged)"
-    fi
-
-    local changed=0
-    [ "${FACTORY_SANDBOX:-}" = podman ] && [ "${FACTORY_SANDBOX_PODMAN_URL:-}" = "$SANDBOX_URL" ] &&
-        [ "${FACTORY_SANDBOX_CGROUP_PARENT:-}" = "$cg" ] || changed=1
+    runner_start
+    sandbox_selftest || die "the self-test failed; $AGERN_ENV_FILE is unchanged"
+    local was=${FACTORY_SANDBOX:-off}
     set_env_key FACTORY_SANDBOX podman
-    set_env_key FACTORY_SANDBOX_PODMAN_URL "$SANDBOX_URL"
-    set_env_key FACTORY_SANDBOX_CGROUP_PARENT "$cg"
-    systemctl enable --now "$SANDBOX_PRUNE_TIMER" >/dev/null 2>&1 || warn "could not enable $SANDBOX_PRUNE_TIMER"
-    info "sandboxes are on: FACTORY_SANDBOX=podman, FACTORY_SANDBOX_PODMAN_URL=$SANDBOX_URL, FACTORY_SANDBOX_CGROUP_PARENT=$cg in $AGERN_ENV_FILE"
-    info "projects use them once an admin approves their .agern/sandbox.yml; unused images are pruned daily ($SANDBOX_PRUNE_TIMER)"
-    if [ "$changed" = 1 ]; then
-        sandbox_restart_server
-    else
-        info "$AGERN_ENV_FILE already had these settings; no restart needed"
-    fi
-}
-
-# Removes the containers and networks of runs and of self-tests (never volumes or images).
-sandbox_remove_containers() {
-    local ids nets
-    ids=$(spodman ps --all --quiet --filter label=agern.run 2>/dev/null; spodman ps --all --quiet --filter label=agern.selftest 2>/dev/null) || true
-    ids=$(printf '%s\n' "$ids" | sed '/^$/d' | sort -u)
-    if [ -n "$ids" ]; then
-        # shellcheck disable=SC2086 # one id per word
-        spodman rm --force --ignore --volumes $ids >/dev/null 2>&1 || warn "removing sandbox containers failed"
-        info "removed $(printf '%s\n' "$ids" | wc -l | tr -d ' ') sandbox container(s)"
-    fi
-    nets=$(spodman network ls --filter label=agern.run --format '{{.Name}}' 2>/dev/null; spodman network ls --filter label=agern.selftest --format '{{.Name}}' 2>/dev/null) || true
-    for n in $(printf '%s\n' "$nets" | sed '/^$/d' | sort -u); do
-        spodman network rm --force "$n" >/dev/null 2>&1 || warn "removing network $n failed"
-    done
+    # Settings of versions before the runner.
+    delete_env_key FACTORY_SANDBOX_PODMAN_URL
+    delete_env_key FACTORY_SANDBOX_CGROUP_PARENT
+    systemctl enable --now "$RUNNER_PRUNE_TIMER" >/dev/null 2>&1 || warn "could not enable $RUNNER_PRUNE_TIMER"
+    info "sandboxes are on: FACTORY_SANDBOX=podman in $AGERN_ENV_FILE"
+    info "projects use them once an admin approves their .agern/sandbox.yml; unused images are pruned daily ($RUNNER_PRUNE_TIMER)"
+    if [ "$was" = podman ]; then info "they were on already; no restart needed"; else sandbox_restart_server; fi
 }
 
 sandbox_disable() {
@@ -1662,142 +2028,77 @@ sandbox_disable() {
         esac
     fi
     set_env_key FACTORY_SANDBOX off
-    delete_env_key FACTORY_SANDBOX_PODMAN_URL
-    delete_env_key FACTORY_SANDBOX_CGROUP_PARENT
     info "FACTORY_SANDBOX=off in $AGERN_ENV_FILE"
-    if [ "$AGERN_SERVICE" = systemd ] && systemctl is-active --quiet "$SYSTEMD_UNIT"; then
-        info "restarting $SYSTEMD_UNIT"
-        svc_restart
-        wait_healthy || warn "the server did not come back healthy ('agern logs')"
-    fi
-    local volumes=""
-    if [ "$AGERN_SERVICE" = systemd ] && systemctl is-active --quiet "$SANDBOX_SOCKET_UNIT" && spodman version >/dev/null 2>&1; then
-        sandbox_remove_containers
-        volumes=$(spodman volume ls --quiet --filter label=agern.cache 2>/dev/null | wc -l | tr -d ' ') || volumes=""
-    fi
     if [ "$AGERN_SERVICE" = systemd ]; then
-        systemctl disable --now "$SANDBOX_PRUNE_TIMER" "$SANDBOX_SOCKET_UNIT" >/dev/null 2>&1 || true
-        systemctl stop "$SANDBOX_UNIT" >/dev/null 2>&1 || true
-        info "stopped and disabled $SANDBOX_SOCKET_UNIT, $SANDBOX_UNIT and $SANDBOX_PRUNE_TIMER"
-    else
-        info "systemd is not running here: no units to stop"
+        if systemctl is-active --quiet "$SYSTEMD_UNIT"; then
+            info "restarting $SYSTEMD_UNIT"
+            svc_restart
+            wait_healthy || warn "the server did not come back healthy ('agern logs')"
+        fi
+        local ids
+        ids=$(rpodman ps --all --quiet --filter label=agern.run 2>/dev/null) || ids=""
+        # shellcheck disable=SC2086 # one id per word
+        [ -z "$ids" ] || rpodman rm --force --ignore --volumes $ids >/dev/null 2>&1 || warn "removing sandbox containers failed"
+        systemctl disable --now "$RUNNER_PRUNE_TIMER" >/dev/null 2>&1 || true
     fi
-    info "kept: images and ${volumes:-the} per-project cache volume(s) in $SANDBOX_STORAGE, and the subordinate ids of $AGERN_USER"
-    info "      ('agern sandbox enable' uses them again; to free the space now: sudo rm -rf $SANDBOX_STORAGE)"
+    info "the runner keeps running: agents need it. Images stay ('agern sandbox prune --all' removes them)"
 }
 
 sandbox_status() {
     need_deb sandbox
     ensure_env
-    local mode pv u g
-    mode="unknown (cannot read $AGERN_ENV_FILE as $(id -un); run 'sudo agern sandbox status')"
-    [ "$ENV_LOADED" = 1 ] && mode=${FACTORY_SANDBOX:-off}
-    say "sandboxes:       $mode"
-    [ "$ENV_LOADED" = 1 ] && [ "$mode" = podman ] && say "podman url:      ${FACTORY_SANDBOX_PODMAN_URL:-unset}" && say "cgroup parent:   ${FACTORY_SANDBOX_CGROUP_PARENT:-unset}"
-    pv=$(sandbox_podman_version)
-    say "podman:          ${pv:-not installed}"
+    if [ "$ENV_LOADED" = 1 ]; then say "sandboxes:       ${FACTORY_SANDBOX:-off}"; else say "sandboxes:       unknown (run 'sudo agern sandbox status')"; fi
     if [ "$AGERN_SERVICE" = systemd ]; then
-        say "socket unit:     $(systemctl is-enabled "$SANDBOX_SOCKET_UNIT" 2>/dev/null || echo not-installed), $(systemctl is-active "$SANDBOX_SOCKET_UNIT" 2>/dev/null || true)"
-        say "service unit:    $(systemctl is-active "$SANDBOX_UNIT" 2>/dev/null || true)"
-        say "prune timer:     $(systemctl is-enabled "$SANDBOX_PRUNE_TIMER" 2>/dev/null || echo not-installed)"
+        say "runner socket:   $(systemctl is-active "$RUNNER_SOCKET_UNIT" 2>/dev/null || true)"
+        say "runner:          $(systemctl is-active "$RUNNER_UNIT" 2>/dev/null || true)"
+        say "prune timer:     $(systemctl is-enabled "$RUNNER_PRUNE_TIMER" 2>/dev/null || true)"
     fi
-    u=$(subid_range /etc/subuid)
-    g=$(subid_range /etc/subgid)
-    say "subordinate ids: uids ${u:-none}, gids ${g:-none}"
-    if ! can_reach_sandbox; then
-        say "containers:      unknown (only root and $AGERN_USER can talk to the Podman service; run 'sudo agern sandbox status')"
-        say "disk:            unknown (run 'sudo agern sandbox status')"
-        return 0
+    is_root || { say "containers:      unknown (run 'sudo agern sandbox status')"; return 0; }
+    if rpodman ps --all --format '  {{.Names}}  {{.Status}}' >/dev/null 2>&1; then
+        say "containers now:"
+        rpodman ps --all --format '  {{.Names}}  {{.Status}}' | grep . || say "  none"
+        say "disk (podman system df):"
+        rpodman system df 2>/dev/null | sed 's/^/  /' || true
     fi
-    if ! spodman version >/dev/null 2>&1; then
-        say "service:         not answering at $SANDBOX_URL"
-        if is_root && [ -d "$SANDBOX_STORAGE" ]; then say "disk:            $(du -sh "$SANDBOX_STORAGE" 2>/dev/null | cut -f1) in $SANDBOX_STORAGE"; fi
-        return 0
+    if [ -d "$RUNNER_HOME" ]; then
+        say "work trees:      $(du -sh "$RUNNER_HOME/works" 2>/dev/null | cut -f1) in $RUNNER_HOME/works (free: $(df -Ph "$RUNNER_HOME" | awk 'NR == 2 {print $4}'))"
     fi
-    say "service:         Podman $(spodman version --format '{{.Server.Version}}' 2>/dev/null) at $SANDBOX_URL"
-    say "sandboxes now:"
-    spodman ps --all --filter label=agern.run --format '  {{.Names}}  {{.Status}}  run {{index .Labels "agern.run"}}  {{index .Labels "agern.repo"}}' 2>/dev/null | sed '/^ *$/d' | grep . || say "  none"
-    say "cache volumes:"
-    spodman volume ls --filter label=agern.cache --format '  {{.Name}}  {{index .Labels "agern.repo"}}  {{index .Labels "agern.cache"}}' 2>/dev/null | grep . || say "  none"
-    say "disk (podman system df):"
-    spodman system df 2>/dev/null | sed 's/^/  /' || true
-    if is_root || [ "$(id -un)" = "$AGERN_USER" ]; then
-        [ -d "$SANDBOX_STORAGE" ] && say "storage:         $(du -sh "$SANDBOX_STORAGE" 2>/dev/null | cut -f1) in $SANDBOX_STORAGE (free: $(df -Ph "$SANDBOX_STORAGE" | awk 'NR == 2 {print $4}'))"
-    fi
-    return 0
 }
 
-# Removes what nobody uses any more (agern-sandbox-prune.timer runs this daily as the agern user):
-# images no container uses that were built more than AGERN_SANDBOX_PRUNE_HOURS (default 168) ago,
-# prepared images (label agern.prepared) no container uses that were made more than
-# FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS (default 7) days ago (the shorter of the two ages wins),
-# volumes no container uses that are older than that and are not per-project caches, and leftovers
-# of self-tests. --prepared removes every unused prepared image; --caches also removes unused cache
-# volumes (and prepared images: their setup may have filled a cache); --all ignores the age as well.
+# Removes what nobody uses any more (agern-runner-prune.timer runs this daily): images no container uses that were built
+# more than AGERN_SANDBOX_PRUNE_HOURS (default 168) ago, and prepared images older than
+# FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS (default 7) days. --prepared: all prepared images; --all: all unused images.
 sandbox_prune() {
-    local all=0 caches=0 prepared=0 hours days v name cache
+    local all=0 prepared=0 hours days
     while [ $# -gt 0 ]; do
         case $1 in
-            --all) all=1; caches=1; prepared=1 ;;
-            --caches) caches=1; prepared=1 ;;
+            --all) all=1; prepared=1 ;;
             --prepared) prepared=1 ;;
-            *) die "usage: agern sandbox prune [--caches] [--prepared] [--all]" ;;
+            *) die "usage: agern sandbox prune [--prepared] [--all]" ;;
         esac
         shift
     done
     need_deb sandbox
-    can_reach_sandbox || die "this needs root or the $AGERN_USER user"
+    need_root sandbox prune
     ensure_env
     hours=${AGERN_SANDBOX_PRUNE_HOURS:-168}
     [[ $hours =~ ^[0-9]+$ ]] || die "AGERN_SANDBOX_PRUNE_HOURS must be a whole number of hours"
     days=${FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS:-7}
     [[ $days =~ ^[0-9]+$ ]] || die "FACTORY_SANDBOX_PREPARED_MAX_AGE_DAYS must be a whole number of days"
-    if ! spodman version >/dev/null 2>&1; then
-        info "the sandbox service does not answer at $SANDBOX_URL (sandboxes off?); nothing to prune"
-        return 0
-    fi
-    v=$(spodman ps --all --quiet --filter label=agern.selftest 2>/dev/null || true)
-    # shellcheck disable=SC2086 # one id per word
-    [ -n "$v" ] && spodman rm --force --ignore --volumes $v >/dev/null 2>&1
-    for name in $(spodman network ls --filter label=agern.selftest --format '{{.Name}}' 2>/dev/null || true); do
-        spodman network rm --force "$name" >/dev/null 2>&1 || true
-    done
+    if ! rpodman version >/dev/null 2>&1; then info "the runner is not running; nothing to prune"; return 0; fi
     # Prepared images first, by their label only (no negated filters: Podman 4.3). Images a container uses stay.
-    if [ "$prepared" = 1 ]; then
-        spodman image prune --all --force --filter label=agern.prepared >/dev/null || warn "image prune (prepared) failed"
+    if [ "$prepared" = 1 ] || [ "$days" = 0 ]; then
+        rpodman image prune --all --force --filter label=agern.prepared >/dev/null || warn "image prune (prepared) failed"
     else
-        spodman image prune --all --force --filter label=agern.prepared --filter "until=$((days * 24))h" >/dev/null || warn "image prune (prepared) failed"
+        rpodman image prune --all --force --filter label=agern.prepared --filter "until=$((days * 24))h" >/dev/null || warn "image prune (prepared) failed"
     fi
     if [ "$all" = 1 ]; then
-        spodman image prune --all --force >/dev/null || warn "image prune failed"
+        rpodman image prune --all --force >/dev/null || warn "image prune failed"
     else
-        spodman image prune --force >/dev/null || warn "image prune (dangling) failed"
-        spodman image prune --all --force --filter "until=${hours}h" >/dev/null || warn "image prune failed"
+        rpodman image prune --force >/dev/null || warn "image prune (dangling) failed"
+        rpodman image prune --all --force --filter "until=${hours}h" >/dev/null || warn "image prune failed"
     fi
-    local filters=(--filter dangling=true)
-    [ "$all" = 1 ] || filters+=(--filter "until=${hours}h")
-    local removed=0
-    while IFS=$'\t' read -r name cache; do
-        [ -n "$name" ] || continue
-        case $cache in '' | '<no value>') ;; *) [ "$caches" = 1 ] || continue ;; esac
-        spodman volume rm "$name" >/dev/null 2>&1 && removed=$((removed + 1))
-    done < <(spodman volume ls "${filters[@]}" --format '{{.Name}}	{{index .Labels "agern.cache"}}' 2>/dev/null || true)
-    info "pruned unused images$([ "$all" = 1 ] || echo " built more than ${hours}h ago"), $([ "$prepared" = 1 ] && echo "all unused prepared images" || echo "unused prepared images older than ${days} day(s)") and $removed unused volume(s)$([ "$caches" = 1 ] && echo " (cache volumes included)" || echo " (cache volumes kept)")"
-    spodman system df 2>/dev/null | sed 's/^/  /' || true
-}
-
-# 'agern sandbox selftest': the enable self-test again, for an installation that is already on.
-sandbox_selftest_cmd() {
-    need_deb sandbox
-    can_reach_sandbox || die "this needs root or the $AGERN_USER user"
-    ensure_env
-    say "self-test (as $AGERN_USER, through $SANDBOX_URL):"
-    if sandbox_selftest "${FACTORY_SANDBOX_CGROUP_PARENT:-$(sandbox_cgroup)/containers}"; then
-        say "self-test passed"
-    else
-        sandbox_hints
-        return 1
-    fi
+    rpodman system df 2>/dev/null | sed 's/^/  /' || true
 }
 
 cmd_sandbox() {
@@ -1808,84 +2109,78 @@ cmd_sandbox() {
         disable) sandbox_disable "$@" ;;
         status) sandbox_status ;;
         prune) sandbox_prune "$@" ;;
-        selftest) sandbox_selftest_cmd ;;
-        *) die "usage: agern sandbox enable | disable [--force] | status | prune [--caches] [--prepared] [--all] | selftest" ;;
+        selftest) need_deb sandbox; need_root sandbox selftest; ensure_env; runner_start; sandbox_selftest || die "the self-test failed" ;;
+        *) die "usage: agern sandbox enable | disable [--force] | status | prune [--prepared] [--all] | selftest" ;;
     esac
 }
 
-# doctor: the sandbox checks (deb installs).
-doctor_sandbox() {
-    say "sandboxes"
-    if [ "$ENV_LOADED" != 1 ]; then meh "cannot tell whether sandboxes are on ($AGERN_ENV_FILE not read)"; return 0; fi
-    if [ "${FACTORY_SANDBOX:-off}" != podman ]; then ok "sandboxes off ('sudo agern sandbox enable' turns them on)"; return 0; fi
-    local missing pv u g cg dir sc avail
-    missing=$(sandbox_missing_packages)
-    if [ -n "$missing" ]; then bad "packages for rootless Podman missing: $missing (sudo apt install $missing)"; fi
-    pv=$(sandbox_podman_version)
-    if [ -n "$pv" ] && dpkg --compare-versions "$pv" ge "$SANDBOX_PODMAN_MIN"; then ok "Podman $pv"; else bad "Podman ${pv:-not found}; $SANDBOX_PODMAN_MIN or newer is needed"; fi
-    u=$(subid_range /etc/subuid)
-    g=$(subid_range /etc/subgid)
-    if [ -n "$u" ] && [ -n "$g" ]; then ok "subordinate ids of $AGERN_USER: uids ${u% *}+${u#* }, gids ${g% *}+${g#* }"
-    else bad "$AGERN_USER has no subordinate $([ -z "$u" ] && echo uid)$([ -z "$u$g" ] && echo /)$([ -z "$g" ] && echo gid) range of $SANDBOX_SUBID_COUNT ids ('sudo agern sandbox enable' allocates it)"; fi
-    if [ -f /sys/fs/cgroup/cgroup.controllers ]; then ok "cgroups v2"; else bad "cgroups v1: sandbox limits need cgroups v2"; fi
-    [ "${FACTORY_SANDBOX_PODMAN_URL:-}" = "$SANDBOX_URL" ] && ok "FACTORY_SANDBOX_PODMAN_URL=$SANDBOX_URL" ||
-        bad "FACTORY_SANDBOX_PODMAN_URL is '${FACTORY_SANDBOX_PODMAN_URL:-}', expected $SANDBOX_URL ('sudo agern sandbox enable' sets it)"
-    if [ "$AGERN_SERVICE" = systemd ]; then
-        if systemctl is-enabled --quiet "$SANDBOX_SOCKET_UNIT" 2>/dev/null && systemctl is-active --quiet "$SANDBOX_SOCKET_UNIT"; then
-            ok "$SANDBOX_SOCKET_UNIT enabled and listening"
-        else
-            bad "$SANDBOX_SOCKET_UNIT is not enabled and listening ('sudo agern sandbox enable')"
-        fi
-        if can_reach_sandbox; then
-            if sc=$(spodman version --format '{{.Server.Version}}' 2>&1); then ok "$AGERN_USER reaches the Podman service (Podman $sc)"
-            else bad "$AGERN_USER cannot talk to the Podman service at $SANDBOX_URL: $(printf '%s' "$sc" | tail -n 1) (journalctl -u $SANDBOX_UNIT)"; fi
-        else
-            meh "only root and $AGERN_USER can talk to the Podman service; run 'sudo agern doctor' for that check"
-        fi
-        if systemctl is-active --quiet "$SANDBOX_UNIT"; then
-            cg=$(sandbox_cgroup)
-            dir="/sys/fs/cgroup$cg"
-            if [ -d "$dir" ] && [ "$(owner_of "$dir")" = "$AGERN_USER" ]; then ok "cgroup $cg is delegated to $AGERN_USER"
-            else bad "cgroup $cg is not delegated to $AGERN_USER (Delegate=yes missing from $SANDBOX_UNIT?)"; fi
-            local c missing_c=""
-            for c in cpu memory pids; do
-                grep -qw "$c" "$dir/cgroup.subtree_control" 2>/dev/null || missing_c="$missing_c $c"
-            done
-            if [ -z "$missing_c" ]; then ok "controllers cpu, memory, pids enabled for the containers (limits are effective)"
-            else bad "controllers not enabled below $cg:$missing_c — CPU/memory/pids limits would not apply ('sudo agern sandbox selftest')"; fi
-            [ "${FACTORY_SANDBOX_CGROUP_PARENT:-}" = "$cg/containers" ] && ok "FACTORY_SANDBOX_CGROUP_PARENT=$cg/containers" ||
-                bad "FACTORY_SANDBOX_CGROUP_PARENT is '${FACTORY_SANDBOX_CGROUP_PARENT:-}', expected $cg/containers ('sudo agern sandbox enable' sets it)"
-        else
-            meh "$SANDBOX_UNIT is not running (it starts on the first connection; cgroup delegation is checked when it runs)"
-        fi
-        if is_root; then
-            # Since the sandbox service (re)started, or the last 24 h when it is not running.
-            local den since
-            since=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value "$SANDBOX_UNIT" 2>/dev/null)" +%s 2>/dev/null) || since=""
-            [ -n "$since" ] && systemctl is-active --quiet "$SANDBOX_UNIT" || since=$(($(date +%s) - 86400))
-            den=$(sandbox_apparmor_denials "$since")
-            if [ -n "$den" ]; then
-                meh "AppArmor denied the agern user's container tools since $(date -d "@$since" '+%F %T') ('sudo agern sandbox selftest' explains): $(printf '%s\n' "$den" | tail -n 1 | sed -n 's/.*\(profile="[^"]*"\).*\(name="[^"]*"\).*/\1 \2/p')"
-            else
-                ok "no AppArmor denials for $AGERN_USER since $(date -d "@$since" '+%F %T')"
-            fi
-        fi
-        systemctl is-enabled --quiet "$SANDBOX_PRUNE_TIMER" 2>/dev/null && ok "$SANDBOX_PRUNE_TIMER enabled (daily clean-up)" ||
-            meh "$SANDBOX_PRUNE_TIMER is not enabled: unused images are not removed automatically"
-    else
-        bad "systemd is not running: the sandbox service cannot run here"
+# doctor: what containers can reach on the network, as the kernel has it (packaging/deb/runner-firewall).
+doctor_firewall() {
+    local rules live want
+    if ! rules=$(nft list table inet agern_runner 2>/dev/null); then
+        meh "the firewall rules for containers are not set; the runner sets them when it starts, and starts no agent without them"; return 0
     fi
-    if [ -d "$SANDBOX_STORAGE" ]; then
-        if [ "$(owner_of "$SANDBOX_STORAGE")" = "$AGERN_USER" ] && [ "$(mode_of "$SANDBOX_STORAGE")" = 700 ]; then ok "storage $SANDBOX_STORAGE ($AGERN_USER, 700)"
-        else bad "storage $SANDBOX_STORAGE is $(owner_of "$SANDBOX_STORAGE") $(mode_of "$SANDBOX_STORAGE"), expected $AGERN_USER 700"; fi
-    else
-        meh "storage $SANDBOX_STORAGE does not exist yet ('sudo agern sandbox enable')"
+    live=$(printf '%s\n' "$rules" | sed -n 's/.*comment "allowed: \(.*\)".*/\1/p' | tr '\n' ' ' | sed 's/ $//')
+    want=$(sed -n 's/^AGERN_RUNNER_ALLOW=//p' "$RUNNER_ENV_FILE" 2>/dev/null | tail -n 1 | tr -d "\"'" | xargs)
+    if [ -z "$live" ]; then ok "containers reach the public internet only: neither this host nor a private address"
+    else meh "containers reach the public internet and, by AGERN_RUNNER_ALLOW in $RUNNER_ENV_FILE: $live"; fi
+    [ "$live" = "$want" ] || meh "AGERN_RUNNER_ALLOW in $RUNNER_ENV_FILE is now '$want': sudo systemctl restart $RUNNER_UNIT"
+}
+
+# doctor: the runner (deb installs).
+doctor_runner() {
+    say "agents and sandboxes (containers of $RUNNER_USER)"
+    local pv g dir cur avail
+    pv=$(podman --version 2>/dev/null | awk '{print $NF; exit}' || true)
+    if [ -n "$pv" ] && dpkg --compare-versions "$pv" ge "$SANDBOX_PODMAN_MIN"; then ok "Podman $pv"; else bad "Podman ${pv:-not found}; $SANDBOX_PODMAN_MIN or newer is needed, so agents do not start on Debian 12"; fi
+    if ! id "$RUNNER_USER" >/dev/null 2>&1; then bad "there is no user $RUNNER_USER (sudo dpkg-reconfigure agern)"; return 0; fi
+    g=$(id -nG "$RUNNER_USER")
+    [ "$g" = "$RUNNER_USER" ] && ok "$RUNNER_USER is in no other group" || bad "$RUNNER_USER is in groups '$g'; it must be in its own only"
+    if id -nG "$AGERN_USER" | tr ' ' '\n' | grep -qx "$RUNNER_USER"; then bad "$AGERN_USER is in the group $RUNNER_USER"; fi
+    awk -F: -v u="$RUNNER_USER" '$1 == u && $3 >= 67108864 { f = 1 } END { exit !f }' /etc/subuid 2>/dev/null &&
+        awk -F: -v u="$RUNNER_USER" '$1 == u && $3 >= 67108864 { f = 1 } END { exit !f }' /etc/subgid 2>/dev/null &&
+        ok "$RUNNER_USER has its subordinate ids" || bad "$RUNNER_USER has no range of 67108864 subordinate ids (sudo dpkg-reconfigure agern)"
+    [ -f /sys/fs/cgroup/cgroup.controllers ] && ok "cgroups v2" || bad "cgroups v1: limits need cgroups v2"
+    # Podman 4.9 adds x for everybody to it (0711); the directories in it are closed by the runner.
+    case "$(owner_of "$RUNNER_HOME") $(mode_of "$RUNNER_HOME")" in
+        "$RUNNER_USER 700" | "$RUNNER_USER 711") ok "$RUNNER_HOME is $RUNNER_USER's alone" ;;
+        *) bad "$RUNNER_HOME must belong to $RUNNER_USER with mode 700 or 711" ;;
+    esac
+    if [ -d "$RUNNER_HOME" ] && [ "$(stat -c %d "$RUNNER_HOME")" = "$(stat -c %d "$RUNNER_HOME/..")" ]; then
+        meh "$RUNNER_HOME is on the same file system as the rest: what agents write there can fill the disk of the server and the database. A separate one is recommended (docs/INSTALL-LINUX.md, section 5)"
+    else ok "$RUNNER_HOME is a file system of its own"; fi
+    if [ "$AGERN_SERVICE" != systemd ]; then bad "systemd is not running: agents cannot start"; return 0; fi
+    systemctl is-active --quiet "$RUNNER_SOCKET_UNIT" && ok "$RUNNER_SOCKET_UNIT listens" || bad "$RUNNER_SOCKET_UNIT is not active (sudo systemctl enable --now $RUNNER_SOCKET_UNIT)"
+    if ! is_root; then meh "run 'sudo agern doctor' to check the runner itself"; return 0; fi
+    cur=$(agent_image_current)
+    local age
+    age=$(agent_image_age "$cur")
+    if [ -z "$cur" ]; then bad "there is no agent image, so no agent can start: sudo agern agent-image build"
+    elif [ "${cur%%.*}" != "$(agent_image_wanted)" ]; then meh "agent image $cur is not this package's: sudo agern agent-image build"
+    elif [ -n "$age" ] && [ "$age" -gt 21 ]; then meh "agent image $cur is $age days old, without the security updates since: sudo agern agent-image build"
+    else ok "agent image $cur (${age:-?} days old)"; fi
+    if [ -f "$IMAGE_FAILED" ]; then
+        meh "the last build of the agent image failed: $(cat "$IMAGE_FAILED")"
+        say "          $(agent_image_retry)the whole output: $IMAGE_LOG; to build it now: sudo agern agent-image build"
     fi
-    avail=$(df -Pk "$([ -d "$SANDBOX_STORAGE" ] && echo "$SANDBOX_STORAGE" || echo "$AGERN_DATA_DIR")" 2>/dev/null | awk 'NR == 2 {print $4}')
+    systemctl is-enabled --quiet "$IMAGE_TIMER" 2>/dev/null && ok "the image is built again every week ($IMAGE_TIMER)" || meh "$IMAGE_TIMER is off: the agent image gets no security updates by itself (sudo systemctl enable --now $IMAGE_TIMER)"
+    doctor_firewall
+    if [ -n "$cur" ]; then
+        if runner_check; then :; else DOCTOR_FAILS=$((DOCTOR_FAILS + 1)); runner_hints; fi
+    fi
+    # After the check above has started the runner, which sets them.
+    for dir in works state files drops trash; do
+        [ ! -d "$RUNNER_HOME/$dir" ] || [ "$(mode_of "$RUNNER_HOME/$dir")" = 700 ] || bad "$RUNNER_HOME/$dir must have mode 700 (sudo systemctl restart $RUNNER_UNIT)"
+    done
+    if [ -d "$AGERN_DATA_DIR/workspaces" ] || [ -d "$AGERN_DATA_DIR/containers" ]; then
+        meh "work trees or container storage of an earlier version are left in $AGERN_DATA_DIR (workspaces, containers); nothing uses them any more (docs/INSTALL-LINUX.md)"
+    fi
+    avail=$(df -Pk "$RUNNER_HOME" 2>/dev/null | awk 'NR == 2 {print $4}')
     if [ -z "$avail" ]; then meh "free disk space unknown"
-    elif [ "$avail" -lt 2097152 ]; then bad "only $((avail / 1024)) MB free for images and caches ('sudo agern sandbox prune --all' frees unused ones)"
-    elif [ "$avail" -lt 10485760 ]; then meh "$((avail / 1048576)) GB free for images and caches (images of a few projects take several GB)"
-    else ok "$((avail / 1048576)) GB free for images and caches"; fi
+    elif [ "$avail" -lt 2097152 ]; then bad "only $((avail / 1024)) MB free for work trees and images: agents do not start"
+    elif [ "$avail" -lt 20971520 ]; then meh "$((avail / 1048576)) GB free for work trees and images"
+    else ok "$((avail / 1048576)) GB free for work trees and images"; fi
+    if [ "${FACTORY_SANDBOX:-off}" = podman ]; then ok "sandboxes on"; else ok "sandboxes off ('sudo agern sandbox enable' turns them on)"; fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1965,8 +2260,9 @@ cmd_logs() {
         exec journalctl -u "$SYSTEMD_UNIT" -n "$lines" --no-pager
     fi
     [ -r "$LOG_FILE" ] || die "no log at $LOG_FILE"
-    if [ "$follow" = 1 ]; then exec tail -n "$lines" -F "$LOG_FILE"; fi
-    exec tail -n "$lines" "$LOG_FILE"
+    # The log's directory belongs to the service user: read it as that user, not as root.
+    if [ "$follow" = 1 ]; then as_service_user tail -n "$lines" -F "$LOG_FILE"; return; fi
+    as_service_user tail -n "$lines" "$LOG_FILE"
 }
 
 cmd_version() {
@@ -1983,8 +2279,6 @@ cmd_version() {
 # ---------------------------------------------------------------------------------------------
 # doctor
 
-# Browsers the UI reviewers can screenshot with, in the order the doctor looks for them.
-HEADLESS_BROWSERS="chromium chromium-browser google-chrome google-chrome-stable"
 
 DOCTOR_FAILS=0
 DOCTOR_WARNS=0
@@ -2025,12 +2319,33 @@ db_hint() {
     else say "create the role and database, see the README"; fi
 }
 
-install_hint() { # tool -> how to install it for the service
-    case $1 in
-        claude | */claude) say "install it for the service user: sudo -u $AGERN_USER -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash' (lands in $AGERN_DATA_DIR/.local/bin, which is on the service PATH), or point FACTORY_CLAUDE_BIN at it" ;;
-        gh) say "apt install gh (or GitHub's apt repository for a current version: https://github.com/cli/cli/blob/trunk/docs/install_linux.md)" ;;
-        git) say "apt install git" ;;
-        *) say "install $1" ;;
+doctor_public_url() {
+    local url=${FACTORY_PUBLIC_URL:-} answer rc=0 hint="'sudo agern https setup <hostname>'"
+    [ "$LAYOUT" = deb ] || hint="docs/INSTALL-LINUX.md, section 7"
+    url=${url%/}
+    if [[ -z $url || $url =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$ ]]; then
+        meh "FACTORY_PUBLIC_URL is ${url:-unset}: only a browser on this machine can sign in. HTTPS for everybody else: $hint"
+        return 0
+    fi
+    if [[ $url != https://* ]]; then
+        bad "FACTORY_PUBLIC_URL=$url is plain HTTP: nobody can sign in from another machine. Set up HTTPS: $hint"
+        return 0
+    fi
+    ok "FACTORY_PUBLIC_URL=$url"
+    [ -n "${FACTORY_PROXY_SECRET:-}${FACTORY_TRUSTED_PROXIES:-}" ] || meh "FACTORY_PROXY_SECRET is not set: every user of this machine can pass for the reverse proxy (docs/INSTALL-LINUX.md, section 7)"
+    svc_is_running && command -v curl >/dev/null 2>&1 || return 0
+    answer=$(https_probe "$url") || rc=$?
+    case $rc in
+        0)
+            case $answer in
+                *'"insecure":null'*) ok "$url answers, and people can sign in there" ;;
+                *'"insecure":"'*) bad "$url answers, but nobody can sign in: $(json_str "$answer" insecure)" ;;
+                *) bad "$url is answered by something else than Agern" ;;
+            esac
+            ;;
+        6) meh "this machine does not know the name in $url, so it is not checked; people's computers must (DNS)" ;;
+        60) meh "$url has a certificate this machine does not trust, so it is not checked; people's computers must trust it" ;;
+        *) bad "$url does not answer (curl: $rc). Is the reverse proxy running, and does it lead to Agern?" ;;
     esac
 }
 
@@ -2060,6 +2375,15 @@ cmd_doctor() {
             *) meh "no service manager: Agern does not start at boot (managed with a pid file)" ;;
         esac
     fi
+    if signers_ready "$(signers_file)" 2>/dev/null; then
+        ok "trusted release keys (compare with the published fingerprints):"
+        grep '^agern-release ' "$(signers_file)" | sed 's/^[^ ]* [^ ]* //' | while IFS= read -r line; do
+            say "          $(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null || echo 'unreadable key')"
+        done
+    else
+        meh "no usable release key in $(signers_file): 'agern upgrade' refuses every release (docs/INSTALL-LINUX.md, \"Release signatures\")"
+    fi
+    command -v ssh-keygen >/dev/null 2>&1 || bad "ssh-keygen not found: releases cannot be verified (install openssh-client)"
     if [ "$AGERN_USER" = root ]; then bad "service user is root — agents must never run as root"; else ok "service user: $AGERN_USER"; fi
 
     say "configuration ($AGERN_ENV_FILE)"
@@ -2076,7 +2400,7 @@ cmd_doctor() {
         if [ "$LAYOUT" = deb ]; then
             if [ "$o" = root ] && [ "$g" = "$AGERN_USER" ] && [ "$m" = 640 ]; then ok "owner root:$AGERN_USER, mode 640"
             else bad "owner $o:$g, mode $m — expected root:$AGERN_USER 640 (chown root:$AGERN_USER $AGERN_ENV_FILE; chmod 640 $AGERN_ENV_FILE)"; fi
-        elif [ "$m" = 600 ] || [ "$m" = 400 ]; then ok "file mode $m"; else bad "file mode is $m, expected 600"; fi
+        elif [ "$m" = 600 ] || [ "$m" = 400 ] || { [ "$m" = 640 ] && [ "$o" = root ] && [ "$g" = "$AGERN_USER" ]; }; then ok "file mode $m, owner $o:$g"; else bad "file mode is $m, expected 600"; fi
         if [ -z "${FACTORY_MASTER_KEY:-}" ]; then
             bad "FACTORY_MASTER_KEY is not set"
         elif [ "$(b64_len "$FACTORY_MASTER_KEY")" = 32 ]; then
@@ -2086,15 +2410,11 @@ cmd_doctor() {
         fi
         if [ -n "${FACTORY_GITHUB_ORG:-}" ]; then ok "FACTORY_GITHUB_ORG=$FACTORY_GITHUB_ORG"; else bad "FACTORY_GITHUB_ORG is not set"; fi
         if [ -n "${FACTORY_DB_URL:-}" ]; then ok "FACTORY_DB_URL=$FACTORY_DB_URL"; else bad "FACTORY_DB_URL is not set ('sudo agern setup-db' creates a local database and sets it)"; fi
-        case ${FACTORY_PUBLIC_URL:-} in
-            '' | http://localhost* | http://127.0.0.1*) meh "FACTORY_PUBLIC_URL is ${FACTORY_PUBLIC_URL:-unset} — set the URL people type in their browser, or every browser request from the LAN is rejected" ;;
-            https://*) ok "FACTORY_PUBLIC_URL=$FACTORY_PUBLIC_URL (Secure cookie)" ;;
-            *) ok "FACTORY_PUBLIC_URL=$FACTORY_PUBLIC_URL (plain HTTP: keep it on a trusted LAN)" ;;
-        esac
+        doctor_public_url
         local twofa auth
         twofa=$(printf '%s' "${FACTORY_2FA:-required}" | tr '[:upper:]' '[:lower:]')
         auth=$(printf '%s' "${FACTORY_AUTH:-os}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
-        if [ "$twofa" = off ]; then bad "FACTORY_2FA=off — second factor disabled (tests only)"; else ok "2FA required"; fi
+        if [ "$twofa" = off ]; then bad "FACTORY_2FA=off — second factor and known computers disabled (tests only)"; else ok "2FA required"; fi
         case ",$auth," in *,dev,*) bad "FACTORY_AUTH contains 'dev' (static development users)" ;; esac
         case ${FACTORY_DEV_FAKE_GITHUB:-} in 1 | true | TRUE | yes) bad "FACTORY_DEV_FAKE_GITHUB is on (fake GitHub)" ;; esac
         if [ -z "${FACTORY_ADMINS:-}" ]; then meh "FACTORY_ADMINS is empty — nobody can use the admin pages"; fi
@@ -2102,7 +2422,7 @@ cmd_doctor() {
             case ",$auth," in
                 *,os,*)
                     if id -nG "$AGERN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx shadow; then
-                        ok "$AGERN_USER is in group 'shadow' (PAM password checks; agents can read password hashes too)"
+                        ok "$AGERN_USER is in group 'shadow' (PAM password checks)"
                     else
                         meh "FACTORY_AUTH has 'os' but $AGERN_USER is not in group 'shadow'; PAM cannot check other users' passwords (see the install docs)"
                     fi
@@ -2151,37 +2471,9 @@ cmd_doctor() {
         bad "cannot connect to PostgreSQL at $host:$port ($(db_hint))"
     fi
 
-    say "agent tools (PATH the server and agents get)"
-    local apath=${FACTORY_AGENT_PATH:-$PATH} tool claude_bin=${FACTORY_CLAUDE_BIN:-claude} found
-    if [ "$AGERN_SERVICE" = systemd ] && [ -z "${FACTORY_AGENT_PATH:-}" ]; then
-        apath=$(systemctl show -p Environment "$SYSTEMD_UNIT" 2>/dev/null | tr ' ' '\n' | sed -n 's/^\(Environment=\)\{0,1\}PATH=//p')
-        apath=${apath:-$PATH}
-    elif [ "$AGERN_SERVICE" = launchd ] && [ -z "${FACTORY_AGENT_PATH:-}" ] && [ -r "$LAUNCHD_PLIST" ]; then
-        apath=$(awk '/<key>PATH<\/key>/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' "$LAUNCHD_PLIST")
-        apath=${apath:-$PATH}
-    elif [ "$LAYOUT" = deb ] && [ -z "${FACTORY_AGENT_PATH:-}" ]; then
-        apath="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$AGERN_DATA_DIR/.local/bin"
-    fi
-    # Only looked up, never executed: as root this must not run programs the service user can replace.
-    for tool in "$claude_bin" git gh; do
-        found=$(PATH=$apath command -v "$tool" 2>/dev/null || true)
-        if [ -n "$found" ]; then ok "$tool: $found"; else bad "$tool not found on $apath — $(install_hint "$tool")"; fi
-    done
     command -v curl >/dev/null 2>&1 && ok "curl (for upgrades)" || meh "curl not found ('agern upgrade' needs it)"
-    # The ux and ui-design reviewers run the app and screenshot it headless (docs/ARCHITECTURE.md §6 "Screenshots").
-    # A project may bring its own Playwright browser; this only looks for a system one. Never executed.
-    local browser="" b
-    for b in $HEADLESS_BROWSERS; do
-        found=$(PATH=$apath command -v "$b" 2>/dev/null || true)
-        if [ -n "$found" ]; then browser=$found; break; fi
-    done
-    if [ -n "$browser" ] && grep -qs '/snap/' "$browser" 2>/dev/null; then
-        # Ubuntu's chromium-browser deb is only a launcher for the chromium snap.
-        meh "$browser is Ubuntu's launcher for the chromium snap — UI reviewers can take screenshots only if 'snap install chromium' works for $AGERN_USER; otherwise install Google Chrome's .deb"
-    elif [ -n "$browser" ]; then
-        ok "headless browser for the UI reviewers: $browser"
-    else
-        meh "no headless browser ($(printf '%s' "$HEADLESS_BROWSERS" | sed 's/ /, /g')) on $apath — UI reviewers cannot take screenshots; install one: apt install chromium fonts-noto-core"
+    if [ "$LAYOUT" != deb ]; then
+        bad "agents cannot run on this installation: they need the runner of the Debian package (docs/INSTALL-LINUX.md)"
     fi
 
     say "data directory"
@@ -2201,19 +2493,19 @@ cmd_doctor() {
     fi
 
     if [ "$(uname -s)" = Linux ] && id "$AGERN_USER" >/dev/null 2>&1; then
-        say "privilege boundary (agents run as $AGERN_USER)"
+        say "privilege boundary (the server runs as $AGERN_USER, agents as $RUNNER_USER in containers)"
         local groups g
         groups=$(id -nG "$AGERN_USER" 2>/dev/null || true)
         ok "$AGERN_USER is in group(s): $groups"
         for g in sudo admin wheel root; do
-            case " $groups " in *" $g "*) bad "$AGERN_USER is in group '$g' — agents could become root" ;; esac
+            case " $groups " in *" $g "*) bad "$AGERN_USER is in group '$g' — the server could become root" ;; esac
         done
         for g in docker lxd incus libvirt disk; do
-            case " $groups " in *" $g "*) meh "$AGERN_USER is in group '$g', which is equivalent to root; prefer rootless Docker/Podman for agents" ;; esac
+            case " $groups " in *" $g "*) meh "$AGERN_USER is in group '$g', which is equivalent to root; the server needs no containers of its own" ;; esac
         done
         if is_root && command -v sudo >/dev/null 2>&1; then
             if sudo -n -l -U "$AGERN_USER" 2>/dev/null | grep -q 'may run the following'; then
-                bad "$AGERN_USER has sudo rules ('sudo -l -U $AGERN_USER'); agents must not be able to become root"
+                bad "$AGERN_USER has sudo rules ('sudo -l -U $AGERN_USER'); it must not be able to become root"
             else
                 ok "$AGERN_USER has no sudo rules"
             fi
@@ -2223,7 +2515,7 @@ cmd_doctor() {
         fi
     fi
 
-    if [ "$LAYOUT" = deb ] && [ "$(uname -s)" = Linux ]; then doctor_sandbox; fi
+    if [ "$LAYOUT" = deb ] && [ "$(uname -s)" = Linux ]; then doctor_runner; fi
 
     say "service"
     if svc_is_running; then
@@ -2249,19 +2541,20 @@ cmd_doctor() {
 }
 
 usage() {
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------------------------------------
 
 cmd_upgrade() {
-    local want="" force=0 channel="" file=""
+    local want="" force=0 channel="" file="" unsigned=0
     while [ $# -gt 0 ]; do
         case $1 in
             --force) force=1 ;;
             --version) shift; want=${1:?--version needs a value} ;;
             --version=*) want=${1#--version=} ;;
-            --channel) shift; channel=${1:?--channel needs stable or main} ;;
+            --allow-unsigned) unsigned=1 ;;
+            --channel) shift; channel=${1:?--channel needs a value} ;;
             --channel=*) channel=${1#--channel=} ;;
             --file) shift; file=${1:?--file needs a path} ;;
             --file=*) file=${1#--file=} ;;
@@ -2274,11 +2567,11 @@ cmd_upgrade() {
     if [ -n "$want" ] && ! [[ $want =~ $SEMVER_RE ]]; then die "not a version: $want"; fi
     [ -n "$channel" ] && valid_channel "$channel"
     if [ -n "$file" ] && { [ -n "$want" ] || [ -n "$channel" ]; }; then die "--file cannot be combined with a version or channel"; fi
+    if [ "$unsigned" = 1 ] && [ -z "$file" ]; then die "--allow-unsigned is only for a local package named with --file; downloads are always verified"; fi
     if [ "$LAYOUT" = deb ]; then
-        cmd_upgrade_deb "$channel" "$want" "$file" "$force"
+        cmd_upgrade_deb "$want" "$file" "$force" "$unsigned"
     else
         [ -z "$file" ] || die "--file is for .deb installs"
-        [ -z "$channel" ] || [ "$channel" = stable ] || die "the $channel channel is only published as a .deb"
         cmd_upgrade_tarball "$want" "$force"
     fi
 }
@@ -2312,6 +2605,8 @@ case $cmd in
     setup-db) cmd_setup_db "$@" ;;
     auto-upgrade) cmd_auto_upgrade "$@" ;;
     sandbox) cmd_sandbox "$@" ;;
+    https) cmd_https "$@" ;;
+    agent-image) cmd_agent_image "$@" ;;
     run) cmd_run ;;
     activate) cmd_activate "$@" ;;
     '' | help | -h | --help) usage ;;

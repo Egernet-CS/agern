@@ -2,12 +2,15 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useLocation } from 'react-router-dom';
 import { api, type CodexLogin, type CreatedMcpToken, type CredentialKind, type McpToken, type PreferenceOverrides, type Preferences, type StageRole } from '../api';
 import { CodeInput } from '../components/ui/CodeInput';
+import { QrCode } from '../components/ui/QrCode';
 import { RecoveryCodes } from '../components/ui/RecoveryCodes';
 import { UsageBlock } from '../components/ui/UsageBlock';
 import { McpTokenTable, RevokeMcpTokenDialog } from '../components/ui/McpTokens';
 import { CopyButton, Dialog, ErrorBox, Loading, Notice, TokenHelpLink } from '../components/ui/ui';
 import { useAsync } from '../lib/async';
 import { useAuth, useMe } from '../lib/auth';
+import { browserName } from '../lib/browserName';
+import { dateTime, timeAgo } from '../lib/format';
 
 export function SettingsPage() {
   const me = useMe();
@@ -293,11 +296,10 @@ function ImageSection() {
 
 // ---------------------------------------------------------------- personal MCP tokens
 
-const EXPIRY_CHOICES: { label: string; days: number | null }[] = [
+const EXPIRY_CHOICES: { label: string; days: number }[] = [
   { label: '30 days', days: 30 },
   { label: '90 days', days: 90 },
   { label: '1 year', days: 365 },
-  { label: 'Never', days: null },
 ];
 const SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
@@ -311,6 +313,7 @@ function McpTokensSection() {
   const [name, setName] = useState('');
   const [repo, setRepo] = useState('');
   const [expiry, setExpiry] = useState('90');
+  const [mayStartWork, setMayStartWork] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedMcpToken | null>(null);
@@ -324,9 +327,10 @@ function McpTokensSection() {
     setBusy(true);
     setErr(null);
     try {
-      const c = await api.createMcpToken({ name: name.trim(), repo: chosenRepo, expiresInDays: expiry === 'never' ? null : Number(expiry) });
+      const c = await api.createMcpToken({ name: name.trim(), repo: chosenRepo, expiresInDays: Number(expiry), mayStartWork });
       setCreated(c);
       setName('');
+      setMayStartWork(false);
       tokens.setData((d) => [c.token, ...(d ?? [])]);
     } catch (e2) {
       setErr((e2 as Error).message);
@@ -367,10 +371,14 @@ function McpTokensSection() {
           <div className="field">
             <label htmlFor="mcp-expiry">Expires</label>
             <select id="mcp-expiry" value={expiry} onChange={(e) => setExpiry(e.target.value)}>
-              {EXPIRY_CHOICES.map((c) => <option key={c.label} value={c.days === null ? 'never' : String(c.days)}>{c.label}</option>)}
+              {EXPIRY_CHOICES.map((c) => <option key={c.label} value={String(c.days)}>{c.label}</option>)}
             </select>
           </div>
         </fieldset>
+        <label className="check">
+          <input type="checkbox" checked={mayStartWork} onChange={(e) => setMayStartWork(e.target.checked)} />
+          <span>May start work: runs, messages to running agents and the issues of a release, without a code from you</span>
+        </label>
         {noProjects && <p className="muted small">You see no projects — add a GitHub token first.</p>}
         {err && <p className="form-error" role="alert">{err}</p>}
         <div className="row">
@@ -565,7 +573,7 @@ function TokenInfo({ kind, scopes }: { kind: 'classic' | 'fine_grained' | null; 
       </p>
       {missingRepo && (
         <Notice tone="warn" title="This token can only see public repositories and cannot push">
-          Create a classic token with the <code>repo</code> and <code>read:org</code> scopes and replace this one.{' '}
+          Create a classic token with the <code>repo</code> scope and replace this one.{' '}
           <TokenHelpLink anchor="projects">What each feature needs</TokenHelpLink>
         </Notice>
       )}
@@ -586,11 +594,37 @@ function SecuritySection() {
   const [codes, setCodes] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  /** The secret of a new authenticator app that is not confirmed yet. */
+  const [fresh, setFresh] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const close = () => {
     setOpen(false);
+    setFresh(null);
     setCode('');
     setCodes(null);
     setErr(null);
+  };
+  const replace = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      setFresh(await api.replaceTwoFactor());
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirmNew = async (c: string) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      setCodes((await api.confirmTwoFactor(c)).recoveryCodes);
+    } catch (e) {
+      setErr((e as Error).message);
+      setCode('');
+    } finally {
+      setBusy(false);
+    }
   };
   const regenerate = async (c: string) => {
     setBusy(true);
@@ -615,7 +649,36 @@ function SecuritySection() {
         <button className="btn" onClick={() => setOpen(true)}>Regenerate recovery codes</button>
         <span className="muted small">Your old codes stop working immediately.</span>
       </div>
-      <Dialog open={open} onClose={close} title={codes ? 'Your new recovery codes' : 'Regenerate recovery codes'}>
+      <div className="row">
+        <button className="btn" onClick={() => void replace()} disabled={busy}>Use another authenticator app</button>
+        <span className="muted small">The one you have works until the new one is confirmed. Your other browsers are signed out.</span>
+      </div>
+      {err && !open && !fresh && <p className="form-error" role="alert">{err}</p>}
+      <WebSessions />
+      <KnownComputers />
+      <Dialog open={!!fresh} onClose={close} title={codes ? 'Your new recovery codes' : 'Set up your new authenticator'}>
+        {fresh && !codes && (
+          <form className="form" onSubmit={(e) => (e.preventDefault(), code.length === 6 && void confirmNew(code))}>
+            <p className="muted">Scan this code with the new app, then enter the 6-digit code it shows.</p>
+            <div className="enroll">
+              <QrCode value={fresh.otpauthUri} size={176} label="QR code for your authenticator app" />
+              <div className="enroll-secret">
+                <span className="muted small">Can’t scan? Enter this key:</span>
+                <code className="secret">{fresh.secret.replace(/(.{4})/g, '$1 ').trim()}</code>
+                <CopyButton text={fresh.secret} label="Copy key" />
+              </div>
+            </div>
+            <CodeInput value={code} onChange={setCode} onComplete={(v) => void confirmNew(v)} disabled={busy} />
+            {err && <p className="form-error" role="alert">{err}</p>}
+            <div className="dialog-actions">
+              <button type="button" className="btn btn--ghost" onClick={close}>Cancel</button>
+              <button className="btn btn--primary" disabled={busy || code.length !== 6}>{busy ? 'Confirming…' : 'Confirm'}</button>
+            </div>
+          </form>
+        )}
+        {codes && <NewRecoveryCodes codes={codes} username={me.username} onDone={close} />}
+      </Dialog>
+      <Dialog open={open && !fresh} onClose={close} title={codes ? 'Your new recovery codes' : 'Regenerate recovery codes'}>
         {!codes ? (
           <form className="form" onSubmit={(e) => (e.preventDefault(), code.length === 6 && void regenerate(code))}>
             <p className="muted">Enter a current code from your authenticator to confirm.</p>
@@ -627,16 +690,132 @@ function SecuritySection() {
             </div>
           </form>
         ) : (
-          <div className="form">
-            <p className="muted"><strong>Shown only once.</strong> Save them in a password manager; each works a single time.</p>
-            <RecoveryCodes codes={codes} username={me.username} />
-            <div className="dialog-actions">
-              <button className="btn btn--primary" onClick={close}>I have saved them</button>
-            </div>
-          </div>
+          <NewRecoveryCodes codes={codes} username={me.username} onDone={close} />
         )}
       </Dialog>
     </section>
+  );
+}
+
+function NewRecoveryCodes({ codes, username, onDone }: { codes: string[]; username: string; onDone: () => void }) {
+  return (
+    <div className="form">
+      <p className="muted"><strong>Shown only once.</strong> Save them in a password manager; each works a single time.</p>
+      <RecoveryCodes codes={codes} username={username} />
+      <div className="dialog-actions">
+        <button className="btn btn--primary" onClick={onDone}>I have saved them</button>
+      </div>
+    </div>
+  );
+}
+
+/** Where the caller is signed in (docs/ARCHITECTURE.md §4 "Sessions"), each with "Sign out", and all at once. */
+function WebSessions() {
+  const { refresh } = useAuth();
+  const q = useAsync(() => api.webSessions(), []);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const end = async (fn: () => Promise<void>, here: boolean) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await fn();
+      if (here) await refresh();
+      else q.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3 className="sd-h">Where you are signed in</h3>
+      {q.loading && !q.data && <Loading />}
+      {q.error && <ErrorBox error={q.error} retry={q.reload} />}
+      {q.data && (
+        <div className="table-wrap">
+          <table className="table web-sessions-table" aria-label="Where you are signed in">
+            <thead>
+              <tr><th scope="col">browser</th><th scope="col">address</th><th scope="col">signed in</th><th scope="col">last used</th><th scope="col"><span className="sr-only">actions</span></th></tr>
+            </thead>
+            <tbody>
+              {q.data.map((s) => (
+                <tr key={s.id}>
+                  <td data-label="browser" title={s.userAgent ?? undefined}>{browserName(s.userAgent)} {s.current && <span className="tag">this one</span>}</td>
+                  <td data-label="address"><code>{s.remote ?? 'unknown'}</code></td>
+                  <td data-label="signed in" title={dateTime(s.createdAt)}>{timeAgo(s.createdAt)}</td>
+                  <td data-label="last used" title={dateTime(s.lastUsedAt)}>{timeAgo(s.lastUsedAt)}</td>
+                  <td>
+                    <button type="button" className="btn btn--sm btn--ghost" disabled={busy} onClick={() => void end(() => api.endWebSession(s.id), s.current)} aria-label={`Sign out ${browserName(s.userAgent)}, ${s.remote ?? 'unknown address'}`}>
+                      Sign out
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {err && <p className="form-error" role="alert">{err}</p>}
+      <div className="row">
+        <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void end(() => api.endAllWebSessions(), true)}>Sign out everywhere</button>
+        <span className="muted small">This browser too, and every known computer is forgotten. Personal MCP tokens keep working; revoke them above.</span>
+      </div>
+    </>
+  );
+}
+
+/** Which computers may change something in the caller's name (docs/ARCHITECTURE.md §4 "Known computers"). */
+function KnownComputers() {
+  const q = useAsync(() => api.knownDevices(), []);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const remove = async (id: string) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.removeDevice(id);
+      q.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3 className="sd-h">Known computers</h3>
+      <p className="muted small">Only these browsers can show or change anything as you. Any other one is asked for a code from your authenticator app first, even when it is signed in.</p>
+      {q.loading && !q.data && <Loading />}
+      {q.error && <ErrorBox error={q.error} retry={q.reload} />}
+      {q.data?.length === 0 && <p className="muted">None. The next request asks for a code.</p>}
+      {!!q.data?.length && (
+        <div className="table-wrap">
+          <table className="table web-sessions-table" aria-label="Known computers">
+            <thead>
+              <tr><th scope="col">browser</th><th scope="col">address</th><th scope="col">first used</th><th scope="col">last used</th><th scope="col"><span className="sr-only">actions</span></th></tr>
+            </thead>
+            <tbody>
+              {q.data.map((d) => (
+                <tr key={d.id}>
+                  <td data-label="browser" title={d.userAgent ?? undefined}>{browserName(d.userAgent)} {d.current && <span className="tag">this one</span>}</td>
+                  <td data-label="address"><code>{d.remote ?? 'unknown'}</code></td>
+                  <td data-label="first used" title={dateTime(d.createdAt)}>{timeAgo(d.createdAt)}</td>
+                  <td data-label="last used" title={`${dateTime(d.lastUsedAt)}; forgotten ${dateTime(d.expiresAt)}`}>{timeAgo(d.lastUsedAt)}</td>
+                  <td>
+                    <button type="button" className="btn btn--sm btn--ghost" disabled={busy} onClick={() => void remove(d.id)} aria-label={`Forget ${browserName(d.userAgent)}, ${d.remote ?? 'unknown address'}`}>
+                      Forget
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {err && <p className="form-error" role="alert">{err}</p>}
+    </>
   );
 }
 

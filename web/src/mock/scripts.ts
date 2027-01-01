@@ -40,8 +40,6 @@ export function specScript(issue: number, title: string): Step[] {
     tool('Glob', { pattern: 'src/**/cart/**/*.kt' }, 'src/main/kotlin/shop/cart/CartService.kt\nsrc/main/kotlin/shop/cart/CartRepository.kt\nsrc/main/kotlin/shop/cart/CartRoutes.kt\nsrc/test/kotlin/shop/cart/CartServiceTest.kt', 500),
     tool('Read', { file_path: 'src/main/kotlin/shop/cart/CartService.kt' }, Array.from({ length: 64 }, (_, i) => `${String(i + 1).padStart(4)}→${['package shop.cart', '', 'class CartService(private val repo: CartRepository) {', '    fun current(userId: UserId?): Cart = TODO()', '}'][i % 5]}`).join('\n'), 600),
     { kind: 'text', text: `I have enough context. Writing the spec.\n\n## Spec — ${title}\n\n**Goal.** Signed-in users can keep a cart across devices.\n\n1. Persist carts in \`carts\` / \`cart_items\` (Flyway \`V7__saved_carts.sql\`).\n2. \`CartService.current()\` loads the saved cart; anonymous carts merge on login.\n3. Expire carts after 30 days of inactivity.\n\n**Out of scope:** sharing carts between users.` },
-    tool('Bash', { command: `gh issue comment ${issue} --body-file spec.md`, description: 'Post spec as an issue comment' }, `https://github.com/Egernet-CS/web-shop/issues/${issue}#issuecomment-2210938811`, 800),
-    { kind: 'text', text: 'Spec posted on the issue.' },
   ];
 }
 
@@ -302,7 +300,7 @@ export function reviewSandboxSteps(image: string, setup: string | null, prep: Pr
 
 export function approverScript(verdict: 'APPROVE' | 'ESCALATE', title = 'Saved carts for signed-in users (#42)'): Step[] {
   return [
-    tool('Bash', { command: 'gh pr view --json title,additions,deletions,reviews', description: 'Inspect the pull request' }, JSON.stringify({ title, additions: 415, deletions: 16 }), 700),
+    tool('Bash', { command: 'git diff --stat origin/main...HEAD', description: 'Inspect the change' }, `${title}\n 9 files changed, 415 insertions(+), 16 deletions(-)`, 700),
     { kind: 'think', text: 'All four reviewers pass. The change touches a migration; it is additive and reversible.' },
     {
       kind: 'text',

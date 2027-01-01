@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
-import { api, ApiError, runRef, type AdminProjectFilesRepo, type McpToken, type RunningSandbox, type Settings, type SoftwareRequest, type StageRole, type User } from '../api';
+import { api, ApiError, runRef, type AdminProjectFilesRepo, type AuditEntry, type BlockedRepository, type McpToken, type RunningSandbox, type Settings, type SoftwareRequest, type StageRole, type User } from '../api';
 import { shortHash, shortImage } from '../components/sandbox/SandboxBits';
 import { diskSize } from '../components/sandbox/prepared';
 import { McpTokenTable, RevokeMcpTokenDialog } from '../components/ui/McpTokens';
 import { Dialog, ErrorBox, Loading, Notice } from '../components/ui/ui';
+import { VisibleText } from '../components/ui/VisibleText';
 import { useAsync } from '../lib/async';
 import { useMe } from '../lib/auth';
 import { between, bytes, dateTime, timeAgo } from '../lib/format';
@@ -31,8 +32,10 @@ export function AdminPage() {
       </div>
       <SandboxesCard />
       <ProjectFilesCard />
+      <RepositoriesCard />
       <UsersCard />
       <McpTokensCard />
+      <AuditCard />
     </div>
   );
 }
@@ -588,8 +591,19 @@ function UsersCard() {
   const me = useMe();
   const q = useAsync(() => api.users(), []);
   const [target, setTarget] = useState<User | null>(null);
+  const [closing, setClosing] = useState<User | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const setClosed = async (u: User, closed: boolean) => {
+    setErr(null);
+    try {
+      const saved = await api.setUserDisabled(u.id, closed);
+      q.setData((d) => d?.map((x) => (x.id === saved.id ? saved : x)));
+      setClosing(null);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
   const reset = async () => {
     if (!target) return;
     setBusy(true);
@@ -619,7 +633,7 @@ function UsersCard() {
             <tbody>
               {q.data.map((u) => (
                 <tr key={u.id}>
-                  <td data-label="user"><strong>{u.displayName}</strong> <span className="muted">{u.username}</span>{u.isAdmin && <span className="tag">admin</span>}</td>
+                  <td data-label="user"><strong>{u.displayName}</strong> <span className="muted">{u.username}</span>{u.isAdmin && <span className="tag">admin</span>}{u.disabled ? <span className="tag">closed</span> : u.missing && <span className="tag" title="The login provider no longer knows this account">not in directory</span>}</td>
                   <td data-label="GitHub">{yes(u.hasGithubToken, u.githubLogin ? `@${u.githubLogin}` : 'none')}</td>
                   <td data-label="Claude">{yes(u.hasClaudeCredential, u.claudeCredentialKind === 'api_key' ? 'API key' : u.claudeCredentialKind === 'oauth_token' ? 'OAuth' : 'none')}</td>
                   <td data-label="2FA">
@@ -635,6 +649,11 @@ function UsersCard() {
                     <button className="btn btn--sm btn--ghost btn--danger" disabled={!u.twoFactorEnabled && !u.twoFactorLockedUntil} onClick={() => setTarget(u)}>
                       Reset 2FA
                     </button>
+                    {u.id !== me.id && (
+                      <button className="btn btn--sm btn--ghost btn--danger" onClick={() => (u.disabled ? void setClosed(u, false) : setClosing(u))} aria-label={`${u.disabled ? 'Open' : 'Close'} the account of ${u.username}`}>
+                        {u.disabled ? 'Open account' : 'Close account'}
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -642,6 +661,16 @@ function UsersCard() {
           </table>
         </div>
       )}
+      {err && !target && !closing && <p className="form-error" role="alert">{err}</p>}
+      <Dialog open={!!closing} onClose={() => setClosing(null)} title={`Close the account of ${closing?.username ?? ''}?`}>
+        <p>{closing?.displayName} is signed out everywhere, their agents stop, and their MCP tokens and stored credentials are not used any more. Nothing is deleted; you can open the account again.</p>
+        <p className="muted small">Remove the person in the login provider too: that is what keeps them out for good.</p>
+        {err && <p className="form-error" role="alert">{err}</p>}
+        <div className="dialog-actions">
+          <button className="btn btn--ghost" onClick={() => setClosing(null)}>Cancel</button>
+          <button className="btn btn--danger" onClick={() => closing && void setClosed(closing, true)}>Close account</button>
+        </div>
+      </Dialog>
       <Dialog open={!!target} onClose={() => setTarget(null)} title={`Reset two-factor for ${target?.username ?? ''}?`}>
         <p>
           {target?.displayName} will have to set up an authenticator again at their next sign-in. Their recovery codes stop working and any lock is cleared.
@@ -654,6 +683,138 @@ function UsersCard() {
           <button className="btn btn--danger" onClick={() => void reset()} disabled={busy}>{busy ? 'Resetting…' : 'Reset 2FA'}</button>
         </div>
       </Dialog>
+    </section>
+  );
+}
+
+/**
+ * Names on GitHub that now belong to another repository than the one Agern has data for (docs/ARCHITECTURE.md §4
+ * "Repository identity"): nothing works there until an admin says which it is. Not shown while there are none.
+ */
+function RepositoriesCard() {
+  const q = useAsync(() => api.blockedRepositories(), []);
+  const [target, setTarget] = useState<{ repo: BlockedRepository; decision: 'same' | 'different' } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (!q.data?.length && !q.error) return null;
+  const decide = async () => {
+    if (!target) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const left = await api.decideRepository(target.repo.name, target.repo.newId, target.decision);
+      q.setData(() => left);
+      setTarget(null);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const held = (d: BlockedRepository['data']) =>
+    [
+      d.runs && `${d.runs} run${d.runs === 1 ? '' : 's'}`,
+      d.releases && `${d.releases} release${d.releases === 1 ? '' : 's'}`,
+      d.files && `${d.files} file${d.files === 1 ? '' : 's'}`,
+      d.tokens && `${d.tokens} MCP token${d.tokens === 1 ? '' : 's'}`,
+      d.settings && 'settings',
+      d.deployKey && 'a deploy key',
+      d.deployApproval && 'an approved deploy definition',
+    ]
+      .filter(Boolean)
+      .join(', ') || 'old chats';
+  return (
+    <section className="card settings-card" aria-labelledby="ri-h">
+      <header className="sc-head"><h2 id="ri-h">Replaced repositories</h2></header>
+      <p>These names belong to another repository on GitHub than the one Agern has data for. Nobody can use them here until you decide.</p>
+      {q.error && <ErrorBox error={q.error} retry={q.reload} />}
+      <ul className="req-list">
+        {q.data?.map((r) => (
+          <li key={r.name} className="req">
+            <div className="req-top">
+              <code className="req-name">{r.name}</code>
+              <span className="muted small">seen {timeAgo(r.since)} · GitHub id {r.knownId ?? 'not recorded'} → {r.newId}</span>
+            </div>
+            <p className="req-reason">Agern holds {held(r.data)} for the old one.</p>
+            <div className="req-actions">
+              <button className="btn btn--sm btn--ghost" onClick={() => setTarget({ repo: r, decision: 'same' })}>It is the same project</button>
+              <button className="btn btn--sm btn--primary" onClick={() => setTarget({ repo: r, decision: 'different' })}>It is another project</button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <Dialog open={!!target} onClose={() => setTarget(null)} title={target?.decision === 'same' ? `Give ${target.repo.name} everything of the old repository?` : `Start ${target?.repo.name ?? ''} from nothing?`}>
+        {target?.decision === 'same' ? (
+          <p>Everyone who can read the new repository sees the old data, and its approved deploy targets, deploy key and MCP tokens work for it. Do this only when you replaced the repository yourselves.</p>
+        ) : (
+          <p>The old runs, releases, files and settings are put aside under another name. Its deploy key, approvals and MCP tokens stop working. This cannot be undone here.</p>
+        )}
+        {err && <p className="form-error" role="alert">{err}</p>}
+        <div className="dialog-actions">
+          <button className="btn btn--ghost" onClick={() => setTarget(null)} disabled={busy}>Cancel</button>
+          <button className="btn btn--danger" onClick={() => void decide()} disabled={busy}>{busy ? 'Working…' : target?.decision === 'same' ? 'Same project' : 'Another project'}</button>
+        </div>
+      </Dialog>
+    </section>
+  );
+}
+
+/** The audit log (docs/ARCHITECTURE.md §4 "Audit log"): who did what that matters, newest first. */
+function AuditCard() {
+  const [user, setUser] = useState('');
+  const [event, setEvent] = useState('');
+  const [filter, setFilter] = useState({ user: '', event: '' });
+  const [rows, setRows] = useState<AuditEntry[]>([]);
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<Error | null>(null);
+  const load = async (f: { user: string; event: string }, before?: number) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      const page = await api.auditLog({ ...f, before });
+      setRows((r) => (before === undefined ? page : [...r, ...page]));
+      setMore(page.length === 100);
+    } catch (e) {
+      setErr(e as Error);
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    void load(filter);
+  }, [filter]);
+  return (
+    <section className="card settings-card" aria-labelledby="al-h">
+      <header className="sc-head"><h2 id="al-h">Audit log</h2><span className="muted small">also in the server log</span></header>
+      <form className="req-actions" onSubmit={(e) => (e.preventDefault(), setFilter({ user: user.trim(), event: event.trim() }))} aria-label="Filter the audit log">
+        <input placeholder="user" aria-label="User" value={user} onChange={(e) => setUser(e.target.value)} />
+        <input placeholder="event, e.g. login_failed" aria-label="Event" value={event} onChange={(e) => setEvent(e.target.value)} />
+        <button className="btn btn--sm">Show</button>
+      </form>
+      {err && <ErrorBox error={err} retry={() => void load(filter)} />}
+      {!err && !busy && rows.length === 0 && <p className="muted">Nothing found.</p>}
+      {rows.length > 0 && (
+        <div className="table-wrap">
+          <table className="table" aria-label="Audit log">
+            <thead>
+              <tr><th scope="col">when</th><th scope="col">user</th><th scope="col">event</th><th scope="col">detail</th><th scope="col">from</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td data-label="when">{dateTime(r.at)}</td>
+                  <td data-label="user">{r.username ? <VisibleText text={r.username} /> : '–'}</td>
+                  <td data-label="event"><code>{r.event}</code></td>
+                  <td data-label="detail">{r.detail && <VisibleText text={r.detail} />}</td>
+                  <td data-label="from" title={r.sessionId ? `session ${r.sessionId}` : undefined}><code>{r.remote ?? '–'}</code></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {more && <button className="btn btn--sm btn--ghost" disabled={busy} onClick={() => void load(filter, rows[rows.length - 1].id)}>Older</button>}
     </section>
   );
 }

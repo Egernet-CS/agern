@@ -1,0 +1,24 @@
+# Keeps the pinned versions current. Pull requests only; CI and a person decide.
+#
+# Gradle: the pull request does not bring the new checksums. Add them on its branch and look at what is added:
+#   ./gradlew --write-verification-metadata sha256 build      (README.md, "Dependencies")
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups: { actions: { patterns: ["*"] } }
+  - package-ecosystem: npm
+    directory: /web
+    schedule: { interval: weekly }
+    groups: { npm: { patterns: ["*"], update-types: [minor, patch] } }
+  - package-ecosystem: gradle
+    directory: /
+    schedule: { interval: weekly }
+    groups: { gradle: { patterns: ["*"], update-types: [minor, patch] } }
+  - package-ecosystem: docker
+    directories: [/scripts/control-build, /packaging/agent-image, /docs/manual]
+    schedule: { interval: weekly }
+    ignore: # new major versions are a decision: JDK 17 and Node 24 are what the code is built and tested with
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

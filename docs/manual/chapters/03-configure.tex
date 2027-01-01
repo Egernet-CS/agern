@@ -18,8 +18,8 @@ it as the \emph{origin} of every request, and Agern refuses changes and live con
 from any other origin. This protects you from other web pages that try to act in your name.
 
 \begin{enumerate}
-  \item Decide on the address people will type, for example \url{http://agern.example.com:8080}
-    on your LAN, or \url{https://agern.example.com} behind a reverse proxy (next section).
+  \item Decide on the address people will type, for example \url{http://localhost:8080}
+    on the machine itself only, or \url{https://agern.example.com} behind a reverse proxy (next section).
   \item Set it, without a trailing slash, and restart:
 \begin{lstlisting}[style=conf]
 FACTORY_PUBLIC_URL=https://agern.example.com
@@ -31,21 +31,29 @@ FACTORY_PUBLIC_URL=https://agern.example.com
 
 \section{HTTPS behind a reverse proxy}\label{sec:https}
 
-Plain HTTP works on a trusted LAN: the second factor is a code from an app, which does not need
-HTTPS. For HTTPS, put a reverse proxy such as Caddy or nginx on the same machine in front of
-Agern.
+Agern refuses sign-ins over plain HTTP, except from a browser on the same machine. Put a reverse
+proxy on the same machine in front of Agern to serve HTTPS. The short way sets up Caddy, with a certificate authority
+of its own:
+
+\begin{lstlisting}
+sudo agern https setup agern.example.com
+sudo agern https ca >agern-ca.crt
+\end{lstlisting}
+
+The first command also sets \envvar{FACTORY_PUBLIC_URL} and checks the address. The second writes the root certificate, which
+people add to the trusted authorities of their computer or browser. Let the name lead to this machine in your DNS.
+To use a proxy of your own instead:
 
 \begin{enumerate}
   \item Make Agern listen only on the loopback address, so that it is reachable only through the
-    proxy, and set the HTTPS address as public URL. An \texttt{https://} URL also makes the session
-    cookie \texttt{Secure}:
+    proxy, and set the HTTPS address as public URL:
 \begin{lstlisting}[style=conf]
 FACTORY_HOST=127.0.0.1
 FACTORY_PUBLIC_URL=https://agern.example.com
 \end{lstlisting}
   \item Configure the proxy to forward everything to \texttt{127.0.0.1:8080}. It must pass
-    WebSockets (Agern streams agents live over \texttt{/api/ws/\ldots}) and should send the header
-    \texttt{X-Forwarded-For}. Caddy does both by default; for a LAN name, \texttt{tls internal}
+    WebSockets (Agern streams agents live over \texttt{/api/ws/\ldots}) and must send the headers
+    \texttt{X-Forwarded-Proto} and \texttt{X-Forwarded-For}. Caddy does all of it by default; for a LAN name, \texttt{tls internal}
     makes Caddy use its own certificate authority (\file{/etc/caddy/Caddyfile}):
 \begin{lstlisting}[style=conf]
 agern.example.com {
@@ -53,8 +61,9 @@ agern.example.com {
     reverse_proxy 127.0.0.1:8080
 }
 \end{lstlisting}
-    With nginx, add WebSocket upgrades and
-    \texttt{proxy\_set\_header X-Forwarded-For \$proxy\_add\_x\_forwarded\_for;}.
+    The installation guide has the same for nginx, and the ways to get a certificate browsers trust
+    without a public address: a DNS-01 certificate for a name of your own domain, or the root certificate
+    of your own authority on people's computers.
   \item Restart Agern and the proxy, then open \url{https://agern.example.com}.
 \end{enumerate}
 
@@ -68,13 +77,12 @@ requests made on the machine itself, which matters for automatic upgrades
 Agern is made for a trusted network. Do not expose it to the internet.
 
 \begin{enumerate}
-  \item Allow SSH and Agern's port only from your LAN (here \texttt{192.0.2.0/24}; use port 443
-    instead of 8080 behind an HTTPS proxy):
+  \item Allow SSH and the proxy's HTTPS port only from your LAN (here \texttt{192.0.2.0/24}):
 \begin{lstlisting}
 sudo apt install ufw
 sudo ufw default deny incoming
 sudo ufw allow from 192.0.2.0/24 to any port 22 proto tcp
-sudo ufw allow from 192.0.2.0/24 to any port 8080 proto tcp
+sudo ufw allow from 192.0.2.0/24 to any port 443 proto tcp
 sudo ufw enable
 \end{lstlisting}
 \end{enumerate}
@@ -89,7 +97,7 @@ are the settings worth knowing about; their defaults suit a small team:
   \toprule
   Variable (default) & What it decides\\
   \midrule
-  \envvar{FACTORY_HOST} (\texttt{0.0.0.0}), \envvar{FACTORY_PORT} (\texttt{8080}) & Where Agern listens.\\
+  \envvar{FACTORY_HOST} (\texttt{127.0.0.1}), \envvar{FACTORY_PORT} (\texttt{8080}) & Where Agern listens.\\
   \envvar{FACTORY_MAX_AGENTS_PER_USER} (\texttt{8}) & How many agents one person may run at once.\\
   \envvar{FACTORY_STAGE_TIMEOUT_MINUTES} (\texttt{60}) & The longest a single pipeline stage may take before the run fails.\\
   \envvar{FACTORY_CHAT_IDLE_MINUTES} (\texttt{30}) & After how long an idle chat's process is stopped; your next message resumes it.\\

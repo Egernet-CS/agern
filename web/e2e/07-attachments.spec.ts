@@ -125,7 +125,7 @@ test('compose with pasted, picked and dropped files; per-file errors; send; the 
   await page.reload();
   const again = log(page).locator('.t-user').filter({ hasText: 'what do you see' });
   await expect(again.locator('.t-att-img img')).toBeVisible();
-  expect(await again.locator('.t-att-img img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(32);
+  await expect.poll(() => again.locator('.t-att-img img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(32);
   const href = await again.locator('.t-att-file').getAttribute('href');
   const file = await page.request.get(`${BASE()}${href}`);
   expect(file.status()).toBe(200);

@@ -303,6 +303,13 @@ class ReleaseSyncTest {
     )
 
     @Test
+    fun `a merge that makes a workflow of neither branch is not pushed`() = failsWith(
+        "wf",
+        { git.workflowAnswer = { base, also -> if (base == "release/wf" && also == "main") listOf(dk.egernet.factory.git.WorkflowFile(".github/workflows/ci.yml", "changed", "100644", "1")) else emptyList() } },
+        "Could not bring `release/wf` up to date with `main`: the merge leaves workflow files that are neither those of `release/wf` nor those of `main`: `.github/workflows/ci.yml`.",
+    )
+
+    @Test
     fun `a release branch that moved meanwhile refuses the push`() = failsWith(
         "p", { git.rejectFastForward = "! [rejected] HEAD -> release/p (fetch first)" },
         "Pushing to `release/p` was refused because the branch changed meanwhile: ! [rejected] HEAD -> release/p (fetch first). Nothing was pushed; " +

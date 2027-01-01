@@ -120,6 +120,22 @@ test('an escalated run waits for a human; only the owner can approve, and that m
   const waiting = await (await bob.page.request.get(`${BASE()}/api/runs?status=needs_human`)).json();
   expect(waiting.map((r: { id: string }) => r.id)).toContain(runId);
 
+  // What approving merges, exactly.
+  await expect(page.getByRole('region', { name: 'What approving merges' })).toContainText(/Approving merges commit \S+ into main, and nothing newer\./);
+  // Hidden characters in what is merged are written out, with a warning.
+  const target = `**/api/runs/${runId}`;
+  await page.route(target, async (r) => {
+    const response = await r.fetch();
+    const run = await response.json();
+    await r.fulfill({ response, json: { ...run, mergeTarget: { ...run.mergeTarget, base: 'ma\u200bin', protectedPaths: ['.claude/a\nREADME.md', '.agern/\u202eb'], protectedCount: 60 } } });
+  });
+  await page.reload();
+  const info = page.getByRole('region', { name: 'What approving merges' });
+  await expect(info).toContainText('into maU+200Bin, and nothing newer');
+  await expect(info.getByRole('listitem')).toHaveText(['.claude/aU+000AREADME.md', '.agern/U+202Eb', '… and 58 more, not listed']);
+  await expect(info.locator('.notice', { hasText: 'Hidden characters' })).toHaveCount(2);
+  await page.unroute(target);
+  await page.reload();
   // The approver escalated: one click is not enough. The dialog shows its reason; "Don't merge" changes nothing.
   await page.getByRole('button', { name: '✓ Approve & merge' }).click();
   const confirm = page.getByRole('dialog', { name: 'Merge against the approver\'s advice?' });

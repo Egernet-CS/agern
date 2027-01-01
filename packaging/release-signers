@@ -1,0 +1,13 @@
+# Trusted release keys of Agern (ssh-keygen "allowed signers" format).
+#
+# This file is installed with Agern (root-owned). An installed Agern accepts a release only when its
+# MANIFEST is signed by one of the keys in its own copy, so a new key reaches a host with a release
+# that is signed by a key the host already trusts. To rotate: add the new key next to the old one,
+# publish at least one release signed with the old key, then sign with the new one, and remove the
+# old key in a later release.
+#
+# One line per key, exactly in this form (public keys only; ssh-ed25519, sk-ssh-ed25519@openssh.com or
+# sk-ecdsa-sha2-nistp256@openssh.com):
+#   agern-release namespaces="agern-release-manifest" sk-ssh-ed25519@openssh.com AAAA... comment
+agern-release namespaces="agern-release-manifest" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGW+/kT0Zlz2tHNYhJaPhPpKk6k2+UW4bfismj0hz0q+ agern release key 1
+agern-release namespaces="agern-release-manifest" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB4kckqZFxySD4t+16pyX187wkUivuX/xud2k2gayyy2 agern release key 2

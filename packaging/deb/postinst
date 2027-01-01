@@ -8,8 +8,11 @@
 # unconfigured install does not leave a failing service behind.
 #
 # The 'agern' user is NOT added to the 'shadow' group: 'os' (PAM) login on Linux needs that to
-# check other users' passwords, but then every agent can read the password hashes too. That is
-# the administrator's decision (see docs/INSTALL-LINUX.md).
+# check other users' passwords, but then the server can read the password hashes. That is the
+# administrator's decision (see docs/INSTALL-LINUX.md).
+#
+# Agents run as a second user, 'agern-runner', in containers (docs/ARCHITECTURE.md §9 "Isolation"):
+# runner-setup creates it, and the image they run in is built in the background.
 set -e
 
 USER_NAME=agern
@@ -46,7 +49,8 @@ create_user() {
 }
 
 create_dirs() {
-    install -d -m 0755 -o root -g root /etc/agern
+    # Not for others, and so not for agern-runner.
+    install -d -m 0750 -o root -g "$USER_NAME" /etc/agern
     install -d -m 0755 -o root -g root "$CACHE_DIR"
     if [ ! -d "$DATA_DIR" ]; then
         install -d -m 0750 -o "$USER_NAME" -g "$USER_NAME" "$DATA_DIR"
@@ -81,8 +85,8 @@ create_env_file() {
 # AGERN_JAVA=/usr/lib/jvm/java-21-openjdk-amd64/bin/java
 # Extra JVM options.
 # AGERN_JAVA_OPTS=-Xmx2g
-# Automatic upgrades (off until 'agern auto-upgrade on'): 'stable' = the latest release,
-# 'main' = a build of every commit on main (rolling pre-release).
+# Automatic upgrades (off until 'agern auto-upgrade on'): 'stable' = the latest signed release, the
+# only channel that is installed from (builds of main are unsigned and for testing).
 AGERN_UPGRADE_CHANNEL=stable
 # Postpone an automatic upgrade while runs or agents are active, for at most this many hours.
 AGERN_UPGRADE_MAX_WAIT_HOURS=24
@@ -94,11 +98,29 @@ EOT
     say "created $ENV_FILE with a new FACTORY_MASTER_KEY (back it up: without it stored credentials are unreadable)"
 }
 
+# Up to 0.2 sandboxes ran in a Podman of the agern user's own. The server has none any more: its units are gone from the
+# package, and the user loses its subordinate ids. What is left on disk is the administrator's to delete.
+retire_old_sandboxes() {
+    if systemd_running; then systemctl stop agern-sandbox-prune.timer agern-sandbox.socket agern-sandbox.service >/dev/null 2>&1 || true; fi
+    rm -f /etc/systemd/system/sockets.target.wants/agern-sandbox.socket /etc/systemd/system/timers.target.wants/agern-sandbox-prune.timer
+    for kind in uid gid; do
+        sed -n "s/^$USER_NAME:\\([0-9]*\\):\\([0-9]*\\)\$/\\1 \\2/p" "/etc/sub$kind" 2>/dev/null | while read -r start count; do
+            usermod "--del-sub${kind}s" "$start-$((start + count - 1))" "$USER_NAME" || true
+        done
+    done
+    if [ -d "$DATA_DIR/workspaces" ] || [ -d "$DATA_DIR/containers" ]; then
+        say "note: work trees now belong to agern-runner and are cloned again. $DATA_DIR/workspaces and"
+        say "      $DATA_DIR/containers are no longer used; see docs/INSTALL-LINUX.md before you delete them"
+    fi
+}
+
 case "$1" in
     configure)
         create_user
         create_dirs
         create_env_file
+        /usr/lib/agern/runner-setup
+        [ -e /etc/agern/runner.env ] || install -m 0640 -o root -g root "$SHARE_DIR/runner/runner.env" /etc/agern/runner.env
         # Readable by the service user (systemd reads it as root anyway), writable only by root.
         chown root:"$USER_NAME" "$ENV_FILE"
         chmod 0640 "$ENV_FILE"
@@ -109,14 +131,33 @@ case "$1" in
                 # First install (or reinstall after removal): start at boot from now on.
                 systemctl enable agern.service >/dev/null 2>&1 || say "warning: could not enable agern.service"
             fi
-            # Sandboxes on (agern sandbox enable): keep their socket and clean-up timer enabled, also
-            # after a remove and reinstall. An upgrade never turns them off and leaves the running
-            # sandbox service alone (restarting it would stop the sandboxes of runs in progress).
+            retire_old_sandboxes
+            # Agents cannot start without the runner, so its socket is always on. An upgrade restarts a running runner
+            # together with the server, whose agents end with it.
+            systemctl enable agern-runner.socket >/dev/null 2>&1 || say "warning: could not enable agern-runner.socket"
             if grep -Eq "^[[:space:]]*FACTORY_SANDBOX=[\"']?podman" "$ENV_FILE" 2>/dev/null; then
-                systemctl enable agern-sandbox.socket agern-sandbox-prune.timer >/dev/null 2>&1 ||
-                    say "warning: could not enable agern-sandbox.socket ('agern sandbox enable')"
-                if systemd_running; then
-                    invoke start agern-sandbox.socket agern-sandbox-prune.timer >/dev/null 2>&1 || true
+                systemctl enable agern-runner-prune.timer >/dev/null 2>&1 || true
+            fi
+            # The weekly rebuild of the agent image came with 0.2.0; an administrator who turned it off keeps it off.
+            if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.2.0~; then
+                systemctl enable agern-agent-image-refresh.timer >/dev/null 2>&1 || say "warning: could not enable agern-agent-image-refresh.timer"
+            fi
+            if systemd_running; then
+                if systemctl is-enabled --quiet agern-agent-image-refresh.timer 2>/dev/null; then
+                    invoke start agern-agent-image-refresh.timer >/dev/null 2>&1 || true
+                fi
+                invoke start agern-runner.socket >/dev/null 2>&1 || say "warning: agern-runner.socket did not start"
+                if systemctl is-active --quiet agern-runner.service; then
+                    # The old server first: it must not see its agents fail and start others.
+                    [ -z "$2" ] || invoke stop agern.service >/dev/null 2>&1 || true
+                    invoke restart agern-runner.service || say "warning: agern-runner.service did not restart (journalctl -u agern-runner)"
+                fi
+                # restart: a build that was running ended with the runner above. Not through deb-systemd-invoke, which skips
+                # units without [Install]; policy-rc.d is asked here instead.
+                if [ ! -x /usr/sbin/policy-rc.d ] || /usr/sbin/policy-rc.d agern-agent-image restart >/dev/null 2>&1; then
+                    # An installation starts the count of attempts anew.
+                    systemctl reset-failed agern-agent-image.service >/dev/null 2>&1 || true
+                    systemctl restart --no-block agern-agent-image.service || say "warning: the agent image is not being built (sudo agern agent-image build)"
                 fi
             fi
             # Automatic upgrades on: the server may ask for an upgrade between the issues of a release
@@ -133,6 +174,19 @@ case "$1" in
             fi
         fi
 
+        if [ -n "$2" ] && grep -Eq "^[[:space:]]*FACTORY_PUBLIC_URL=[\"']?http://" "$ENV_FILE" &&
+            ! grep -Eq "^[[:space:]]*FACTORY_PUBLIC_URL=[\"']?http://(localhost|127\.0\.0\.1)([:/\"']|\$)" "$ENV_FILE"; then
+            say "warning: FACTORY_PUBLIC_URL is plain HTTP: nobody can sign in from another machine any more."
+            say "         Set up HTTPS: sudo agern https setup <hostname>"
+        fi
+
+        # The same limit as SANDBOX_PODMAN_MIN in packaging/agern.
+        podman_version=$(podman --version 2>/dev/null | awk '{print $NF; exit}' || true)
+        if [ -n "$podman_version" ] && dpkg --compare-versions "$podman_version" lt 4.9; then
+            say "warning: agents cannot run on this system: Podman is $podman_version and they need 4.9 or newer."
+            say "         The server works, but no run or chat does. Use Debian 13 or Ubuntu 24.04."
+        fi
+
         if has_value FACTORY_DB_URL && has_value FACTORY_GITHUB_ORG; then
             if systemd_running; then
                 if [ -z "$2" ]; then
@@ -147,10 +201,12 @@ case "$1" in
 Agern is installed but not configured yet, so it was not started. Next steps:
 
   1. PostgreSQL (native):   sudo apt install postgresql && sudo agern setup-db
-  2. Edit $ENV_FILE: FACTORY_GITHUB_ORG, FACTORY_PUBLIC_URL (the URL people
-     type in their browser), FACTORY_ADMINS, FACTORY_AUTH.
-  3. Install 'claude' and 'gh' for the agern user (see 'sudo agern doctor').
-  4. sudo agern doctor && sudo agern start
+  2. Edit $ENV_FILE: FACTORY_GITHUB_ORG, FACTORY_ADMINS, FACTORY_AUTH.
+  3. HTTPS, without which people can sign in on this machine only: a reverse proxy of your own
+     and FACTORY_PUBLIC_URL=https://..., or: sudo agern https setup <hostname>
+  4. The image agents run in is being built in the background (about 1 GB):
+     journalctl -fu agern-agent-image; by hand: sudo agern agent-image build
+  5. sudo agern doctor && sudo agern start
 
 Guide: https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
 

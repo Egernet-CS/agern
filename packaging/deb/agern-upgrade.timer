@@ -1,5 +1,5 @@
 # Checks for a new Agern release every 15 minutes. Disabled by default; enable with
-# `sudo agern auto-upgrade on [--channel stable|main]`.
+# `sudo agern auto-upgrade on`.
 [Unit]
 Description=Check for Agern upgrades every 15 minutes
 

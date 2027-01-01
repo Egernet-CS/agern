@@ -15,10 +15,13 @@ import { blockerQuote, openLine } from '../components/verdict/model';
 import { Prompt } from '../components/chat/Prompt';
 import { PipelineDiagram } from '../components/pipeline/PipelineDiagram';
 import { RunScreenshots, StageScreenshots } from '../components/screenshots/Screenshots';
+import { MergeTargetInfo } from '../components/ui/MergeTargetInfo';
+import { WorkflowReviewPanel } from '../components/ui/WorkflowReviewPanel';
 import { Breadcrumbs } from '../components/ui/Breadcrumbs';
 import { RetryDialog } from '../components/ui/RetryDialog';
 import { MERGE_POLICY_LABEL } from '../components/ui/mergePolicy';
 import { GIVE_UP_RUN_TEXT, GiveUpDialog, NetworkWaitBanner } from '../components/ui/NetworkWait';
+import { ApiImage, ApiImageLink } from '../components/ui/ApiFile';
 import { CheckList, CheckName, Dialog, Empty, ErrorBox, KindBadge, Loading, RunStatusPill, TokenHelpLink, Verdict } from '../components/ui/ui';
 import { tokenHelpAnchor } from '../lib/githubTokenHelp';
 import { checkStateWords } from '../lib/releaseGate';
@@ -182,10 +185,12 @@ export function RunPage() {
     }
   };
   const currentUpdate = updateOf(run.round, run);
+  // Workflow files that wait for the owner before the push come first: nothing else about the change can be decided meanwhile.
+  const workflows = run.status === 'needs_human' ? run.workflowReview ?? null : null;
 
   // "Update from base branch": the owner brings the branch up to date on demand (also a `ready` run under policy github).
   const canUpdateFromBase =
-    isOwner && !review && !!run.updateOnDemand && !run.updateAvailable && (run.status === 'needs_human' || (run.status === 'ready' && onGitHub));
+    isOwner && !review && !workflows && !!run.updateOnDemand && !run.updateAvailable && (run.status === 'needs_human' || (run.status === 'ready' && onGitHub));
   const updateFromBase = async () => {
     setBusy('update-base');
     setErr(null);
@@ -216,7 +221,7 @@ export function RunPage() {
   // Never over GitHub's rules: checks the repository's rules require must pass (the server refuses too).
   const byRules = !!checks?.byRules;
   const canMergeAnyway =
-    isOwner && run.prNumber !== null && checksBlock && !byRules && (run.status === 'waiting_for_checks' || run.status === 'needs_human');
+    isOwner && !workflows && run.prNumber !== null && checksBlock && !byRules && (run.status === 'waiting_for_checks' || run.status === 'needs_human');
   const rulesBase = checks?.base ?? run.baseBranch ?? 'the default branch';
   const rulesNote = checksBlock && byRules && (run.status === 'waiting_for_checks' || run.status === 'needs_human') && (
     <span className="muted small">
@@ -224,6 +229,9 @@ export function RunPage() {
       {run.status === 'waiting_for_checks' ? 'it merges by itself when they pass.' : 'fix them, then approve again.'}
     </span>
   );
+
+  // What approving merges (docs/ARCHITECTURE.md §6 "What an approval covers"): sent with the approval, so nothing newer is merged.
+  const target = run.status === 'needs_human' && !onGitHub && !workflows ? run.mergeTarget ?? null : null;
 
   const act = async (kind: 'approve' | 'cancel' | 'retry-now' | 'give-up' | 'merge-anyway', closeIssue?: boolean) => {
     setBusy(kind);
@@ -233,11 +241,13 @@ export function RunPage() {
         kind === 'merge-anyway'
           ? await api.mergeAnywayRun(run.id, checks?.sha ?? '')
           : kind === 'approve'
-            ? await api.approveRun(run.id, closeIssue)
+            ? await api.approveRun(run.id, closeIssue, target ? { headSha: target.headSha, base: target.base } : undefined)
             : await { cancel: api.cancelRun, 'retry-now': api.retryRunNow, 'give-up': api.giveUpRun }[kind](run.id);
       runQ.setData(() => r);
     } catch (e) {
       setErr((e as Error).message);
+      // The pull request or the run moved: show what it is now.
+      if (e instanceof ApiError && e.status === 409) runQ.reload();
     } finally {
       setBusy(null);
       setConfirmCancel(false);
@@ -278,7 +288,7 @@ export function RunPage() {
     setDraft({ text: blockerQuote(n, b), key: Date.now() });
   };
   const issueClosed = (closeIssue?: boolean) => (closeIssue ?? !partial) && singleRun;
-  const noPushedFile = run.failureKind !== 'project_file_committed';
+  const canApprove = run.failureKind !== 'project_file_committed' && !workflows;
   const describedBy = [approveHint ? 'approve-hint' : null, blockers.length > 0 && escalation !== null ? 'blockers-open' : null].filter(Boolean).join(' ');
   const approveButtonProps = {
     disabled: busy !== null || approveHint !== null,
@@ -358,7 +368,7 @@ export function RunPage() {
         <div className="rh-actions">
           {run.status === 'needs_human' && isOwner && (
             <>
-              {run.updateAvailable && !review && (
+              {run.updateAvailable && !review && !workflows && (
                 <>
                   <button
                     className="btn btn--primary"
@@ -370,18 +380,18 @@ export function RunPage() {
                   </button>
                 </>
               )}
-              {/* Nothing was pushed when a project file was committed: there is no pull request to approve. */}
-              {!onGitHub && noPushedFile && (
+              {/* Nothing was pushed when a project file was committed or workflow files wait: there is nothing to approve. */}
+              {!onGitHub && canApprove && (
                 <button className="btn btn--approve" onClick={() => approve()} {...approveButtonProps}>
                   {busy === 'approve' && approveChoice === undefined ? 'Approving…' : '✓ Approve & merge'}
                 </button>
               )}
-              {!onGitHub && noPushedFile && escalation !== null && structured && blockers.length > 0 && (
+              {!onGitHub && canApprove && escalation !== null && structured && blockers.length > 0 && (
                 <span id="blockers-open" className={`rh-blockers small ${openBlockerList.length > 0 ? 'rh-blockers--open' : ''}`}>
                   {openBlockerList.length === 0 ? 'All blockers resolved' : openLine(structured)}
                 </span>
               )}
-              {!onGitHub && noPushedFile && singleRun && (
+              {!onGitHub && canApprove && singleRun && (
                 <button className="btn btn--ghost" onClick={() => approve(partial)} {...approveButtonProps}>
                   {busy === 'approve' && approveChoice !== undefined ? 'Approving…' : partial ? 'Merge & close issue' : 'Merge & keep issue open'}
                 </button>
@@ -403,11 +413,11 @@ export function RunPage() {
               {approveHint && !onGitHub && <span id="approve-hint" className="muted small">{approveHint}</span>}
             </>
           )}
-          {run.status === 'needs_human' && !isOwner && !onGitHub && <span className="muted small">Waiting for {run.owner.username} to approve.</span>}
+          {run.status === 'needs_human' && !isOwner && !onGitHub && !workflows && <span className="muted small">Waiting for {run.owner.username} to approve.</span>}
           {run.status === 'ready' && updateFromBaseButton}
           {run.status === 'waiting_for_checks' &&
             (byRules ? rulesNote : isOwner ? mergeAnywayButton : <span className="muted small">Waiting for checks; it merges by itself.</span>)}
-          {(run.status === 'failed' || run.status === 'cancelled' || (run.status === 'needs_human' && run.failureKind === 'project_file_committed')) &&
+          {(run.status === 'failed' || run.status === 'cancelled' || (run.status === 'needs_human' && (run.failureKind === 'project_file_committed' || run.failureKind === 'workflows_unapproved'))) &&
             isOwner && !isSyncRun(run) && !review && (
             <button className="btn btn--primary" onClick={() => setRetrying(true)} disabled={busy !== null}>Retry…</button>
           )}
@@ -415,7 +425,8 @@ export function RunPage() {
             <button className="btn btn--ghost btn--danger" onClick={() => setConfirmCancel(true)} disabled={busy !== null}>Cancel run</button>
           )}
         </div>
-        {run.status === 'needs_human' && isOwner && run.updateAvailable && !review && (
+        {target && <MergeTargetInfo target={target} />}
+        {run.status === 'needs_human' && isOwner && run.updateAvailable && !review && !workflows && (
           <p className="rh-update-hint muted small">
             <span id="update-hint">
               Recommended: merges {run.baseBranch ? <code>{run.baseBranch}</code> : 'the default branch'} into the branch, the builder resolves the
@@ -458,6 +469,17 @@ export function RunPage() {
         <p className="small token-help-link">
           <TokenHelpLink anchor={tokenAnchor}>Token permissions for this</TokenHelpLink>
         </p>
+      )}
+      {workflows && (
+        <WorkflowReviewPanel
+          key={workflows.key}
+          run={run}
+          review={workflows}
+          isOwner={isOwner}
+          blocked={updateBlocked}
+          onRun={(r) => runQ.setData(() => r)}
+          onStale={runQ.reload}
+        />
       )}
       {structured && (
         <EscalationPanel
@@ -1246,7 +1268,7 @@ function StageImages({ images }: { images: GeneratedImage[] }) {
           <li key={s.id}>
             <figure className="shot">
               <button type="button" className="shot-thumb" onClick={() => setOpenId(s.id)} aria-label={`Open image: ${s.purpose}`}>
-                <img src={api.imageUrl(s.id)} alt={s.purpose} loading="lazy" width={s.width} height={s.height} />
+                <ApiImage src={api.imageUrl(s.id)} alt={s.purpose} loading="lazy" width={s.width} height={s.height} />
               </button>
               <figcaption>{s.purpose}</figcaption>
               <details className="shot-prompt">
@@ -1260,11 +1282,11 @@ function StageImages({ images }: { images: GeneratedImage[] }) {
       <Dialog open={open !== null} onClose={() => setOpenId(null)} title="Generated image" wide>
         {open && (
           <div className="att-lightbox shot-lightbox">
-            <img src={api.imageUrl(open.id)} alt={open.purpose} />
+            <ApiImage src={api.imageUrl(open.id)} alt={open.purpose} />
             <p className="shot-caption">{open.purpose}</p>
             <p className="muted small">
               {open.mediaType} · {bytes(open.size)} · {open.width}×{open.height} · {open.model} ·{' '}
-              <a href={api.imageUrl(open.id)} target="_blank" rel="noopener noreferrer">Open full size ↗</a>
+              <ApiImageLink href={api.imageUrl(open.id)}>Open full size ↗</ApiImageLink>
             </p>
           </div>
         )}

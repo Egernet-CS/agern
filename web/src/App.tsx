@@ -1,15 +1,19 @@
-import { useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { api, isMock, isSessionActive } from './api';
 import { GitHubBanner } from './components/ui/GitHubBanner';
+import { StepUpDialog } from './components/ui/StepUpDialog';
 import { UsageIndicator } from './components/ui/UsageIndicator';
 import { Logo, Wordmark } from './components/ui/ui';
 import { useAsync } from './lib/async';
+import { confirmationsBanner } from './lib/confirmations';
 import { AuthProvider, useAuth } from './lib/auth';
 import { menuLabel } from './lib/githubStatus';
 import { FeedProvider, useFeed, useLiveSessions } from './lib/realtime';
+import { isUnknown, watchUnknown } from './lib/stepUp';
 import { AdminPage } from './pages/Admin';
 import { AgentsPage } from './pages/Agents';
+import { ConfirmationsPage } from './pages/Confirmations';
 import { GitHubStatusPage } from './pages/GitHubStatus';
 import { GitHubTokenHelpPage } from './pages/GitHubTokenHelp';
 import { LoginPage } from './pages/Login';
@@ -27,30 +31,40 @@ export function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route element={<Gate />}>
-            <Route element={<Shell />}>
-              <Route index element={<ProjectsPage />} />
-              <Route path="/p/:repo" element={<ProjectPage />} />
-              <Route path="/p/:repo/runs/:runId" element={<RunPage />} />
-              <Route path="/p/:repo/releases/:releaseId" element={<ReleasePage />} />
-              <Route path="/p/:repo/sandbox" element={<SandboxPage />} />
-              <Route path="/p/:repo/deploy" element={<DeployPage />} />
-              <Route path="/p/:repo/sandbox-vm" element={<SandboxVmPage />} />
-              <Route path="/p/:repo/files" element={<FilesPage />} />
-              <Route path="/agents" element={<AgentsPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="/github-status" element={<GitHubStatusPage />} />
-              <Route path="/help/github-token" element={<GitHubTokenHelpPage />} />
-              <Route path="*" element={<NotFound />} />
+        <Pages>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route element={<Gate />}>
+              <Route element={<Shell />}>
+                <Route index element={<ProjectsPage />} />
+                <Route path="/p/:repo" element={<ProjectPage />} />
+                <Route path="/p/:repo/runs/:runId" element={<RunPage />} />
+                <Route path="/p/:repo/releases/:releaseId" element={<ReleasePage />} />
+                <Route path="/p/:repo/sandbox" element={<SandboxPage />} />
+                <Route path="/p/:repo/deploy" element={<DeployPage />} />
+                <Route path="/p/:repo/sandbox-vm" element={<SandboxVmPage />} />
+                <Route path="/p/:repo/files" element={<FilesPage />} />
+                <Route path="/agents" element={<AgentsPage />} />
+                <Route path="/confirmations" element={<ConfirmationsPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/admin" element={<AdminPage />} />
+                <Route path="/github-status" element={<GitHubStatusPage />} />
+                <Route path="/help/github-token" element={<GitHubTokenHelpPage />} />
+                <Route path="*" element={<NotFound />} />
+              </Route>
             </Route>
-          </Route>
-        </Routes>
+          </Routes>
+        </Pages>
+        <StepUpDialog />
       </AuthProvider>
     </BrowserRouter>
   );
+}
+
+/** Everything but the dialog that asks for a code, which makes it inert (components/ui/StepUpDialog.tsx). */
+function Pages({ children }: { children: ReactNode }) {
+  const unknown = useSyncExternalStore(watchUnknown, isUnknown);
+  return <div id="pages" className={unknown ? 'pages--unknown' : undefined}>{children}</div>;
 }
 
 function Gate() {
@@ -138,6 +152,9 @@ function Shell() {
   const version = typeof health.data?.version === 'string' ? health.data.version.trim() : '';
   // One brief poll feeds the user menu and the banner; a failed load keeps the previous answer.
   const github = useAsync(() => api.githubStatus({ brief: true }), [], { pollMs: 60_000 });
+  // What agents asked for and only this person can do (docs/ARCHITECTURE.md §7 "Confirmations").
+  const requests = useAsync(() => api.confirmations(), [loc.pathname], { pollMs: 10_000 });
+  const requestsLine = loc.pathname === '/confirmations' ? null : confirmationsBanner(requests.data);
   const githubState = github.data?.verdict.state;
   if (!me) return null;
   return (
@@ -167,6 +184,7 @@ function Shell() {
                   <span className="muted">{me.githubLogin ? `@${me.githubLogin}` : 'no GitHub token'}</span>
                 </div>
                 <NavLink role="menuitem" to="/settings">Credentials & security</NavLink>
+                <NavLink role="menuitem" to="/confirmations">Confirmations</NavLink>
                 <NavLink role="menuitem" to="/github-status">{menuLabel(githubState)}</NavLink>
                 <button role="menuitem" type="button" onClick={() => void logout()}>Sign out</button>
                 {version && (
@@ -180,6 +198,14 @@ function Shell() {
         </div>
       </header>
       <GitHubBanner state={githubState} pathname={loc.pathname} />
+      {requestsLine && (
+        <div className="gh-banner" role="status">
+          <span className="gh-banner-glyph" aria-hidden>?</span>
+          <span className="gh-banner-text">
+            {requestsLine}. <Link to="/confirmations">Look and decide</Link>
+          </span>
+        </div>
+      )}
       <main id="main" className="main">
         <Outlet />
       </main>

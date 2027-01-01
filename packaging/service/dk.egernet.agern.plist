@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Agern — the software factory. Installed by install.sh as
      /Library/LaunchDaemons/@LABEL@.plist; @NAME@ placeholders are filled in at install time.
-     `agern run` reads the FACTORY_* configuration from @ENV_FILE@ (owned by @USER@, mode 0600). -->
+     `agern run` reads the FACTORY_* configuration from @ENV_FILE@ (readable by @USER@). -->
 <plist version="1.0">
 <dict>
     <key>Label</key>

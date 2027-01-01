@@ -47,6 +47,7 @@ import dk.egernet.factory.github.Access
 import dk.egernet.factory.github.GhIssue
 import dk.egernet.factory.github.GhPull
 import dk.egernet.factory.github.GhPullInfo
+import dk.egernet.factory.github.OutsideText
 import dk.egernet.factory.github.ChecksSummary
 import dk.egernet.factory.github.MergeRefusal
 import dk.egernet.factory.github.GitHubClient
@@ -55,6 +56,7 @@ import dk.egernet.factory.sandbox.DefinitionSource
 import dk.egernet.factory.ReleaseChecksState
 import dk.egernet.factory.RunCheckItemDto
 import dk.egernet.factory.RunChecksDto
+import dk.egernet.factory.RunMergeTargetDto
 import dk.egernet.factory.db.iso
 import dk.egernet.factory.issueKindFromLabels
 import dk.egernet.factory.notFound
@@ -437,7 +439,7 @@ class Orchestrator(
 
     /** Starts a run as [owner]. The owner's credentials are the only ones the run will ever use. */
     suspend fun start(owner: UserRecord, repo: String, issueNumber: Int, startedBySession: UUID?): RunRecord =
-        create(owner, repo, issueNumber, startedBySession, releaseId = null, baseBranch = null)
+        create(owner, canonical(owner, repo), issueNumber, startedBySession, releaseId = null, baseBranch = null)
 
     /**
      * Starts a release run as the release's [owner]: it branches from and merges into [baseBranch] (`release/<name>`,
@@ -486,7 +488,9 @@ class Orchestrator(
      * branch, or already has an active run.
      */
     suspend fun startReview(owner: UserRecord, repo: String, prNumber: Int, startedBySession: UUID?): RunRecord =
-        createReview(owner, repo, prNumber, startedBySession, releaseId = null, releaseBranch = null)
+        createReview(owner, canonical(owner, repo), prNumber, startedBySession, releaseId = null, releaseBranch = null)
+
+    private suspend fun canonical(owner: UserRecord, repo: String): String = withContext(Dispatchers.IO) { access.canonicalRepo(owner, repo) }
 
     /**
      * Starts the release-linked review run of pull item #[prNumber] of release [releaseId] as its [owner]
@@ -801,13 +805,13 @@ class Orchestrator(
         if (run.releaseId != null) {
             throw conflict("This run builds an issue of a release; retry the issue on the release's page", "release_run")
         }
-        if (run.status == RunStatus.NEEDS_HUMAN && run.failureKind == FailureKind.PROJECT_FILE_COMMITTED) {
-            // Nothing was pushed (docs/ARCHITECTURE.md §6 "Project file guard"): the run ends as failed, keeping its local
+        if (run.status == RunStatus.NEEDS_HUMAN && (run.failureKind == FailureKind.PROJECT_FILE_COMMITTED || run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED)) {
+            // Nothing was pushed (docs/ARCHITECTURE.md §6 "Project file guard", "Workflow files"): the run ends as failed, keeping its local
             // branch, and a new run continues from its commits (or starts over), as for a failed run.
             val opts = withContext(Dispatchers.IO) { retryOptions(run) }
             val mode = resolveRetryMode(requested, opts)
             if (mode != RetryMode.CONTINUE && mode != RetryMode.START_OVER) {
-                throw conflict("A run stopped for a committed project file can only be continued or started over", "retry_mode_unavailable")
+                throw conflict("A run whose push was stopped can only be continued or started over", "retry_mode_unavailable")
             }
             if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
             val ended = endRun(run.id, merged = false, proceed = { it.status == RunStatus.NEEDS_HUMAN }) {
@@ -856,8 +860,10 @@ class Orchestrator(
         if (run.status == RunStatus.NEEDS_HUMAN && run.failedStep == FailedStep.MERGE) {
             if (run.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(run)
             if (run.prNumber == null) throw conflict("Run has no pull request to merge", "retry_mode_unavailable")
-            // The same gate as an approval: changes from the conversation must have been reviewed.
-            startMerging(run.id)
+            refuseIfEndedOutside(run)
+            // The same gate as an approval without a named commit: changes from the conversation must have been reviewed,
+            // and only what Agern's reviewers looked at is merged.
+            startMerging(run.id) { approvalTarget(it, null, null) }
             publish(run.id)
             // The approver approved before the merge failed: merging again is its decision; otherwise it is the owner's.
             // Under any other policy than automatic the approver never decides: the owner retrying it does.
@@ -887,22 +893,18 @@ class Orchestrator(
      * it (docs/ARCHITECTURE.md §6 "Checks before a merge"). The first evaluation happens before this answers: the run is
      * then merged, needs a human again, or is `waiting_for_checks` with a job that merges it when they pass. Never for a
      * run of policy `github` (409 `merge_on_github`, whatever its status; docs/ARCHITECTURE.md §6 "Merge policy").
+     * The approval covers commit [headSha] into [base], which must be the target the run page shows; without them, the
+     * commit Agern's reviewers looked at (docs/ARCHITECTURE.md §6 "What an approval covers").
      */
-    suspend fun approve(user: UserRecord, runId: UUID, closeIssue: Boolean? = null): RunRecord {
-        val found = runs.get(runId) ?: throw notFound("Run not found")
-        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can approve it")
-        if (found.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(found)
-        // Merged or closed on GitHub meanwhile: never a second merge (docs/ARCHITECTURE.md §6 "Pull requests merged or closed on GitHub").
-        val run = refuseIfEndedOutside(found)
-        if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human")
-        if (run.prNumber == null) throw conflict("Run has no pull request to merge")
+    suspend fun approve(user: UserRecord, runId: UUID, closeIssue: Boolean? = null, headSha: String? = null, base: String? = null): RunRecord {
+        val run = approvable(user, runId)
         // The owner's choice for the issue is the run's partial flag (docs/ARCHITECTURE.md §6 "Partial delivery").
         if (closeIssue != null) {
-            if (!closeIssue && (run.releaseId != null || run.isSync || run.isReview)) throw partialNotSupported()
+            requirePartialPossible(run, closeIssue)
             // A review run closes no issue: `closeIssue: true` changes nothing.
             if (!run.isReview) applyPartial(user, run, partial = !closeIssue)
         }
-        startMerging(runId)
+        startMerging(runId) { approvalTarget(it, headSha, base) }
         publish(runId)
         runs.setMergeApprovedBy(runId, user.username)
         val step = withContext(Dispatchers.IO) { mergeStep(runId) }
@@ -923,6 +925,107 @@ class Orchestrator(
         return runs.get(runId)!!
     }
 
+    /** The run [user] may approve now, read again from GitHub; refusals as [approve]. */
+    private suspend fun approvable(user: UserRecord, runId: UUID): RunRecord {
+        val found = runs.get(runId) ?: throw notFound("Run not found")
+        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can approve it")
+        if (found.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(found)
+        // Merged or closed on GitHub meanwhile: never a second merge (docs/ARCHITECTURE.md §6 "Pull requests merged or closed on GitHub").
+        val run = refuseIfEndedOutside(found)
+        if (run.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${run.status}, not needs_human")
+        if (run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) throw conflict("The run's latest commits wait for you to allow their workflow files on the run page", "workflow_review_pending")
+        if (run.prNumber == null) throw conflict("Run has no pull request to merge")
+        return run
+    }
+
+    /**
+     * The owner allows ([allow]) or rejects the workflow files a push was stopped for (docs/ARCHITECTURE.md §6 "Workflow files"):
+     * exactly the set [key] the run page showed. Allowed, the run goes on with what was stopped; rejected, it ends as failed and
+     * can be continued. Web only: no MCP tool or chat command reaches this.
+     */
+    suspend fun decideWorkflows(user: UserRecord, runId: UUID, key: String, allow: Boolean): RunRecord {
+        val found = runs.get(runId) ?: throw notFound("Run not found")
+        if (found.ownerId != user.id) throw forbidden("Only the owner of this run can decide about its workflow files")
+        val run = refuseIfEndedOutside(found)
+        val w = talkLocks.computeIfAbsent(runId) { Mutex() }.withLock {
+            val r = runs.get(runId) ?: throw notFound("Run not found")
+            requireWaiting(r)
+            if (r.reviewState == ReviewState.RUNNING) throw reviewInProgress()
+            r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
+            val w = runs.workflowReviews.get(runId)?.takeIf { it.key == key && it.approvedBy == null }
+                ?: throw conflict("The workflow files changed since you looked, or were decided already. Look at the run again.", "workflow_review_changed")
+            if (allow) {
+                if (user.claudeCredEnc == null) throw unprocessable("Register a Claude credential in Settings first", "claude_credential_required")
+                if (w.diff == null) throw conflict("The difference is too large to be shown, so it cannot be allowed here", "workflow_diff_too_large")
+                if (!runs.workflowReviews.approve(runId, key, user.username)) throw conflict("The workflow files were decided already", "workflow_review_changed")
+            }
+            w
+        }
+        if (!allow) return rejectWorkflows(user, run, w)
+        log.info("Run {}: {} allowed the workflow files {}", runId, user.username, key.take(12))
+        try {
+            return when {
+                run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED -> resumePush(runId) ?: throw conflict("Run is ${runs.get(runId)?.status}", "run_not_waiting")
+                run.updateAvailable -> update(user, runId)
+                run.reviewState == ReviewState.REQUIRED -> review(user, runId)
+                run.updateOnDemand -> updateFromBase(user, runId)
+                else -> { publish(runId); runs.get(runId)!! }
+            }
+        } catch (e: ApiException) {
+            // Nothing was started: the person is asked again.
+            runs.workflowReviews.reopen(runId, key)
+            throw e
+        }
+    }
+
+    private suspend fun rejectWorkflows(user: UserRecord, run: RunRecord, w: dk.egernet.factory.db.WorkflowReviewRecord): RunRecord {
+        val why = WorkflowGate.rejectedText(w, user.username)
+        val ended = endRun(run.id, merged = false, proceed = { it.status == RunStatus.NEEDS_HUMAN }) {
+            runs.setFailure(run.id, FailureKind.WORKFLOWS_UNAPPROVED, null)
+            runs.setStatus(run.id, RunStatus.FAILED, why)
+        }
+        if (!ended) throw conflict("Run is ${runs.get(run.id)?.status}", "run_not_waiting")
+        withContext(Dispatchers.IO) {
+            bestEffort { gh(user).removeLabel(org, run.repo, run.issueNumber, "needs-human") }
+            commentEnded(run.id, "**Agern:** run `${run.id}` ended. $why")
+        }
+        publish(run.id)
+        settled(run.id)
+        return runs.get(run.id)!!
+    }
+
+    /**
+     * A run whose push waited for its workflow files goes on at that push, like a step retry; the check there decides again.
+     * Null when the run does not wait for that any more.
+     */
+    private fun resumePush(runId: UUID): RunRecord? {
+        if (!runs.resumeAtPush(runId)) return null
+        publish(runId)
+        launchJob(runId) { execute(runId, FailedStep.PUSH, paused = true) }
+        return runs.get(runId)
+    }
+
+    private fun requirePartialPossible(run: RunRecord, closeIssue: Boolean) {
+        if (!closeIssue && (run.releaseId != null || run.isSync || run.isReview)) throw partialNotSupported()
+    }
+
+    /** What approving [run] now would merge ([target], with its protected files). */
+    class ApprovalPreview(val run: RunRecord, val target: RunMergeTargetDto)
+
+    /**
+     * What an approval of the run would cover, for a request a person confirms (docs/ARCHITECTURE.md §7 "Confirmations"):
+     * refused where [approve] is, and with [headSha] and [base] when that is not the target any more. Changes nothing.
+     */
+    suspend fun approvalPreview(user: UserRecord, runId: UUID, closeIssue: Boolean?, headSha: String? = null, base: String? = null): ApprovalPreview {
+        val run = approvable(user, runId)
+        if (closeIssue != null) requirePartialPossible(run, closeIssue)
+        val target = approvalTarget(run, headSha ?: run.mergeTarget?.headSha, base)
+        return ApprovalPreview(run, withContext(Dispatchers.IO) { withFiles(run, gh(user), target) })
+    }
+
+    /** The last known target of a run that waits for its owner; null when it does not. Blocking. */
+    fun runTarget(runId: UUID): RunMergeTargetDto? = runs.get(runId)?.takeIf { it.status == RunStatus.NEEDS_HUMAN }?.mergeTarget
+
     /**
      * The owner merges the run's pull request although its checks have not passed ("Merge anyway", web only: no MCP tool
      * or chat command reaches this). Bound to [headSha], the commit whose checks the owner saw; recorded on the run, the
@@ -934,8 +1037,9 @@ class Orchestrator(
         if (run.ownerId != user.id) throw forbidden("Only the owner of this run can merge it")
         if (run.mergePolicy == MergePolicy.GITHUB) throw mergeOnGitHub(run)
         if (headSha.isBlank()) throw badRequest("headSha must not be empty")
-        refuseIfEndedOutside(run)
+        val seen = refuseIfEndedOutside(run)
         requireOverridable(run, headSha)
+        val target = approvalTarget(seen, headSha, run.checks?.base)
         if (run.status == RunStatus.WAITING_FOR_CHECKS) {
             jobs[runId]?.let { it.cancel(); it.join() }
             val after = runs.get(runId)!!
@@ -951,6 +1055,7 @@ class Orchestrator(
         } else {
             startMerging(runId)
         }
+        bindApproval(runId, target)
         publish(runId)
         withContext(Dispatchers.IO) { mergeOverridden(runId, user, headSha) }
         finishMerge(runId)
@@ -983,9 +1088,10 @@ class Orchestrator(
     /**
      * Moves a `needs_human` run to `approving` before it is merged, by the owner's approval or a retry of a failed merge.
      * Changes made in the conversation are reviewed before the run can be merged (docs/ARCHITECTURE.md §6 "Conversation at
-     * needs human"): enforced here, from server state, for every way to merge a run that needs a human.
+     * needs human"): enforced here, from server state, for every way to merge a run that needs a human. [target]: what a
+     * new approval covers, checked before anything changes; null keeps the approval the run has ([keepWatch]) or none.
      */
-    private suspend fun startMerging(runId: UUID, keepWatch: Boolean = false) {
+    private suspend fun startMerging(runId: UUID, keepWatch: Boolean = false, target: ((RunRecord) -> RunMergeTargetDto)? = null) {
         talkLocks.computeIfAbsent(runId) { Mutex() }.withLock {
             val r = runs.get(runId)!!
             if (r.status != RunStatus.NEEDS_HUMAN) throw conflict("Run is ${r.status}, not needs_human")
@@ -1000,6 +1106,7 @@ class Orchestrator(
                 publish(runId)
                 throw reviewRequired()
             }
+            val approved = target?.invoke(r)
             // A blocker check ends with its sandbox, before anything else uses the worktree.
             stopCheckJob(runId, "The run's sandbox was removed")
             ending += runId
@@ -1007,11 +1114,182 @@ class Orchestrator(
                 r.advisorSessionId?.let { agents.stopAdvisor(it, ended = false) }
                 runs.setStatus(runId, RunStatus.APPROVING, clearError = true)
                 // A person (or a retry) takes over: the merge evaluates the then-current head, not the watched one.
-                if (!keepWatch) runs.clearChecksWatch(runId)
+                if (!keepWatch) {
+                    runs.clearChecksWatch(runId)
+                    runs.clearApproval(runId)
+                }
+                approved?.let { bindApproval(runId, it) }
             } finally {
                 ending -= runId
             }
         }
+    }
+
+    // ------------------------------------------------------------ what an approval covers (docs/ARCHITECTURE.md §6)
+
+    /**
+     * The reviewers of a round start on the commit just pushed, [pushed], for a merge into [base]: whatever is approved
+     * after this round is bound to it, and any earlier approval ends. The commit is the one Agern pushed, never what
+     * GitHub reports as the head (which somebody may have moved since); the fake GitHub has its own commit ids. Blocking.
+     */
+    private fun reviewStarts(runId: UUID, client: GitHubClient, pushed: String, base: String) {
+        val run = runs.get(runId) ?: return
+        val pr = run.prNumber
+        val sha = if (access.github.isFake && pr != null) client.getPull(org, prRepo(run), pr)?.head?.sha ?: pushed else pushed
+        runs.setGateTarget(runId, RunMergeTargetDto(sha, base, reviewed = false))
+    }
+
+    /** The reviewers of the round are done with the commit of [reviewStarts]. */
+    private fun reviewDone(runId: UUID) {
+        runs.setGateReviewed(runId)
+    }
+
+    /** Binds an approval that no person gave (policy `automatic`) to what the last review round looked at. */
+    private fun approveReviewed(runId: UUID) {
+        val run = runs.get(runId) ?: return
+        runs.clearApproval(runId)
+        if (run.gateSha != null && run.gateBase != null) runs.setApproval(runId, run.gateSha, run.gateBase)
+    }
+
+    private fun bindApproval(runId: UUID, target: RunMergeTargetDto) {
+        runs.setMergeTarget(runId, target.copy(lapsed = null))
+        // Only a person's approval, and only when the run page could show what it covers.
+        runs.setApproval(runId, target.headSha, target.base, protectedSeen = target.filesKnown)
+    }
+
+    /**
+     * The target a person's approval of [run] covers: the one last shown, which must be [headSha] into [base] when the
+     * person named them (409 `approval_target_changed` otherwise). Without them only a target Agern's reviewers looked at
+     * (409 `approval_target_unreviewed`): a newer commit is approved on the run page, which shows it. 409
+     * `pull_request_wrong_base` when the pull request no longer targets the branch the run was built for.
+     */
+    private fun approvalTarget(run: RunRecord, headSha: String?, base: String?): RunMergeTargetDto {
+        val pr = prRef(run, run.prNumber ?: 0)
+        val t = run.mergeTarget
+            ?: throw conflict("The head commit of pull request $pr could not be read from GitHub; try again.", "approval_target_unknown")
+        val expected = run.gateBase ?: run.baseBranch
+        if (expected != null && t.base != expected) {
+            throw conflict(
+                "Pull request $pr now merges into `${plain(t.base).take(200)}`, but the run was built and reviewed for `$expected`. " +
+                    "Change its base branch back on GitHub, then approve again.",
+                "pull_request_wrong_base",
+            )
+        }
+        if (headSha != null && headSha != t.headSha || base != null && base != t.base) {
+            throw conflict(
+                "Pull request $pr changed since you looked: it is now commit `${t.headSha.take(7)}` into `${t.base}`. Look at it again before approving.",
+                "approval_target_changed",
+            )
+        }
+        if (headSha == null && !t.reviewed) {
+            throw conflict(
+                "Pull request $pr is at commit `${t.headSha.take(7)}`, which Agern has not reviewed. Look at the changes and approve that " +
+                    "commit on the run page.",
+                "approval_target_unreviewed",
+            )
+        }
+        return t
+    }
+
+    /** Records the head and base of the open pull request [info] as the target people see, when they moved. Blocking. */
+    private fun noteTarget(run: RunRecord, info: GhPullInfo) {
+        // A review run covers one commit for good: approving it when that moved ends the run ([reviewHeadMoved]).
+        if (run.status != RunStatus.NEEDS_HUMAN || run.isReview || info.head.sha.isEmpty()) return
+        val now = targetNow(run, info, null)
+        val shown = runs.get(run.id)?.mergeTarget
+        if (shown?.headSha == now.headSha && shown.base == now.base) return
+        runs.setMergeTarget(run.id, withFiles(run, gh(owner(run)), now.copy(lapsed = shown?.lapsed)))
+        publish(run.id)
+    }
+
+    /**
+     * [t] with the protected files its commit changes (docs/ARCHITECTURE.md §6 "Protected files"), read from GitHub once
+     * per commit and base; a list that cannot be read completely is an error, never an empty list. Blocking.
+     */
+    private fun withFiles(run: RunRecord, client: GitHubClient, t: RunMergeTargetDto): RunMergeTargetDto {
+        if (t.protectedPaths != null || t.headSha.isEmpty()) return t
+        return try {
+            val cmp = client.compare(org, prRepo(run), t.base, t.headSha)
+            val paths = ProtectedPaths.of(cmp)
+            t.copy(
+                protectedPaths = paths.take(ProtectedPaths.MAX_LISTED), protectedCount = paths.size,
+                protectedError = if (cmp.filesComplete) null else "GitHub did not list every file this commit changes.",
+            )
+        } catch (e: Exception) {
+            log.info("Run {}: the files {} changes could not be read: {}", run.id, t.headSha.take(7), Transient.describe(e))
+            t.copy(protectedError = "The files this commit changes could not be read from GitHub.")
+        }
+    }
+
+    /**
+     * Whether the approved commit changes protected files that no person confirmed for exactly this commit (policy
+     * `automatic`, or an approval given before they could be shown): nothing is merged and the run needs a human, who
+     * then sees them. Asked after [approvalLapsed]. Blocking.
+     */
+    private fun protectedUnconfirmed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int): MergeStep? {
+        val r = runs.get(run.id) ?: return MergeStep.Done
+        if (r.approvedProtected) return null
+        val sha = r.approvedSha ?: return MergeStep.Done
+        val base = r.approvedBase ?: return MergeStep.Done
+        val shown = r.mergeTarget?.takeIf { it.headSha == sha && it.base == base }
+            ?: RunMergeTargetDto(sha, base, reviewed = r.gateReviewed && sha == r.gateSha && base == r.gateBase)
+        val t = withFiles(run, client, shown)
+        if (t != r.mergeTarget) runs.setMergeTarget(run.id, t)
+        if (!t.needsPerson) return null
+        val what = if (t.protectedCount > 0) "changes protected files: ${ProtectedPaths.listed(t.protectedPaths.orEmpty())}" else
+            "may change protected files. ${t.protectedError}"
+        runs.setFailure(run.id, null, null)
+        needsHuman(
+            run, owner,
+            "Pull request ${prRef(run, pr)} at `${sha.take(7)}` ${what.trimEnd('.')}. These files decide what runs automatically or what agents are " +
+                "told, so Agern merges the commit only after a person looked at it and approved it.",
+        )
+        return MergeStep.Done
+    }
+
+    /** The target [info] is at now; reviewed when it is exactly what the last review round looked at. */
+    private fun targetNow(run: RunRecord, info: GhPullInfo, lapsed: String?): RunMergeTargetDto {
+        val r = runs.get(run.id) ?: run
+        val reviewed = r.gateReviewed && info.head.sha == r.gateSha && info.base.ref == r.gateBase
+        return RunMergeTargetDto(info.head.sha, info.base.ref, reviewed, lapsed)
+    }
+
+    /**
+     * Whether the run's approval covers the pull request as it is now ([info]): its repository, base branch and head
+     * commit. If not, nothing is merged: the approval ends, the run page shows the new target and why, and the run needs
+     * a human (a review run ends, its pull request needs a new review run). Asked before every merge. Blocking.
+     */
+    private fun approvalLapsed(run: RunRecord, owner: UserRecord, client: GitHubClient, pr: Int, info: GhPullInfo): MergeStep? {
+        val r = runs.get(run.id) ?: return MergeStep.Done
+        val sha = r.approvedSha
+        val base = r.approvedBase
+        val repo = info.base.repo?.fullName.orEmpty()
+        val ref = prRef(run, pr)
+        val head = info.head.sha
+        val why = when {
+            sha == null || base == null -> "No approval is recorded for commit `${mdText(head.take(7))}` of pull request $ref"
+            repo.isNotEmpty() && !repo.equals("$org/${prRepo(run)}", ignoreCase = true) ->
+                "Pull request $ref now belongs to ${mdText(repo.take(200))}, not to $org/${prRepo(run)}"
+            info.base.ref != base ->
+                "Pull request $ref now merges into `${plain(info.base.ref).replace("`", "'").take(200)}`, but the approval was for `$base`"
+            head != sha ->
+                "Pull request $ref has a new commit (`${sha.take(7)}` → `${mdText(head.take(7))}`) since the approval for `${sha.take(7)}`"
+            else -> return null
+        }
+        log.info("Run {}: not merged, the approval does not cover the pull request: {}", run.id, why)
+        if (run.isReview) {
+            endReviewUnmerged(
+                run, client, RunStatus.CANCELLED, "Not merged: $why. Start a new review run.",
+                "**Agern: not merged.** $why, so the review no longer covers it. Start a new review run in Agern (`/factory review $pr`). ${runPageRef(run)}",
+            )
+            return MergeStep.Done
+        }
+        if (head.isNotEmpty()) runs.setMergeTarget(run.id, withFiles(run, client, targetNow(run, info, "$why.")))
+        runs.setFailure(run.id, null, null)
+        val next = if (base != null && info.base.ref != base) "Change the base branch back on GitHub, then approve again."
+            else "Look at the pull request as it is now and approve that commit on the run page."
+        needsHuman(run, owner, "$why, so Agern did not merge it. $next")
+        return MergeStep.Done
     }
 
     /** The refusal of every way to merge a run of policy `github` (409 `merge_on_github`). */
@@ -1037,11 +1315,11 @@ class Orchestrator(
             val after = runs.get(runId) ?: return false
             if (!proceed(after)) return false
             withContext(Dispatchers.IO) { cleanupWorktree(runId, merged) }
+            runs.closeOpenStages(runId)
             finish()
         } finally {
             ending -= runId
         }
-        runs.closeOpenStages(runId)
         return true
     }
 
@@ -1115,7 +1393,7 @@ class Orchestrator(
                 throw conflict("The changes from the conversation are being reviewed; update when the reviews are in", "review_in_progress")
             }
             r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so it cannot be updated; retry it from scratch instead", "run_worktree_missing")
             }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
@@ -1184,7 +1462,7 @@ class Orchestrator(
                 throw conflict("The changes from the conversation are being reviewed; update when the reviews are in", "review_in_progress")
             }
             r.advisorSessionId?.let { if (agents.isAdvisorBusy(it)) throw agentBusy() }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so it cannot be updated; retry it from scratch instead", "run_worktree_missing")
             }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
@@ -1454,10 +1732,10 @@ class Orchestrator(
             var builderSession = b.session.id
             var builderClaude = b.claudeSessionId ?: claude
             publishBranch(
-                runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
+                runId, owner, start.repo, id, ctx.worktree, ctx.branch, ctx.targetBranch, home,
                 noteSession = { builderSession },
-                guard = {
-                    withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, ctx.worktree, ctx.baseRef, home, builderSession) }
+                guard = { sha ->
+                    withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, ctx.worktree, sha, ctx.baseRef, home, builderSession) }
                 },
                 onConflict = { r ->
                     val resume = builderClaude
@@ -1483,6 +1761,7 @@ class Orchestrator(
             val pushedHead = withContext(Dispatchers.IO) { workspaces.git.head(ctx.worktree, home) }
             val commits = withContext(Dispatchers.IO) { runCatching { workspaces.git.commitSubjects(ctx.worktree, m.head, home, 20) }.getOrDefault(emptyList()) }
             runs.recordUpdateBuilder(u.id, pushedHead, commits)
+            withContext(Dispatchers.IO) { reviewStarts(runId, client, pushedHead, ctx.targetBranch) }
             publish(runId)
             val remaining = withContext(Dispatchers.IO) {
                 runCatching { migrationComparison(runs.get(runId)!!, owner, client) }.getOrNull()
@@ -1497,6 +1776,7 @@ class Orchestrator(
             val after = " (after update round $n: `${u.target}` was merged into the branch and the builder resolved the conflicts; " +
                 "review the whole change, with attention to what the update changed)"
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, afterText = after) }
+            reviewDone(runId)
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
@@ -1606,7 +1886,11 @@ class Orchestrator(
             val info = runCatching { client.getPull(org, prRepo(run), number) }
                 .onFailure { log.info("Run {}: reading pull request #{} failed: {}", run.id, number, it.message) }.getOrNull()
             val title = plain(info?.title?.takeIf { it.isNotBlank() } ?: subject).take(200)
-            dk.egernet.factory.RunUpdatePullDto(number, title, safeUrl(info?.htmlUrl)) to (info?.body ?: "").take(1500)
+            dk.egernet.factory.RunUpdatePullDto(number, title, safeUrl(info?.htmlUrl)) to when {
+                info == null || info.body.isNullOrBlank() -> ""
+                OutsideText.trusted(info.authorAssociation, info.user?.login, owner(run).githubLogin) -> info.body.take(1500)
+                else -> "(left out: written by someone who is not a member of this project)"
+            }
         }
 
     /** The fix rounds a run has used (its builder rounds that are neither the build, an update round nor a follow-up). */
@@ -1825,7 +2109,7 @@ class Orchestrator(
     /** The worktree's HEAD, or null when it cannot be read (e.g. the worktree is gone). Blocking-safe. */
     private suspend fun headOf(run: RunRecord): String? = withContext(Dispatchers.IO) {
         val wt = worktreeOf(run)
-        if (!java.nio.file.Files.isDirectory(wt)) null
+        if (!workspaces.trees.isDirectory(wt)) null
         else runCatching { workspaces.git.head(wt, workspaces.home(run.ownerUsername)) }
             .onFailure { log.warn("Could not read HEAD of run {}: {}", run.id, it.message) }.getOrNull()
     }
@@ -1853,7 +2137,7 @@ class Orchestrator(
                 throw conflict("You already have ${cfg.maxAgentsPerUser} agents running", "too_many_agents")
             }
             val worktree = worktreeOf(r)
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktree) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktree) }) {
                 throw conflict("The run's worktree is gone, so the agent cannot work on it; start a new run instead", "run_worktree_missing")
             }
             val sessionId = r.advisorSessionId ?: createAdvisor(r, user)
@@ -1912,6 +2196,8 @@ class Orchestrator(
             if (run.reviewState == ReviewState.RUNNING) return
             val head = headOf(run) ?: return
             if (head == run.reviewedSha) return
+            // Its push waits: the pipeline goes on with the new commits, and checks their workflow files.
+            if (run.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) { resumePush(runId); return }
             if (!runs.casReviewState(runId, run.reviewState, ReviewState.RUNNING)) return
             launchFollowUp(runId)
         }
@@ -1947,9 +2233,9 @@ class Orchestrator(
             // to resolve it). Never a project file (docs/ARCHITECTURE.md §6 "Worktrees and branches", "Project file guard"):
             // the follow-up fails like a push failure.
             publishBranch(
-                runId, owner, start.repo, id, ctx.worktree, ctx.branch, home,
+                runId, owner, start.repo, id, ctx.worktree, ctx.branch, ctx.targetBranch, home,
                 noteSession = { advisor },
-                guard = { withContext(Dispatchers.IO) { projectFileGuard(start, ctx.worktree, ctx.baseRef, home, advisor) } },
+                guard = { sha -> withContext(Dispatchers.IO) { projectFileGuard(start, ctx.worktree, sha, ctx.baseRef, home, advisor) } },
                 onConflict = null,
                 fail = { why ->
                     IllegalStateException(
@@ -1962,6 +2248,7 @@ class Orchestrator(
             // The head actually pushed, merges of outside commits included.
             val head = withContext(Dispatchers.IO) { workspaces.git.head(ctx.worktree, home) }
             runs.headSeenAt(runId, head, now())
+            withContext(Dispatchers.IO) { reviewStarts(runId, client, head, ctx.targetBranch) }
             val round = (runs.stages(runId).maxOfOrNull { it.round } ?: 0) + 1
             val eff = preferences.effective(owner.id)
             REVIEWER_ROLES.forEach { runs.createStage(runId, it, round, eff.model(it)) }
@@ -1971,6 +2258,7 @@ class Orchestrator(
             val spec = specText(runId).orEmpty()
             val summary = advisor?.let { events.lastResultText(it) }?.trim().orEmpty()
             val reviews = reviewers(runId, round, owner, ctx) { role -> reviewPrompt(ctx, role, round, spec, summary, followUp = n) }
+            reviewDone(runId)
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(runId)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(runId)!!, owner, ctx, client, round) } }
@@ -2023,7 +2311,7 @@ class Orchestrator(
         val run = session.runId?.let { runs.get(it) } ?: throw notFound("Run not found")
         requireWaiting(run)
         val ctx = runContext(run, owner)
-        if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(ctx.worktree) }) {
+        if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(ctx.worktree) }) {
             throw conflict("The run's worktree is gone, so the agent cannot work on it", "run_worktree_missing")
         }
         return AdvisorLaunch(ctx.root, run.id, advisorContext(runs.get(run.id)!!, ctx), ctx.projectFilesDir)
@@ -2038,7 +2326,7 @@ class Orchestrator(
         val repoInfo = runCatching { client?.getRepo(org, run.repo) }.getOrNull()
         val issue = runCatching { client?.getIssue(org, run.repo, run.issueNumber) }.getOrNull()
         val comments = if (issue == null) emptyList() else runCatching { client?.listComments(org, run.repo, run.issueNumber) }.getOrNull().orEmpty()
-        val text = if (issue != null) issueText(issue, comments)
+        val text = if (issue != null) issueText(issue, comments, owner)
             else "Issue #${run.issueNumber}: ${run.issueTitle}\n(The issue body is unavailable: GitHub could not be read.)\n"
         // A member release run's release is later merged into the member's base branch, not the workspace's default branch.
         val defaultBranch = runCatching { memberReleaseBase(run) }.getOrNull() ?: repoInfo?.defaultBranch ?: "main"
@@ -2187,9 +2475,25 @@ class Orchestrator(
 
     // ------------------------------------------------------------ the state machine
 
-    /** [step]: a step retry, which resumes the run at that step ([FailedStep.PUSH] or [FailedStep.PULL_REQUEST]). */
-    private suspend fun execute(runId: UUID, step: String? = null) {
+    /** What a run that needed a human kept meanwhile goes, so that its step retry starts as after a failure. */
+    private suspend fun resumed(runId: UUID) {
+        val run = runs.get(runId) ?: return
+        stopCheckJob(runId, "The run's sandbox was removed")
+        run.advisorSessionId?.let { agents.stopAdvisor(it, ended = false) }
+        withContext(Dispatchers.IO) {
+            cleanupWorktree(runId, merged = false)
+            bestEffort { gh(owner(run)).removeLabel(org, run.repo, run.issueNumber, "needs-human") }
+        }
+        runs.reopenSkippedStages(runId)
+    }
+
+    /**
+     * [step]: a step retry, which resumes the run at that step ([FailedStep.PUSH] or [FailedStep.PULL_REQUEST]). [paused]: the
+     * run needed a human until now.
+     */
+    private suspend fun execute(runId: UUID, step: String? = null, paused: Boolean = false) {
         try {
+            if (paused) resumed(runId)
             val kind = runs.get(runId)
             when {
                 kind?.isSync == true -> runSync(runId)
@@ -2246,7 +2550,7 @@ class Orchestrator(
         val branch = run.branch ?: return null
         val owner = users.byId(run.ownerId) ?: return null
         val worktree = worktreeOf(run)
-        if (!java.nio.file.Files.isDirectory(worktree)) return null
+        if (!workspaces.trees.isDirectory(worktree)) return null
         val message = "WIP: uncommitted work of Agern run ${run.id}, saved when the run failed\n\n" +
             "The run failed with: ${reason.lineSequence().first().take(300)}\n\n" +
             "This commit was made by Agern, not by the builder. It holds everything that was uncommitted in the\n" +
@@ -2266,9 +2570,10 @@ class Orchestrator(
         null
     }
 
+    /** The stages are closed first: whoever sees the run as ended finds no stage still open. */
     private fun fail(runId: UUID, reason: String) {
-        runs.setStatus(runId, RunStatus.FAILED, reason)
         runs.closeOpenStages(runId)
+        runs.setStatus(runId, RunStatus.FAILED, reason)
         publish(runId)
     }
 
@@ -2376,7 +2681,7 @@ class Orchestrator(
         val prepared = withContext(Dispatchers.IO) { images.handOver(runs.get(run.id)!!, root) }
         publish(run.id)
         val ctx = RunContext(
-            run.id, run.repo, issue, issueText(issue, comments), branch, baseRef, target, worktree, releaseName, memberBase ?: repoInfo.defaultBranch, sandbox,
+            run.id, run.repo, issue, issueText(issue, comments, owner), branch, baseRef, target, worktree, releaseName, memberBase ?: repoInfo.defaultBranch, sandbox,
             prepared, root = root, gitRepo = prRepo(run), memberDir = run.targetDir, workspaceBlock = setUp.block,
             contextRepos = runs.get(run.id)!!.contextRepos, sandboxVm = sandboxVm, projectFiles = runFiles, projectFilesDir = files?.second,
         )
@@ -2534,12 +2839,13 @@ class Orchestrator(
             // Commits pushed outside Agern are merged in first; the push is a fast-forward. Never publish a project file
             // (docs/ARCHITECTURE.md §6 "Worktrees and branches", "Project file guard").
             val pushRound = round
-            val blocked = publishBranch(
-                run.id, owner, run.repo, id, worktree, branch, home,
+            var stopped = FailureKind.PROJECT_FILE_COMMITTED
+            val blocked = try { publishBranch(
+                run.id, owner, run.repo, id, worktree, branch, target, home,
                 noteSession = { builderSessionId ?: lastBuilderSession(run.id) },
-                guard = {
+                guard = { sha ->
                     withContext(Dispatchers.IO) {
-                        projectFileGuard(runs.get(run.id)!!, worktree, baseRef, home, builderSessionId ?: lastBuilderSession(run.id))
+                        projectFileGuard(runs.get(run.id)!!, worktree, sha, baseRef, home, builderSessionId ?: lastBuilderSession(run.id))
                     }
                 },
                 onConflict = { r ->
@@ -2563,13 +2869,18 @@ class Orchestrator(
                     StageFailed("Pushing branch $branch failed: ${why.replaceFirstChar { it.uppercase() }}; nothing was pushed",
                         kind = FailureKind.STEP, step = FailedStep.PUSH)
                 },
-            )
+            ) } catch (e: WorkflowsUnapproved) {
+                stopped = FailureKind.WORKFLOWS_UNAPPROVED
+                // A commit from the conversation is new only when it is newer than this one.
+                headSeen(run.id, worktree, home)
+                e.message
+            }
             if (blocked != null) {
                 sandboxes.release(run.id)
                 vms?.releaseBuild(run.id)
                 REVIEWER_ROLES.forEach { skipStage(run.id, it) }
                 skipStage(run.id, "approver")
-                runs.setFailure(run.id, FailureKind.PROJECT_FILE_COMMITTED, null)
+                runs.setFailure(run.id, stopped, null)
                 (builderSessionId ?: lastBuilderSession(run.id))?.let { sid -> bestEffort { agents.systemEvent(sid, "error", blocked) } }
                 withContext(Dispatchers.IO) { needsHuman(runs.get(run.id)!!, owner, blocked) }
                 return
@@ -2620,6 +2931,8 @@ class Orchestrator(
                     val replacesNote = if (closed.isEmpty()) "" else " It replaces " + closed.joinToString(", ") { prRef(run, it) } + ", which Agern closed."
                     bestEffort { client.comment(org, run.repo, run.issueNumber, "**Agern:** pull request ${pr.htmlUrl} is open; reviews are running.$replacesNote") }
                 }
+                // From here the reviewers look at exactly this commit; an approval covers nothing else.
+                reviewStarts(run.id, client, workspaces.git.head(worktree, home), target)
             }
             publish(run.id)
 
@@ -2631,6 +2944,8 @@ class Orchestrator(
             lastReviews = reviewers(run.id, round, owner, ctx, reviewSandbox) { role ->
                 reviewPrompt(ctx, role, reviewRound, spec, builderSummary, reviewSandbox = role in SCREENSHOT_ROLES && reviewSandbox)
             }
+            reviewDone(run.id)
+            headSeen(run.id, worktree, home)
             withContext(Dispatchers.IO) { bestEffort { screenshotNote(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { screenshotPairsComment(runs.get(run.id)!!, client, round) } }
             withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(run.id)!!, owner, ctx, client, round) } }
@@ -2707,6 +3022,8 @@ class Orchestrator(
             }
             MergePolicy.GITHUB -> withContext(Dispatchers.IO) { readyForGitHub(runs.get(runId)!!, owner, v, comment = !combined) }
             else -> if (v.verdict == "APPROVE") {
+                // The policy merges by itself: bound to the commit and base the reviewers looked at, as a person's approval is.
+                approveReviewed(runId)
                 val again = mergeWithChecks(runId, approvedBy = null, waitForNetwork = true)
                 if (inUpdate) runs.get(runId)?.takeIf { it.status == RunStatus.MERGED }?.advisorSessionId?.let { agents.endAdvisor(it) }
                 publish(runId)
@@ -2888,7 +3205,7 @@ class Orchestrator(
                 val why = if (!sandboxes.enabled) "Sandboxes are switched off on this server." else decision?.reason ?: "The run has no sandbox decision."
                 throw conflict("This run has no sandbox: $why", "sandbox_unavailable")
             }
-            if (!withContext(Dispatchers.IO) { java.nio.file.Files.isDirectory(worktreeOf(r)) }) {
+            if (!withContext(Dispatchers.IO) { workspaces.trees.isDirectory(worktreeOf(r)) }) {
                 throw conflict("The run's worktree is gone, so its commands cannot run", "run_worktree_missing")
             }
             val check = dk.egernet.factory.BlockerCheckDto(dk.egernet.factory.BlockerCheckState.RUNNING, user.username, now().iso())
@@ -3319,7 +3636,7 @@ class Orchestrator(
             }
             finishStage(run.id, "builder", round, null, firstParagraph(summary), emptyList())
             if (head != lastPushed) {
-                pushSync(run.id, id, root, home, releaseBranch, target, head, lastPushed, ctx.baseRef, builderSessionId)
+                pushSync(run.id, id, root, home, releaseBranch, target, head, lastPushed, ctx.baseRef, builderSessionId, start)
                 lastPushed = head
                 syncPushedComment(runs.get(run.id)!!, owner, client, release, target, head, round)
             }
@@ -3422,17 +3739,25 @@ class Orchestrator(
      */
     private suspend fun pushSync(
         runId: UUID, id: AgentIdentity, root: Path, home: Path, releaseBranch: String, target: String, head: String, lastPushed: String?,
-        baseRef: String, warnSession: UUID?,
+        baseRef: String, warnSession: UUID?, start: String,
     ) {
-        val blocked = withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, root, baseRef, home, warnSession) }
+        val blocked = withContext(Dispatchers.IO) { projectFileGuard(runs.get(runId)!!, root, head, baseRef, home, warnSession) }
         if (blocked != null) {
             warnSession?.let { sid -> bestEffort { agents.systemEvent(sid, "error", blocked) } }
             throw StageFailed(syncFailure(releaseBranch, target, blocked, lastPushed, null))
         }
+        // A merge brings workflow files of both branches; any other version nobody has seen (§6 "Workflow files").
+        val workflows = withNetworkRetry(runId) { workflowFiles(id, root, head, releaseBranch, target, home) }
+        if (workflows.isNotEmpty()) {
+            val why = "the merge leaves workflow files that are neither those of `$releaseBranch` nor those of `$target`: " +
+                "${ProtectedPaths.listed(workflows.map { it.path })}. GitHub would run them as soon as they are pushed, so a person must merge them"
+            warnSession?.let { sid -> bestEffort { agents.systemEvent(sid, "error", "Not pushed: $why.") } }
+            throw StageFailed(syncFailure(releaseBranch, target, why, lastPushed, null))
+        }
         withContext(Dispatchers.IO) {
             withNetworkRetry(runId) {
                 try {
-                    workspaces.git.pushFastForward(id, root, releaseBranch, home)
+                    workspaces.git.pushFastForwardCommit(id, root, releaseBranch, head, home)
                 } catch (e: dk.egernet.factory.git.PushRejectedException) {
                     throw StageFailed(
                         "Pushing to `$releaseBranch` was refused because the branch changed meanwhile: ${e.output.take(500)}. " +
@@ -3445,6 +3770,7 @@ class Orchestrator(
                 }
             }
         }
+        withContext(Dispatchers.IO) { bestEffort { recordSyncCommits(runId, root, home, head, target, start) } }
         runs.setSyncPushed(runId, head)
         publish(runId)
         runs.get(runId)?.releaseId?.let { rid ->
@@ -3454,6 +3780,25 @@ class Orchestrator(
                 log.warn("Release callback after the push of run {} failed: {}", runId, e.message)
             }
         }
+    }
+
+    /**
+     * Remembers the commits sync run [runId] made ([head] and those before it that neither the release branch at [start], where
+     * the run found it, nor [target] had) as Agern's own on the release branch. Blocking.
+     */
+    private fun recordSyncCommits(runId: UUID, root: Path, home: Path, head: String, target: String, start: String) {
+        val run = runs.get(runId) ?: return
+        val store = releaseStore ?: return
+        val release = store.get(run.releaseId ?: return) ?: return
+        val shas = if (access.github.isFake) {
+            // The fake GitHub has its own commit ids: its release branch as it is now.
+            val client = access.client(owner(run)) ?: return
+            val now = release.prNumber?.let { client.getPull(org, run.repo, it) }?.head?.sha ?: return
+            client.compare(org, run.repo, target, now).commits
+        } else {
+            workspaces.git.newCommits(root, head, listOf(start, workspaces.git.baseRef(target)), home)
+        }
+        store.addCommits(release.id, run.repo, shas)
     }
 
     /** After a sync run's push: one comment on the release pull request (best effort, with the run owner's token). */
@@ -3578,6 +3923,7 @@ class Orchestrator(
             setUpReview(run, owner, id, client, root, home)
         }
         runs.setReview(run.id, setUp.review)
+        runs.setGateTarget(run.id, RunMergeTargetDto(setUp.review.headSha, setUp.review.baseRef, reviewed = false))
         val target = setUp.review.baseRef
         // The sandbox decision as for a single run: pinned from the base in the owner's clone, never from the pull request.
         val definition = sandboxDefinitionSource(run, owner, id, null, setUp.baseRef, target, setUp.repoInfo.defaultBranch, home)
@@ -3596,6 +3942,7 @@ class Orchestrator(
         val reviews = reviewers(run.id, 0, owner, ctx, reviewSandbox) { role ->
             externalReviewPrompt(ctx, role, reviewSandbox = role in SCREENSHOT_ROLES && reviewSandbox)
         }
+        reviewDone(run.id)
         withContext(Dispatchers.IO) { bestEffort { uiScreenshotWarning(runs.get(run.id)!!, owner, ctx, client, 0) } }
         sandboxes.release(run.id)
         val changes = reviews.filterValues { it.verdict == "CHANGES" }
@@ -3657,22 +4004,31 @@ class Orchestrator(
         val comments = runCatching { client.listComments(org, prRepo(run), pr) }.getOrDefault(emptyList())
         val linked = review.linkedIssue?.let { n ->
             runCatching {
-                client.getIssue(org, run.repo, n)?.let { issue -> issueText(issue, runCatching { client.listComments(org, run.repo, n) }.getOrDefault(emptyList())) }
+                client.getIssue(org, run.repo, n)?.let { issue -> issueText(issue, runCatching { client.listComments(org, run.repo, n) }.getOrDefault(emptyList()), owner) }
             }.getOrNull()
         }
         ReviewSetUp(
             repoInfo, baseRef, review,
             ReviewPull(
-                pr, p.title, review.author, p.head.ref, headSha, p.body?.trim().orEmpty(), pullComments(comments), linked ?: "(none)",
+                pr, p.title, review.author, p.head.ref, headSha, pullBody(p, owner), pullComments(comments, owner), linked ?: "(none)",
             ),
         )
     }
 
+    /** The pull request's description, marked when an outsider wrote it ([OutsideText]). */
+    private fun pullBody(p: GhPullInfo, owner: UserRecord): String {
+        val body = p.body?.trim().orEmpty()
+        if (body.isEmpty() || OutsideText.trusted(p.authorAssociation, p.user?.login, owner.githubLogin)) return body
+        return OutsideText.mark("description of pull request #${p.number}", p.user?.login, p.authorAssociation, body)
+    }
+
     /** The pull request's comments as a review prompt shows them: the last 30 not by Agern, as [issueText] formats them. */
-    private fun pullComments(comments: List<dk.egernet.factory.github.GhComment>): String = buildString {
-        comments.filter { !(it.body ?: "").startsWith("**Agern") }.takeLast(30).forEach {
+    private fun pullComments(comments: List<dk.egernet.factory.github.GhComment>, owner: UserRecord): String = buildString {
+        val (shown, leftOut) = OutsideText.comments(comments, owner.githubLogin)
+        shown.filter { !(it.body ?: "").startsWith("**Agern") }.takeLast(30).forEach {
             append("@${it.user?.login ?: "?"} (${it.createdAt}):\n${it.body?.trim()}\n\n")
         }
+        append(OutsideText.leftOut(leftOut))
     }.trim().ifEmpty { "(none)" }
 
     /**
@@ -3689,8 +4045,8 @@ class Orchestrator(
         }
         cleanupWorktree(run.id, merged = false)
         runs.setFailure(run.id, null, null)
-        runs.setStatus(run.id, status, error)
         runs.closeOpenStages(run.id)
+        runs.setStatus(run.id, status, error)
         publish(run.id)
     }
 
@@ -3741,7 +4097,7 @@ class Orchestrator(
     private fun reviewComparison(run: RunRecord, owner: UserRecord): Pair<String, dk.egernet.factory.git.BranchComparison>? = try {
         val base = run.baseBranch
         val wt = worktreeOf(run)
-        if (base == null || !java.nio.file.Files.isDirectory(wt)) null
+        if (base == null || !workspaces.trees.isDirectory(wt)) null
         else {
             val home = workspaces.home(owner.username)
             val id = runCatching { identity(owner) }.getOrNull()
@@ -4249,8 +4605,15 @@ class Orchestrator(
         comment: Boolean = true,
     ) {
         // Only failed checks are watched afterwards ([checksFailed]); any other reason ends a watch.
-        if (!keepWatch) runs.clearChecksWatch(run.id)
+        if (!keepWatch) {
+            runs.clearChecksWatch(run.id)
+            runs.clearApproval(run.id)
+        }
         val client = gh(owner)
+        // What approving would cover, with its protected files, before anybody is asked to.
+        if (run.prNumber != null && run.mergePolicy != MergePolicy.GITHUB) {
+            runs.get(run.id)?.mergeTarget?.let { t -> withFiles(run, client, t).let { if (it != t) runs.setMergeTarget(run.id, it) } }
+        }
         val block = escalation?.let { Verdicts.escalationMarkdown(it) }?.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty()
         if (run.isReview) {
             // Everything goes to the pull request, once ([comment] false: the combined review was posted instead).
@@ -4278,6 +4641,8 @@ class Orchestrator(
                 org, run.repo, run.issueNumber,
                 "**Agern: needs a human.** $reason$block\n\nPull request: ${run.prUrl ?: "(none)"}\n\n" + if (run.mergePolicy == MergePolicy.GITHUB) {
                     "This project merges on GitHub: the pull request can be reviewed and merged there; Agern does not merge it."
+                } else if (runs.get(run.id)?.failureKind == FailureKind.WORKFLOWS_UNAPPROVED) {
+                    "The run owner (@${owner.githubLogin ?: owner.username}) can look at the difference and decide on the run page."
                 } else {
                     "The run owner (@${owner.githubLogin ?: owner.username}) can merge it with `/factory approve ${run.id}` in the Agern chat or the Approve button on the run page." +
                         (if (runs.get(run.id)?.partial == true && run.releaseId == null) " This run is a partial delivery: merging it keeps the issue open." else "")
@@ -4528,11 +4893,13 @@ class Orchestrator(
         val sha = info.head.sha
         val base = info.base.ref.takeIf { it.isNotEmpty() } ?: run.baseBranch ?: "main"
         val ev = withContext(Dispatchers.IO) { evaluateChecks(run, client, sha, base, pr) }
-        if (watched != null && sha != watched) {
-            // A new commit: the approval was for the watched one, so nothing merges by itself any more.
-            log.info("Run {}: pull request {} has a new head {} (watched {}); stopped watching", runId, prRef(run, pr), sha.take(7), watched.take(7))
+        if (watched != null && (sha != watched || info.base.ref != run.approvedBase)) {
+            // A new commit or base branch: the approval was for the watched one, so nothing merges by itself any more.
+            log.info("Run {}: pull request {} has a new head {} (watched {}) or base; stopped watching", runId, prRef(run, pr), sha.take(7), watched.take(7))
             withContext(Dispatchers.IO) {
                 runs.clearChecksWatch(runId)
+                runs.clearApproval(runId)
+                noteTarget(run, info)
                 recordChecks(runId, ev.summary, sha, base)
             }
             publish(runId)
@@ -4577,6 +4944,9 @@ class Orchestrator(
         notOpenAtGate(run, owner, client, pr, firstRead, mergedMeanwhile)?.let { return it }
         // A review run merges only the commit it reviewed (docs/ARCHITECTURE.md §6 "Review runs").
         reviewHeadMoved(run, client, pr, firstRead)?.let { return it }
+        // Every merge: only what was approved (docs/ARCHITECTURE.md §6 "What an approval covers").
+        approvalLapsed(run, owner, client, pr, firstRead)?.let { return it }
+        protectedUnconfirmed(run, owner, client, pr)?.let { return it }
         var read: GhPullInfo? = firstRead
         // One comparison of the branch with its target per evaluation: the migration guard and the freshness check. A
         // review run compares its worktree (the reviewed commit) with the freshly fetched base: it has no pushed branch.
@@ -4619,21 +4989,11 @@ class Orchestrator(
             val info = read ?: (readPullForGate(run, client, pr, rethrowTransient) ?: return MergeStep.Wait).also {
                 notOpenAtGate(run, owner, client, pr, it, mergedMeanwhile)?.let { done -> return done }
                 reviewHeadMoved(run, client, pr, it)?.let { done -> return done }
+                approvalLapsed(run, owner, client, pr, it)?.let { done -> return done }
             }
             read = null
+            // The approved commit: the checks below and the merge are for it and nothing else.
             val sha = info.head.sha
-            // A merge started by the watch is pinned to the watched head (docs/ARCHITECTURE.md §6 "Watching after a failure").
-            val pinned = runs.get(run.id)?.checksWatchSha
-            if (pinned != null && pinned != sha) {
-                runs.clearChecksWatch(run.id)
-                runs.setFailure(run.id, FailureKind.CHECKS, FailedStep.MERGE)
-                needsHuman(
-                    run, owner,
-                    "Pull request ${prRef(run, pr)} has a new commit (`${pinned.take(7)}` → `${sha.take(7)}`) since the approval for " +
-                        "`${pinned.take(7)}`, so Agern did not merge it. Approve again to evaluate the new commit.",
-                )
-                return MergeStep.Done
-            }
             // The rules of the pull request's base branch (docs/ARCHITECTURE.md §6 "Checks").
             val base = info.base.ref.takeIf { it.isNotEmpty() } ?: run.baseBranch
                 ?: runCatching { client.getRepo(org, prRepo(run))?.defaultBranch }.getOrNull() ?: "main"
@@ -4657,11 +5017,16 @@ class Orchestrator(
                     return MergeStep.Done
                 }
                 ev.summary.state in ReleaseChecksState.GREEN -> {
+                    // GitHub pins the head below, but not the base branch: read again right before the merge.
+                    val last = readPullForGate(run, client, pr, rethrowTransient) ?: return MergeStep.Wait
+                    notOpenAtGate(run, owner, client, pr, last, mergedMeanwhile)?.let { return it }
+                    reviewHeadMoved(run, client, pr, last)?.let { return it }
+                    approvalLapsed(run, owner, client, pr, last)?.let { return it }
                     try {
                         client.squashMerge(org, prRepo(run), pr, prTitle(run, run.issueTitle), expectedHeadSha = sha, message = coAuthorMessage(run))
                     } catch (e: GitHubException) {
                         if (e.status == 409) {
-                            // The head moved since it was read: evaluate the new head, never merge it unseen.
+                            // The head moved since it was read: read it again, which ends the approval.
                             log.info("Run {}: the head of {} moved past {} (attempt {}), evaluating again", run.id, pr, sha.take(7), attempt)
                             continue
                         }
@@ -4742,15 +5107,16 @@ class Orchestrator(
         log.info("Run {}: the merge gate found pull request {} {} on GitHub", run.id, prRef(run, pr), if (info.merged) "merged" else "closed")
         if (info.merged) {
             cleanupWorktree(run.id, merged = true)
+            runs.closeOpenStages(run.id)
             runs.setMergedOnGitHub(run.id, by)
             runs.setFailure(run.id, null, null)
             runs.setStatus(run.id, RunStatus.MERGED, clearError = true)
         } else {
             cleanupWorktree(run.id, merged = false)
+            runs.closeOpenStages(run.id)
             runs.setFailure(run.id, null, null)
             runs.setStatus(run.id, RunStatus.CANCELLED, closedOutsideText(run, pr))
         }
-        runs.closeOpenStages(run.id)
         endedOutside(runs.get(run.id) ?: run, client, pr, info.merged, by)
         return MergeStep.Done
     }
@@ -5036,6 +5402,14 @@ class Orchestrator(
         } else if (!guardsPass(run, owner, client, pr)) return
         val checks = run.checks
         val detail = mdText(checks?.detail ?: "checks not passed")
+        val info = readPullForGate(run, client, pr, rethrowTransient = false)
+        if (info == null) {
+            mergeFailed(run, owner, pr, "The pull request could not be read from GitHub")
+            return
+        }
+        if (notOpenAtGate(run, owner, client, pr, info, mergedMeanwhile = false) != null) return
+        if (approvalLapsed(run, owner, client, pr, info) != null) return
+        if (protectedUnconfirmed(run, owner, client, pr) != null) return
         try {
             client.squashMerge(org, prRepo(run), pr, prTitle(run, run.issueTitle), expectedHeadSha = headSha, message = coAuthorMessage(run))
         } catch (e: GitHubException) {
@@ -5064,6 +5438,10 @@ class Orchestrator(
      * [humanApprover]: who merged it anyway; otherwise the run's recorded approver (null: the approver agent).
      */
     private fun afterMerge(run: RunRecord, client: GitHubClient, pr: Int, approval: String, humanApprover: String? = null) {
+        // What Agern put on a release branch is what an automatic release may merge (§6 "What an approval covers").
+        run.releaseId?.let { rid ->
+            bestEffort { client.getPull(org, prRepo(run), pr)?.mergeCommitSha?.let { releaseStore?.addCommits(rid, prRepo(run), listOf(it)) } }
+        }
         if (run.isReview) {
             // Only the pull request is told; GitHub's own `Fixes #N` handling closes a linked issue (§6 "Review runs").
             bestEffort { client.removeLabel(org, prRepo(run), pr, "needs-human") }
@@ -5258,7 +5636,10 @@ class Orchestrator(
             log.info("Run {}: reading pull request {} failed: {}", run.id, prRef(run, pr), Transient.describe(e))
             return Outside.NONE
         } ?: run { log.info("Run {}: pull request {} could not be read", run.id, prRef(run, pr)); return Outside.NONE }
-        if (info.state == "open" && !info.merged) return Outside.NONE
+        if (info.state == "open" && !info.merged) {
+            withContext(Dispatchers.IO) { noteTarget(run, info) }
+            return Outside.NONE
+        }
         val merged = info.merged
         val by = info.mergedBy?.login
         val changed = when (run.status) {
@@ -5405,6 +5786,38 @@ class Orchestrator(
         return "commits pushed to the branch outside Agern (${outsideShas(r)}) conflict with the run's work in $files"
     }
 
+    /** The workflow and action files of [sha] that are not as on [base]; a check that fails fails the push. */
+    private suspend fun workflowFiles(id: AgentIdentity, worktree: Path, sha: String, base: String, alsoFrom: String?, home: Path) =
+        withContext(Dispatchers.IO) { checkingWorkflows { workspaces.git.workflowFiles(id, worktree, sha, base, alsoFrom, home) } }
+
+    private fun <T> checkingWorkflows(block: () -> T): T = try {
+        block()
+    } catch (e: Exception) {
+        throw StageFailed("The workflow files could not be checked before the push: ${e.message}", kind = FailureKind.STEP, step = FailedStep.PUSH, cause = e)
+    }
+
+    /**
+     * The check before a push of [sha] (docs/ARCHITECTURE.md §6 "Workflow files"): null when its workflow and action files are
+     * [base]'s current ones or exactly what the owner allowed for this run; otherwise they are recorded for the owner, and the
+     * text says what waits. Whatever the merge policy.
+     */
+    private suspend fun workflowGate(runId: UUID, id: AgentIdentity, worktree: Path, sha: String, base: String, home: Path): String? {
+        val files = workflowFiles(id, worktree, sha, base, null, home)
+        val before = runs.workflowReviews.get(runId)
+        if (files.isEmpty()) {
+            if (before != null) runs.workflowReviews.clear(runId)
+            return null
+        }
+        val key = WorkflowGate.key(files)
+        if (before?.approvedBy != null && before.key == key) return null
+        val diff = if (files.size > WorkflowGate.MAX_FILES) null
+            else withContext(Dispatchers.IO) { checkingWorkflows { workspaces.git.workflowDiff(worktree, sha, base, files.map { it.path }, home) } }.let(WorkflowGate::shown)
+        val ask = dk.egernet.factory.db.WorkflowReviewRecord(runId, key, sha, base, files, diff, null)
+        runs.workflowReviews.ask(ask)
+        log.info("Run {}: not pushed, {} workflow file(s) wait for the owner", runId, files.size)
+        return WorkflowGate.blockedText(ask)
+    }
+
     /**
      * Publishes the run branch (docs/ARCHITECTURE.md §6 "Worktrees and branches"): merges in the commits pushed to it
      * outside Agern, runs [guard] (the project file guard: its refusal is returned and nothing is pushed), then pushes as
@@ -5412,11 +5825,12 @@ class Orchestrator(
      * [MAX_PUSH_ATTEMPTS] times. A merge conflict goes to [onConflict], which resumes the builder and answers whether it
      * could; afterwards the merge must be finished and committed. Without [onConflict], or when the conflict remains, the
      * merge is aborted and [fail] gives the exception to throw. Each inclusion gets an `info` note on [noteSession].
-     * [networkRetry]: wait for the network on transient failures. Null when pushed.
+     * [networkRetry]: wait for the network on transient failures. Null when pushed. [WorkflowsUnapproved] when the commit's
+     * workflow files, compared with [base], wait for the owner (docs/ARCHITECTURE.md §6 "Workflow files").
      */
     private suspend fun publishBranch(
-        runId: UUID, owner: UserRecord, repo: String, id: AgentIdentity, worktree: Path, branch: String, home: Path,
-        noteSession: () -> UUID?, guard: suspend () -> String?,
+        runId: UUID, owner: UserRecord, repo: String, id: AgentIdentity, worktree: Path, branch: String, base: String, home: Path,
+        noteSession: () -> UUID?, guard: suspend (sha: String) -> String?,
         onConflict: (suspend (dk.egernet.factory.git.RemoteIntegration) -> Boolean)?,
         fail: (String) -> Exception, networkRetry: Boolean = true,
     ): String? {
@@ -5438,12 +5852,15 @@ class Orchestrator(
                 }
             }
             if (r.count > 0) noteSession()?.let { sid -> bestEffort { agents.systemEvent(sid, "info", includedNote(r)) } }
-            guard()?.let { return it }
+            // The commit that is checked is the commit that is pushed, whatever happens in the worktree meanwhile.
+            val sha = withContext(Dispatchers.IO) { workspaces.git.head(worktree, home) }
+            guard(sha)?.let { return it }
+            net { workflowGate(runId, id, worktree, sha, base, home) }?.let { throw WorkflowsUnapproved(it) }
             try {
                 net {
                     withContext(Dispatchers.IO) {
                         try {
-                            workspaces.git.push(id, worktree, branch, home)
+                            workspaces.git.pushCommit(id, worktree, branch, sha, home)
                         } catch (e: dk.egernet.factory.git.PushRejectedException) {
                             throw e
                         } catch (e: Exception) {
@@ -5495,6 +5912,13 @@ class Orchestrator(
         append("</outside_commits>\n")
     }
 
+    /** A run whose owner talked to its agent before the pipeline went on: what the pipeline did with HEAD covers the conversation. */
+    private suspend fun headSeen(runId: UUID, worktree: Path, home: Path) {
+        if (runs.get(runId)?.reviewedSha == null) return
+        runs.setReviewedSha(runId, withContext(Dispatchers.IO) { workspaces.git.head(worktree, home) })
+        runs.setReviewState(runId, ReviewState.NONE)
+    }
+
     /** Records the worktree HEAD Agern just pushed as the head first seen now (the checks' settle period counts from it). */
     private fun recordPushedHead(runId: UUID, worktree: Path, home: Path) {
         runCatching { workspaces.git.head(worktree, home) }
@@ -5543,7 +5967,7 @@ class Orchestrator(
             else client.forceUpdateBranch(org, ws, branch, commit)
             val p = pull ?: client.findOpenPull(org, ws, branch) ?: client.createPull(org, ws, branch, defaultBranch, title, body)
             pull = p
-            if (!autoMerge) {
+            if (!autoMerge || ProtectedPaths.matches(dir)) {
                 pointerNotice(run, client, "info", "**Agern: submodule pointer** `$dir` → `${sha.take(12)}`: pull request ${p.htmlUrl} " +
                     "is open for a human to merge.")
                 return
@@ -5555,7 +5979,10 @@ class Orchestrator(
                 return
             }
             try {
-                client.squashMerge(org, ws, p.number, title)
+                // Only the commit Agern just made, into the default branch (docs/ARCHITECTURE.md §6 "What an approval covers").
+                val now = client.getPull(org, ws, p.number)
+                if (now?.base?.ref != defaultBranch) throw IllegalStateException("the pull request no longer targets $defaultBranch")
+                client.squashMerge(org, ws, p.number, title, expectedHeadSha = if (access.github.isFake) now.head.sha else commit)
                 bestEffort { client.deleteBranch(org, ws, branch) }
                 pointerNotice(run, client, "info", "**Agern: submodule pointer** `$dir` → `${sha.take(12)}`: merged pull request ${p.htmlUrl}.")
                 return
@@ -5630,7 +6057,7 @@ class Orchestrator(
     private fun autoUpdateAllowed(run: RunRecord, owner: UserRecord): Boolean =
         keepsUpToDate(run) && run.mergePolicy != MergePolicy.GITHUB && run.updateRounds < run.maxUpdateRounds &&
             run.branch != null && run.prNumber != null && owner.claudeCredEnc != null &&
-            java.nio.file.Files.isDirectory(worktreeOf(run))
+            workspaces.trees.isDirectory(worktreeOf(run))
 
     /** The run's update rounds, for the way forward a merge refusal names. */
     private fun rounds(run: RunRecord) = MigrationCheck.Rounds(run.updateRounds, run.maxUpdateRounds)
@@ -5745,18 +6172,21 @@ class Orchestrator(
 
     // ------------------------------------------------------------ prompts
 
-    private fun issueText(issue: GhIssue, comments: List<dk.egernet.factory.github.GhComment>) = buildString {
+    /** The issue as the agents see it, with text by outsiders marked and their comments left out ([OutsideText]). */
+    private fun issueText(issue: GhIssue, comments: List<dk.egernet.factory.github.GhComment>, owner: UserRecord) = buildString {
         append("Issue #${issue.number}: ${issue.title}\n")
         append("Kind: ${issueKindFromLabels(issue.labels.map { it.name })}")
         if (issue.labels.isNotEmpty()) append(" · Labels: ${issue.labels.joinToString(", ") { it.name }}")
         append(" · Author: @${issue.user?.login ?: "unknown"}\n\n")
-        append("<issue_body>\n${issue.body?.trim().orEmpty().ifEmpty { "(no description)" }}\n</issue_body>\n")
-        val human = comments.filter { !(it.body ?: "").startsWith("**Agern") }
+        append("<issue_body>\n${OutsideText.issue(issue, owner.githubLogin).trimEnd()}\n</issue_body>\n")
+        val (shown, leftOut) = OutsideText.comments(comments, owner.githubLogin)
+        val human = shown.filter { !(it.body ?: "").startsWith("**Agern") }
         if (human.isNotEmpty()) {
             append("\n<issue_comments>\n")
             human.takeLast(30).forEach { append("@${it.user?.login ?: "?"} (${it.createdAt}):\n${it.body?.trim()}\n\n") }
             append("</issue_comments>\n")
         }
+        append(OutsideText.leftOut(leftOut))
     }
 
     private fun specPrompt(c: RunContext) = """
@@ -6011,24 +6441,20 @@ class Orchestrator(
     private val warnedBlobs = ConcurrentHashMap<UUID, MutableSet<String>>()
 
     /**
-     * The check before a push of [run]'s branch in [worktree] (docs/ARCHITECTURE.md §6 "Project file guard"): the text
+     * The check before a push of [sha], HEAD of [run]'s [worktree], (docs/ARCHITECTURE.md §6 "Project file guard"): the text
      * why it must not be pushed when a new blob is one of the project files (the current ones or the run's snapshot), else
      * null. Large new files that are no project file get a `warn` event in [warnSession]. A failing check fails closed:
      * [StageFailed] for the push step. Blocking.
      */
-    private fun projectFileGuard(run: RunRecord, worktree: Path, baseRef: String, home: Path, warnSession: UUID?): String? {
+    private fun projectFileGuard(run: RunRecord, worktree: Path, sha: String, baseRef: String, home: Path, warnSession: UUID?): String? {
         val pf = projectFiles ?: return null
         val repo = filesRepo(run)
         try {
-            val blobs = workspaces.git.newBlobs(worktree, baseRef, home)
+            val blobs = workspaces.git.newBlobsOf(worktree, sha, baseRef, home)
             if (blobs.isEmpty()) return null
             val snapshot = pf.snapshotDir(repo, run.id)
-            val candidates = (
-                pf.files(repo).map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, pf.blobFile(repo, it.sha256)) } +
-                    run.projectFiles?.files.orEmpty().map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, snapshot.resolve(it.name)) }
-                ).filter { java.nio.file.Files.isRegularFile(it.file, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
-            val ids = ProjectFileGuard.toHash(blobs, candidates).associate { it.sha256 to workspaces.git.blobId(worktree, it.file, home) }
-            val matches = ProjectFileGuard.matches(blobs, candidates, ids)
+            val matches = projectFilesIn(blobs, worktree, home, current(repo) +
+                run.projectFiles?.files.orEmpty().map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, snapshot.resolve(it.name)) })
             if (matches.isNotEmpty()) {
                 log.warn("Run {}: not pushed, the branch contains {} project file(s)", run.id, matches.size)
                 return ProjectFileGuard.blockedText(matches)
@@ -6044,6 +6470,23 @@ class Orchestrator(
             log.warn("Run {}: the project file check before the push failed: {}", run.id, e.message)
             throw StageFailed(ProjectFileGuard.failedText(e.message), kind = FailureKind.STEP, step = FailedStep.PUSH, cause = e)
         }
+    }
+
+    /** The project's files as they are now, to compare with. */
+    private fun current(repo: String): List<ProjectFileGuard.Candidate> =
+        projectFiles?.let { pf -> pf.files(repo).map { ProjectFileGuard.Candidate(it.name, it.size, it.sha256, pf.blobFile(repo, it.sha256)) } }.orEmpty()
+
+    private fun projectFilesIn(blobs: List<dk.egernet.factory.git.NewBlob>, worktree: Path, home: Path, all: List<ProjectFileGuard.Candidate>): List<ProjectFileGuard.Match> {
+        val candidates = all.filter { java.nio.file.Files.isRegularFile(it.file, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+        val ids = ProjectFileGuard.toHash(blobs, candidates).associate { it.sha256 to workspaces.git.blobId(worktree, it.file, home) }
+        return ProjectFileGuard.matches(blobs, candidates, ids)
+    }
+
+    /** As [projectFileGuard], for the branch of a chat: why [sha] must not be pushed; a check that fails throws. Blocking. */
+    fun chatFileGuard(repo: String, worktree: Path, sha: String, baseRef: String, home: Path): String? {
+        val files = current(repo).ifEmpty { return null }
+        val matches = projectFilesIn(workspaces.git.newBlobsOf(worktree, sha, baseRef, home), worktree, home, files)
+        return if (matches.isEmpty()) null else ProjectFileGuard.blockedText(matches).substringBefore(", then use Retry") + ", then ask again."
     }
 
     /**

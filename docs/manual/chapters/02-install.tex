@@ -23,27 +23,37 @@ sudo apt install postgresql
 
 \section{Download, verify and install the package}\label{sec:install-deb}
 
-Every release of Agern on GitHub carries the package \texttt{agern\_<version>\_all.deb} and a file
-\texttt{SHA256SUMS} with its checksum.
+Every release of Agern on GitHub carries the package \texttt{agern\_<version>\_all.deb}, a file
+\texttt{MANIFEST} with its checksum, and \texttt{MANIFEST.sig}, the maintainers' signature of that file. Ask the
+maintainers for the fingerprint of their release key first, some other way than through GitHub.
 
 \begin{enumerate}
-  \item Download the checksums of the latest release and, from them, the package:
+  \item Download the manifest of the latest release, its signature and the public release key:
 \begin{lstlisting}
-cd /tmp
+cd "$(mktemp -d)"
 base=https://github.com/Egernet-CS/agern/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-deb=$(grep -o 'agern_[^ ]*_all\.deb' SHA256SUMS)
+curl -fsSLO "$base/MANIFEST"
+curl -fsSLO "$base/MANIFEST.sig"
+raw=https://raw.githubusercontent.com/Egernet-CS/agern
+curl -fsSLO "$raw/main/packaging/release-signers"
+\end{lstlisting}
+  \item Show the key's fingerprint and compare it with the one you were given. Stop if it differs:
+\begin{lstlisting}
+grep '^agern-release ' release-signers | cut -d' ' -f3- \
+  | ssh-keygen -lf -
+\end{lstlisting}
+  \item Check the signature. The command must print \texttt{Good "agern-release-manifest" signature}:
+\begin{lstlisting}
+ssh-keygen -Y verify -f release-signers -I agern-release \
+  -n agern-release-manifest -s MANIFEST.sig <MANIFEST
+\end{lstlisting}
+  \item Download the package and check it against the manifest. The last command must print the package
+    name followed by \texttt{OK}:
+\begin{lstlisting}
+deb=$(sed -n 's/^file=.* \(agern_[^ ]*_all\.deb\)$/\1/p' MANIFEST)
 curl -fsSLO "$base/$deb"
-\end{lstlisting}
-    If the first \cmd{curl} fails with \texttt{The requested URL returned error: 404}, Agern has no
-    tagged release yet. Take the rolling build of \texttt{main} instead (section~\ref{sec:version}),
-    and repeat the three \cmd{curl} lines with
-\begin{lstlisting}
-base=https://github.com/Egernet-CS/agern/releases/download/main-latest
-\end{lstlisting}
-  \item Verify the download. The command must print the package name followed by \texttt{OK}:
-\begin{lstlisting}
-sha256sum --check --ignore-missing SHA256SUMS
+sed -n 's/^file=\([0-9a-f]*\) [0-9]* /\1  /p' MANIFEST \
+  | sha256sum --check --ignore-missing
 \end{lstlisting}
   \item Install the package with \cmd{apt}, which also installs what it depends on (a Java runtime,
     \texttt{git}, \texttt{curl}) and what it recommends (PostgreSQL and \texttt{chromium}):
@@ -80,18 +90,20 @@ All configuration is \texttt{FACTORY\_\ldots} variables in \file{/etc/agern/ager
 \begin{lstlisting}
 sudoedit /etc/agern/agern.env
 \end{lstlisting}
-  \item Set these four lines, with your own values:
+  \item Set these five lines, with your own values:
 \begin{lstlisting}[style=conf]
 FACTORY_GITHUB_ORG=your-org
-FACTORY_PUBLIC_URL=http://agern.example.com:8080
+FACTORY_PUBLIC_URL=https://agern.example.com
+FACTORY_HOST=127.0.0.1
 FACTORY_ADMINS=alice
 FACTORY_AUTH=os
 \end{lstlisting}
     \begin{itemize}
       \item \envvar{FACTORY_GITHUB_ORG}: the GitHub organization whose repositories become the projects.
       \item \envvar{FACTORY_PUBLIC_URL}: exactly the address people will type into their browser,
-        here the server's name and Agern's port 8080. Requests from any other address are
-        refused, so \texttt{localhost} does not work from other machines (section~\ref{sec:public-url}).
+        with \texttt{https://}: nobody can sign in over plain HTTP from another machine. With
+        \envvar{FACTORY_HOST} Agern answers only the reverse proxy on this machine, which \cmd{sudo agern https setup agern.example.com} sets up
+        (section~\ref{sec:https}).
       \item \envvar{FACTORY_ADMINS}: the user names of the admins, separated by commas. Use the
         account you create in the next section.
       \item \envvar{FACTORY_AUTH}: how people sign in: \texttt{os} for accounts on this machine,
@@ -127,27 +139,24 @@ sudo usermod -aG shadow agern
     If you have a directory, use LDAP instead and skip this step (section~\ref{sec:users}).
 \end{enumerate}
 
-\section{Install the agents' tools}\label{sec:agent-tools}
+\section{Wait for the agent image}\label{sec:agent-tools}
 
-Agents are \texttt{claude} processes that use \texttt{git} (already installed) and the GitHub CLI
-\texttt{gh}. The UX and UI design reviewers also use a headless browser to take screenshots.
+Each agent runs in a container of its own, as the user \texttt{agern-runner}, who cannot read the server's files. The image
+with the agents' tools (Claude Code, \texttt{git}, \texttt{gh}, a headless browser) is built on this machine in the
+background after the installation. It downloads about 1~GB. Follow it with
 
-\begin{enumerate}
-  \item Install Claude Code for the \texttt{agern} user. It lands in
-    \file{/var/lib/agern/.local/bin}, which is on the service's \texttt{PATH}:
 \begin{lstlisting}
-sudo -u agern -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+journalctl -fu agern-agent-image
 \end{lstlisting}
-  \item Install the GitHub CLI and a browser with fonts:
-\begin{lstlisting}
-sudo apt install gh
-sudo apt install chromium fonts-noto-core
-\end{lstlisting}
-    On Ubuntu, \texttt{chromium} is only a launcher for the Chromium snap; \cmd{agern doctor}
-    tells you whether that works and suggests Google Chrome's package otherwise.
-\end{enumerate}
 
-Nobody signs in to \texttt{claude} or \texttt{gh} as the \texttt{agern} user. Each person's own
+A build that fails, for example because the connection dropped, is tried again by itself up to six times a day. To build
+it by hand:
+
+\begin{lstlisting}
+sudo agern agent-image build
+\end{lstlisting}
+
+Nobody signs in to \texttt{claude} or \texttt{gh} on the machine. Each person's own
 credentials are handed to the agents they start (chapter~\ref{ch:accounts}).
 
 \section{Check and start Agern}\label{sec:start}
@@ -159,8 +168,8 @@ sudo agern doctor
 \end{lstlisting}
     Each line starts with \texttt{ok}, \texttt{warn} or \texttt{FAIL}. A \texttt{FAIL} line says
     what is wrong and how to fix it, for example
-    \msg{FACTORY\_GITHUB\_ORG is not set} or a missing \texttt{claude} with the command that
-    installs it. The last line sums up, for example \texttt{no problems (2 warning(s))}. Fix every
+    \msg{FACTORY\_GITHUB\_ORG is not set} or a missing agent image with the command that
+    builds it. The last line sums up, for example \texttt{no problems (2 warning(s))}. Fix every
     \texttt{FAIL} and run the doctor again. Warnings are advice: \texttt{not running ('agern start')} is expected
     now.
   \item Start the service. The command waits until Agern answers:
@@ -181,7 +190,7 @@ Two-factor authentication is required for everyone. You need an authenticator ap
 
 \begin{enumerate}
   \item Open the address you set as \envvar{FACTORY_PUBLIC_URL} in your browser, for example
-    \url{http://agern.example.com:8080}. You see the sign-in page (figure~\ref{fig:login}).
+    \url{https://agern.example.com}. You see the sign-in page (figure~\ref{fig:login}).
   \item Enter your user name and password and choose \ui{Continue}.
   \item As this is your first sign-in, Agern asks you to \ui{Set up your authenticator}
     (figure~\ref{fig:enroll}). Scan the QR code with your app, or enter the key shown below it,
@@ -193,6 +202,10 @@ Two-factor authentication is required for everyone. You need an authenticator ap
 
 From now on every sign-in asks for your password and a current code from the app
 (\ui{Two-factor code}); \ui{Use a recovery code} takes one of the saved codes instead.
+
+Agern remembers the browser you signed in with. From any other one, and after 30 days without use, it asks for
+a code before it shows you anything: \msg{Agern does not know this computer}. What you
+typed is kept. \ui{Settings} lists your \ui{Known computers}; \ui{Forget} removes one at once.
 
 \screenshot[0.85\linewidth]{01-login-desktop}{The sign-in page. It names the GitHub organization and the ways to sign in.}{login}
 
@@ -212,4 +225,4 @@ Agern runs on your server as the service \texttt{agern.service}, with its own da
 are signed in as its first admin with two-factor authentication. As seen in
 figure~\ref{fig:enroll-phone}, the web UI works on a phone as well. Next, finish the
 configuration (HTTPS, users) in chapter~\ref{ch:configure}, or go straight to
-chapter~\ref{ch:accounts} to connect your accounts if plain HTTP on your LAN is fine for now.
+chapter~\ref{ch:accounts} to connect your accounts if the address already works over HTTPS.

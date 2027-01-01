@@ -1,0 +1,19 @@
+# Weekly rebuild of the image agents run in, for the distribution's security updates (agern-agent-image-refresh.timer).
+# Running agents keep the image they started from, and a build that fails leaves the working image in place. Three attempts,
+# then again next week; 'agern doctor' shows the image's age and the last failure.
+[Unit]
+Description=Agern - rebuild the agent image
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+After=network-online.target agern-runner.socket agern-agent-image.service
+Wants=network-online.target
+StartLimitIntervalSec=1d
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/agern agent-image build --refresh
+Restart=on-failure
+RestartSec=30min
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3600

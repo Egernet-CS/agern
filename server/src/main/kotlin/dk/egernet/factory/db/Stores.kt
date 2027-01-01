@@ -36,7 +36,14 @@ data class UserRecord(
     val totpLastStep: Long? = null, val totpFailures: Int = 0, val totpLockedUntil: Instant? = null,
     val githubTokenKind: String? = null, val githubTokenScopes: List<String>? = null,
     val imageProvider: String? = null, val imageModel: String? = null, val imageKeyEnc: ByteArray? = null,
+    /** An admin closed the account. */
+    val disabledAt: Instant? = null,
+    /** Since when the login provider says the account does not exist any more. */
+    val missingSince: Instant? = null,
 ) {
+    /** The account may be used: no session or token of any other is accepted (docs/ARCHITECTURE.md §4 "Removed users"). */
+    val active: Boolean get() = disabledAt == null && missingSince == null
+
     fun toDto() = UserDto(
         id = id.toString(), username = username, displayName = displayName, isAdmin = isAdmin,
         githubLogin = githubLogin, hasGithubToken = githubTokenEnc != null,
@@ -47,6 +54,7 @@ data class UserRecord(
         githubTokenScopes = if (githubTokenEnc != null) githubTokenScopes else null,
         imageProvider = if (imageKeyEnc != null) imageProvider else null,
         imageModel = if (imageKeyEnc != null) imageModel else null,
+        disabled = disabledAt != null, missing = missingSince != null,
     )
     fun owner() = OwnerDto(username, displayName)
     override fun toString() = "UserRecord($username)"
@@ -63,6 +71,7 @@ class UserStore(private val db: Db) {
         rs.getString("github_token_kind"),
         rs.getString("github_token_scopes")?.let { s -> s.split(',').filter { it.isNotEmpty() } },
         rs.getString("image_provider"), rs.getString("image_model"), rs.getBytes("image_key_enc"),
+        rs.instantOrNull("disabled_at"), rs.instantOrNull("missing_since"),
     )
 
     fun byId(id: UUID) = db.queryOne("SELECT * FROM users WHERE id = ?", id, map = ::map)
@@ -74,11 +83,58 @@ class UserStore(private val db: Db) {
         db.update(
             """INSERT INTO users(id, username, display_name, is_admin, last_login_at) VALUES (?, ?, ?, ?, now())
                ON CONFLICT (username) DO UPDATE SET display_name = EXCLUDED.display_name,
-                 is_admin = EXCLUDED.is_admin, last_login_at = now()""",
+                 is_admin = EXCLUDED.is_admin, last_login_at = now(), missing_since = NULL""",
             UUID.randomUUID(), username, displayName, isAdmin,
         )
         return byUsername(username)!!
     }
+
+    /**
+     * The account of a person whose password [auth] was just checked, created on their first login. Where the provider
+     * takes a name in any letter case, all spellings, and all names of one directory entry, are one account: a new one
+     * would have no second factor. Null when the provider does tell the case apart and another account differs only in
+     * that: which of the two people it is cannot be told. [isAdmin] decides on the account's own name.
+     */
+    fun signIn(auth: dk.egernet.factory.auth.AuthResult, isAdmin: (username: String) -> Boolean): UserRecord? = db.tx { c ->
+        fun rows(sql: String, vararg params: Any?): List<UserRecord> = c.prepare(sql, params).use { ps ->
+            ps.executeQuery().use { rs -> buildList { while (rs.next()) add(map(rs)) } }
+        }
+        fun run(sql: String, vararg params: Any?) = c.prepare(sql, params).use { it.executeUpdate() }
+        // Two first logins at once must not create two spellings.
+        c.prepare("SELECT pg_advisory_xact_lock(hashtext(lower(?)))", arrayOf(auth.username)).use { it.execute() }
+        // The one with a second factor first, then the oldest: a later spelling never replaces an enrolled account.
+        val sameName = rows("SELECT * FROM users WHERE lower(username) = lower(?) ORDER BY totp_enabled DESC, created_at, id", auth.username)
+        val found = when {
+            !auth.anyCase -> sameName.firstOrNull { it.username == auth.username } ?: if (sameName.isEmpty()) null else return@tx null
+            else -> auth.directoryDn?.let { rows("SELECT * FROM users WHERE directory_dn = ?", it).firstOrNull() } ?: sameName.firstOrNull()
+        }
+        val id = found?.id ?: UUID.randomUUID()
+        val name = found?.username ?: auth.username
+        if (found == null) run("INSERT INTO users(id, username, display_name) VALUES (?, ?, ?)", id, name, auth.displayName)
+        run(
+            "UPDATE users SET display_name = ?, is_admin = ?, last_login_at = now(), missing_since = NULL, directory_dn = COALESCE(?, directory_dn) WHERE id = ?",
+            auth.displayName, isAdmin(name), auth.directoryDn, id,
+        )
+        rows("SELECT * FROM users WHERE id = ?", id).single()
+    }
+
+    /** Accounts whose name differs from [username] at most in letter case, the one [signIn] would choose first. */
+    fun byUsernameAnyCase(username: String): UserRecord? =
+        db.queryOne("SELECT * FROM users WHERE lower(username) = lower(?) ORDER BY totp_enabled DESC, created_at, id", username, map = ::map)
+
+    fun isActive(id: UUID): Boolean =
+        db.queryOne("SELECT 1 AS x FROM users WHERE id = ? AND disabled_at IS NULL AND missing_since IS NULL", id) { true } ?: false
+
+    fun setDisabled(id: UUID, at: Instant?) = db.update("UPDATE users SET disabled_at = ? WHERE id = ?", at, id)
+
+    /** Records whether the login provider still knows the account; true when that changed. */
+    fun setMissing(id: UUID, since: Instant?): Boolean = db.update(
+        "UPDATE users SET missing_since = ? WHERE id = ? AND (missing_since IS NULL) <> (?::timestamptz IS NULL)", since, id, since,
+    ) > 0
+
+    /** Takes the admin right from everyone not named in [admins] any more; returns their names. */
+    fun demoteAdminsExcept(admins: Set<String>): List<String> = all().filter { u -> u.isAdmin && admins.none { it.equals(u.username, ignoreCase = true) } }
+        .onEach { db.update("UPDATE users SET is_admin = FALSE WHERE id = ?", it.id) }.map { it.username }
 
     /** [scopes]: classic token scopes (null = unknown, e.g. fine-grained); stored as a comma list. Not secret. */
     fun setGithub(id: UUID, login: String?, tokenEnc: ByteArray?, kind: String? = null, scopes: List<String>? = null) = db.update(
@@ -121,10 +177,19 @@ class UserStore(private val db: Db) {
 
     fun resetTotpFailures(id: UUID) = db.update("UPDATE users SET totp_failures = 0 WHERE id = ?", id)
 
-    /** Counts a failure; locks for [lockMinutes] when [maxFailures] is reached. Returns the lock end if now locked. */
-    fun recordTotpFailure(id: UUID, maxFailures: Int, lockMinutes: Long): Instant? {
-        db.update("UPDATE users SET totp_failures = totp_failures + 1 WHERE id = ?", id)
-        val until = Instant.now().plus(lockMinutes, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MILLIS)
+    /**
+     * Counts a try before its code is checked, so tries made at the same time cannot outnumber the limit. False when the
+     * account is locked or [maxFailures] tries are already counted.
+     */
+    fun beginTotpAttempt(id: UUID, maxFailures: Int, now: Instant): Boolean = db.update(
+        """UPDATE users SET totp_failures = totp_failures + 1
+           WHERE id = ? AND totp_failures < ? AND (totp_locked_until IS NULL OR totp_locked_until <= ?)""",
+        id, maxFailures, now,
+    ) == 1
+
+    /** Locks for [lockMinutes] when [maxFailures] tries are counted. Returns the lock end if this call locked. */
+    fun lockTotp(id: UUID, maxFailures: Int, lockMinutes: Long, now: Instant): Instant? {
+        val until = now.plus(lockMinutes, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MILLIS)
         return until.takeIf {
             db.update("UPDATE users SET totp_failures = 0, totp_locked_until = ? WHERE id = ? AND totp_failures >= ?", until, id, maxFailures) == 1
         }
@@ -136,7 +201,7 @@ class UserStore(private val db: Db) {
     )
 }
 
-class TwoFactorStore(private val db: Db) {
+class TwoFactorStore(private val db: Db, val auditLog: dk.egernet.factory.auth.AuditLog = dk.egernet.factory.auth.AuditLog(db)) {
     fun replaceRecoveryCodes(userId: UUID, hashes: List<String>) = db.tx { c ->
         c.prepare("DELETE FROM recovery_codes WHERE user_id = ?", arrayOf<Any?>(userId)).use { it.executeUpdate() }
         for (h in hashes) {
@@ -158,37 +223,108 @@ class TwoFactorStore(private val db: Db) {
 
     fun deleteRecoveryCodes(userId: UUID) = db.update("DELETE FROM recovery_codes WHERE user_id = ?", userId)
 
-    fun audit(userId: UUID?, username: String?, event: String, detail: String? = null, remote: String? = null) =
-        db.update("INSERT INTO auth_audit(user_id, username, event, detail, remote) VALUES (?, ?, ?, ?, ?)", userId, username, event, detail, remote)
+    fun audit(userId: UUID?, username: String?, event: String, detail: String? = null, remote: String? = null, session: UUID? = null) =
+        auditLog.record(userId, username, event, detail, remote, session)
 
     fun auditEvents(userId: UUID): List<String> = db.query("SELECT event FROM auth_audit WHERE user_id = ? ORDER BY id", userId) { it.getString("event") }
 }
 
 // ---------------------------------------------------------------- web sessions
 
-data class WebSession(val userId: UUID, val stage: String)
+/** One login of a browser. [id] names it in lists and logs; the cookie value itself is stored only as a hash. */
+data class WebSession(
+    val id: UUID, val userId: UUID, val stage: String, val createdAt: Instant, val lastUsedAt: Instant, val expiresAt: Instant,
+    val remote: String?, val userAgent: String?,
+    /** When this session last proved the second factor. */
+    val secondFactorAt: Instant?,
+)
 
 class WebSessionStore(private val db: Db) {
-    /** [stage]: `totp` / `enroll` (pending second factor, short-lived) or `full`. */
-    fun create(userId: UUID, cookieValue: String, stage: String) {
-        val ttl = if (stage == "full") Instant.now().plus(14, ChronoUnit.DAYS) else Instant.now().plus(10, ChronoUnit.MINUTES)
+    private fun hash(cookieValue: String) = dk.egernet.factory.security.Tokens.sha256Hex(cookieValue)
+
+    private fun map(rs: ResultSet) = WebSession(
+        rs.uuid("public_id"), rs.uuid("user_id"), rs.getString("stage"), rs.instant("created_at"), rs.instant("last_used_at"),
+        rs.instant("expires_at"), rs.getString("remote"), rs.getString("user_agent"), rs.instantOrNull("second_factor_at"),
+    )
+
+    fun create(cookieValue: String, s: WebSession) {
         db.update(
-            "INSERT INTO web_sessions(id, user_id, stage, expires_at) VALUES (?, ?, ?, ?)",
-            dk.egernet.factory.security.Tokens.sha256Hex(cookieValue), userId, stage, ttl,
+            """INSERT INTO web_sessions(id, public_id, user_id, stage, created_at, last_used_at, expires_at, remote, user_agent, second_factor_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            hash(cookieValue), s.id, s.userId, s.stage, s.createdAt, s.lastUsedAt, s.expiresAt, s.remote, s.userAgent, s.secondFactorAt,
         )
     }
 
-    fun find(cookieValue: String): WebSession? = db.queryOne(
-        "SELECT user_id, stage FROM web_sessions WHERE id = ? AND expires_at > now()",
-        dk.egernet.factory.security.Tokens.sha256Hex(cookieValue),
-    ) { WebSession(it.uuid("user_id"), it.getString("stage")) }
+    fun find(cookieValue: String, now: Instant, idleSince: Instant): WebSession? = db.queryOne(
+        "SELECT * FROM web_sessions WHERE id = ? AND expires_at > ? AND last_used_at > ?", hash(cookieValue), now, idleSince, map = ::map,
+    )
 
-    fun deleteAllFor(userId: UUID) = db.update("DELETE FROM web_sessions WHERE user_id = ?", userId)
+    fun get(id: UUID): WebSession? = db.queryOne("SELECT * FROM web_sessions WHERE public_id = ?", id, map = ::map)
 
-    fun delete(cookieValue: String) =
-        db.update("DELETE FROM web_sessions WHERE id = ?", dk.egernet.factory.security.Tokens.sha256Hex(cookieValue))
+    fun listFull(userId: UUID, now: Instant, idleSince: Instant): List<WebSession> = db.query(
+        "SELECT * FROM web_sessions WHERE user_id = ? AND stage = 'full' AND expires_at > ? AND last_used_at > ? ORDER BY last_used_at DESC, public_id",
+        userId, now, idleSince, map = ::map,
+    )
 
-    fun purgeExpired() = db.update("DELETE FROM web_sessions WHERE expires_at <= now()")
+    fun touch(id: UUID, at: Instant, remote: String?) =
+        db.update("UPDATE web_sessions SET last_used_at = ?, remote = COALESCE(?, remote) WHERE public_id = ? AND last_used_at < ?", at, remote, id, at)
+
+    fun setSecondFactor(id: UUID, at: Instant) = db.update("UPDATE web_sessions SET second_factor_at = ? WHERE public_id = ?", at, id)
+
+    fun delete(id: UUID): Boolean = db.update("DELETE FROM web_sessions WHERE public_id = ?", id) > 0
+
+    /** Every session of [userId], pending logins too, except [keep]; returns those removed. */
+    fun deleteAllFor(userId: UUID, keep: UUID? = null): List<WebSession> = db.query(
+        "DELETE FROM web_sessions WHERE user_id = ? AND (?::uuid IS NULL OR public_id <> ?) RETURNING *", userId, keep, keep, map = ::map,
+    )
+
+    /** Removes and returns what is over at [now] or was not used since [idleSince]. */
+    fun deleteExpired(now: Instant, idleSince: Instant): List<WebSession> =
+        db.query("DELETE FROM web_sessions WHERE expires_at <= ? OR last_used_at <= ? RETURNING *", now, idleSince, map = ::map)
+
+    /** The users with a session. */
+    fun userIds(): Set<UUID> = db.query("SELECT DISTINCT user_id FROM web_sessions") { it.uuid("user_id") }.toSet()
+}
+
+/** A browser the user proved with a code (docs/ARCHITECTURE.md §4 "Known computers"). */
+class KnownDevice(
+    val id: UUID, val userId: UUID, val keyId: String, val publicKey: ByteArray, val userAgent: String?, val remote: String?,
+    val createdAt: Instant, val provedAt: Instant, val lastUsedAt: Instant,
+)
+
+class KnownDeviceStore(private val db: Db) {
+    private fun map(rs: ResultSet) = KnownDevice(
+        rs.uuid("id"), rs.uuid("user_id"), rs.getString("key_id"), rs.getBytes("public_key"), rs.getString("user_agent"), rs.getString("remote"),
+        rs.instant("created_at"), rs.instant("proved_at"), rs.instant("last_used_at"),
+    )
+
+    /** Adds [d], or renews the row its user has for the key; true when it was added. */
+    fun put(d: KnownDevice): Boolean = db.query(
+        """INSERT INTO known_devices(id, user_id, key_id, public_key, user_agent, remote, created_at, proved_at, last_used_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (user_id, key_id) DO UPDATE SET user_agent = EXCLUDED.user_agent, remote = EXCLUDED.remote,
+             proved_at = EXCLUDED.proved_at, last_used_at = EXCLUDED.last_used_at
+           RETURNING id""",
+        d.id, d.userId, d.keyId, d.publicKey, d.userAgent, d.remote, d.createdAt, d.provedAt, d.lastUsedAt,
+    ) { it.uuid("id") }.single() == d.id
+
+    fun find(userId: UUID, keyId: String): KnownDevice? =
+        db.queryOne("SELECT * FROM known_devices WHERE user_id = ? AND key_id = ?", userId, keyId, map = ::map)
+
+    fun list(userId: UUID): List<KnownDevice> =
+        db.query("SELECT * FROM known_devices WHERE user_id = ? ORDER BY last_used_at DESC, id", userId, map = ::map)
+
+    fun touch(id: UUID, at: Instant, remote: String?) =
+        db.update("UPDATE known_devices SET last_used_at = ?, remote = COALESCE(?, remote) WHERE id = ? AND last_used_at < ?", at, remote, id, at)
+
+    fun delete(userId: UUID, id: UUID): KnownDevice? =
+        db.queryOne("DELETE FROM known_devices WHERE user_id = ? AND id = ? RETURNING *", userId, id, map = ::map)
+
+    fun deleteAllFor(userId: UUID, keepKey: String?): List<KnownDevice> =
+        db.query("DELETE FROM known_devices WHERE user_id = ? AND (?::text IS NULL OR key_id <> ?) RETURNING *", userId, keepKey, keepKey, map = ::map)
+
+    fun deleteExpired(unusedSince: Instant, provedBefore: Instant): List<KnownDevice> =
+        db.query("DELETE FROM known_devices WHERE last_used_at <= ? OR proved_at <= ? RETURNING *", unusedSince, provedBefore, map = ::map)
 }
 
 // ---------------------------------------------------------------- agent sessions
@@ -284,6 +420,10 @@ class SessionStore(private val db: Db) {
 
     fun clearClaudeSessionId(id: UUID) =
         db.update("UPDATE agent_sessions SET claude_session_id = NULL, updated_at = now() WHERE id = ?", id)
+    /** The session that started the Claude conversation [claudeSessionId] as a [kind]; null when there is none. */
+    fun firstOfConversation(claudeSessionId: String, kind: String): UUID? =
+        db.query("SELECT id FROM agent_sessions WHERE claude_session_id = ? AND kind = ? ORDER BY created_at LIMIT 1", claudeSessionId, kind) { it.getObject("id", UUID::class.java) }.firstOrNull()
+
 
     fun setUsage(id: UUID, cost: Double?, turns: Int?) =
         db.update("UPDATE agent_sessions SET cost_usd = ?, num_turns = ?, updated_at = now() WHERE id = ?", cost, turns, id)
@@ -455,7 +595,23 @@ data class RunRecord(
     val checksWatchUntil: Instant? = null,
     /** JSON of [dk.egernet.factory.RunReviewInfo]: what a review run reviews; null for every other kind. */
     val reviewJson: String? = null,
+    /** The commit and base branch the last review round looked at (docs/ARCHITECTURE.md §6 "What an approval covers"). */
+    val gateSha: String? = null,
+    val gateBase: String? = null,
+    /** The reviewers of that round are done. */
+    val gateReviewed: Boolean = false,
+    /** The commit and base branch the current approval covers; null without one. */
+    val approvedSha: String? = null,
+    val approvedBase: String? = null,
+    /** A person gave the approval after seeing which protected files the commit changes (§6 "Protected files"). */
+    val approvedProtected: Boolean = false,
+    /** JSON of [dk.egernet.factory.RunMergeTargetDto]: the target last shown to people. */
+    val mergeTargetJson: String? = null,
 ) {
+    /** [mergeTargetJson] decoded; null when there is none (or it cannot be read). */
+    val mergeTarget: dk.egernet.factory.RunMergeTargetDto?
+        get() = mergeTargetJson?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.RunMergeTargetDto.serializer(), it) }.getOrNull() }
+
     val isSync: Boolean get() = kind == dk.egernet.factory.RunKind.SYNC
 
     /** A review run of a pull request a person opened (docs/ARCHITECTURE.md §6 "Review runs"). */
@@ -620,7 +776,13 @@ internal val WAITABLE_STATUSES = setOf(RunStatus.QUEUED, RunStatus.SPEC, RunStat
 internal fun RunWait.toDto() = dk.egernet.factory.RunWaitDto(reason, since.iso(), nextAt.iso(), attempts, detail.ifBlank { "The network could not be reached" })
 
 /** [clock]: the time source of the checks watch shown on a run ([RunRecord.checksWatched]); tests use a controllable one. */
-class RunStore(private val db: Db, private val clock: java.time.Clock = java.time.Clock.systemUTC()) {
+class RunStore(
+    private val db: Db, private val clock: java.time.Clock = java.time.Clock.systemUTC(),
+    /** Applied to every error text before it is stored: it may quote the output of git or of an agent's container. */
+    private val redact: (String) -> String = { it },
+) {
+    val workflowReviews = WorkflowReviewStore(db)
+
     companion object {
         /** The error of a sync run a restart interrupted. */
         const val SYNC_RESTART_ERROR = "Server restarted while the release branch was being brought up to date; use \"Bring up to date\" again."
@@ -663,6 +825,10 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         checksWatchSha = rs.getString("checks_watch_sha"),
         checksWatchUntil = rs.instantOrNull("checks_watch_until"),
         reviewJson = rs.getString("review_text"),
+        gateSha = rs.getString("gate_sha"), gateBase = rs.getString("gate_base"), gateReviewed = rs.getBoolean("gate_reviewed"),
+        approvedSha = rs.getString("approved_sha"), approvedBase = rs.getString("approved_base"),
+        approvedProtected = rs.getBoolean("approved_protected"),
+        mergeTargetJson = rs.getString("merge_target"),
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -919,7 +1085,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
 
     /** A `running` update becomes [status] (`resolved`, `failed` or `cancelled`); false when it was not running any more. */
     fun finishUpdate(id: UUID, status: String, error: String? = null): Boolean = db.update(
-        "UPDATE run_updates SET status = ?, error = ?, ended_at = now() WHERE id = ? AND status = 'running'", status, error?.take(4000), id,
+        "UPDATE run_updates SET status = ?, error = ?, ended_at = now() WHERE id = ? AND status = 'running'", status, error?.let(redact)?.take(4000), id,
     ) == 1
 
     fun update(id: UUID): RunUpdateRecord? =
@@ -939,6 +1105,12 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         db.update("UPDATE runs SET builder_summary = ?, updated_at = now() WHERE id = ?", summary, id)
     fun setFailure(id: UUID, kind: String?, step: String?) =
         db.update("UPDATE runs SET failure_kind = ?, failed_step = ?, updated_at = now() WHERE id = ?", kind, step, id)
+
+    /** A run whose push waited for its workflow files goes on; false when it does not wait for that (any more). */
+    fun resumeAtPush(id: UUID): Boolean = db.update(
+        """UPDATE runs SET status = 'queued', error = NULL, failure_kind = NULL, failed_step = NULL, updated_at = now()
+           WHERE id = ? AND status = 'needs_human' AND failure_kind = 'workflows_unapproved'""", id,
+    ) == 1
 
     /** For a step retry: the stages a failure skipped (reviewers, approver) are pending again. */
     fun reopenSkippedStages(runId: UUID) = db.update(
@@ -1017,7 +1189,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         val n = db.update(
             """UPDATE runs SET status = ?, error = CASE WHEN ? THEN NULL ELSE COALESCE(?, error) END, updated_at = now(),
                ended_at = CASE WHEN ? THEN now() ELSE ended_at END WHERE id = ?""",
-            status, clearError, error, status in RunStatus.TERMINAL, id,
+            status, clearError, error?.let(redact), status in RunStatus.TERMINAL, id,
         )
         if (status !in WAITABLE_STATUSES) clearWait(id)
         return n
@@ -1027,7 +1199,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     fun setWait(id: UUID, since: Instant, nextAt: Instant, attempts: Int, detail: String) = db.update(
         """UPDATE runs SET wait_reason = 'network', wait_since = ?, wait_next_at = ?, wait_attempts = ?, wait_detail = ?, updated_at = now()
            WHERE id = ?""",
-        since, nextAt, attempts, detail.take(500), id,
+        since, nextAt, attempts, redact(detail).take(500), id,
     )
 
     fun clearWait(id: UUID) = db.update(
@@ -1058,7 +1230,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
     /** A `ready` run whose pull request was closed on GitHub becomes `cancelled` with [error]; `ended_at` stays. */
     fun readyToCancelled(id: UUID, error: String): Boolean = db.update(
         "UPDATE runs SET status = 'cancelled', error = ?, updated_at = now() WHERE id = ? AND status = 'ready'",
-        error, id,
+        redact(error), id,
     ) == 1
 
     /**
@@ -1148,6 +1320,40 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         return db.queryOne("SELECT checks_head_seen_at FROM runs WHERE id = ?", id) { it.instantOrNull("checks_head_seen_at") } ?: now
     }
 
+    /**
+     * A review round looks at [target] now: what it approves is bound to that commit and base branch, and any earlier
+     * approval ends (docs/ARCHITECTURE.md §6 "What an approval covers").
+     */
+    fun setGateTarget(id: UUID, target: dk.egernet.factory.RunMergeTargetDto) = db.update(
+        """UPDATE runs SET gate_sha = ?, gate_base = ?, gate_reviewed = FALSE, merge_target = ?, approved_sha = NULL, approved_base = NULL, approved_protected = FALSE
+           WHERE id = ?""",
+        target.headSha, target.base, mergeTargetParam(target), id,
+    )
+
+    /** The review round of [setGateTarget] is done: its target is shown as reviewed, unless people see a newer one by now. */
+    fun setGateReviewed(id: UUID) = db.update(
+        """UPDATE runs SET gate_reviewed = TRUE, merge_target = CASE
+             WHEN merge_target->>'headSha' = gate_sha AND merge_target->>'base' = gate_base THEN jsonb_set(merge_target, '{reviewed}', 'true')
+             ELSE merge_target END
+           WHERE id = ? AND gate_sha IS NOT NULL""",
+        id,
+    )
+
+    /** The target people see from now on; the approval and what was reviewed stay as they are. */
+    fun setMergeTarget(id: UUID, target: dk.egernet.factory.RunMergeTargetDto) =
+        db.update("UPDATE runs SET merge_target = ? WHERE id = ?", mergeTargetParam(target), id)
+
+    private fun mergeTargetParam(t: dk.egernet.factory.RunMergeTargetDto) =
+        JsonbParam(AppJson.encodeToString(dk.egernet.factory.RunMergeTargetDto.serializer(), t))
+
+    /** Binds the run's approval to commit [sha] into [base]; [protectedSeen]: it covers the commit's protected files too. */
+    fun setApproval(id: UUID, sha: String, base: String, protectedSeen: Boolean = false) =
+        db.update("UPDATE runs SET approved_sha = ?, approved_base = ?, approved_protected = ? WHERE id = ?", sha, base, protectedSeen, id)
+
+    /** The run's approval no longer holds. */
+    fun clearApproval(id: UUID) =
+        db.update("UPDATE runs SET approved_sha = NULL, approved_base = NULL, approved_protected = FALSE WHERE id = ?", id)
+
     /** Who approved the merge (null: the approver agent); kept for the merge comment after a wait or a restart. */
     fun setMergeApprovedBy(id: UUID, username: String?) =
         db.update("UPDATE runs SET merge_approved_by = ? WHERE id = ?", username, id)
@@ -1227,7 +1433,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         "UPDATE runs SET round = ?, follow_up_from = COALESCE(follow_up_from, ?), updated_at = now() WHERE id = ?", round, round, id,
     )
 
-    fun setError(id: UUID, error: String) = db.update("UPDATE runs SET error = ?, updated_at = now() WHERE id = ?", error, id)
+    fun setError(id: UUID, error: String) = db.update("UPDATE runs SET error = ?, updated_at = now() WHERE id = ?", redact(error), id)
 
     fun createStage(runId: UUID, role: String, round: Int, model: String): StageRecord {
         val id = UUID.randomUUID()
@@ -1325,7 +1531,10 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             updateOnDemand = r.updateOnDemand, overlaps = r.overlaps,
             partial = r.partial, partialSetBy = r.partialSetBy, delivery = r.delivery,
             projectFiles = r.projectFiles, escalation = r.escalation, checkReruns = r.checkReruns,
-            review = r.review?.toDto(),
+            review = r.review?.toDto(), mergeTarget = r.mergeTarget,
+            workflowReview = if (r.status != RunStatus.NEEDS_HUMAN) null else workflowReviews.get(r.id)?.takeIf { it.approvedBy == null }?.let { w ->
+                dk.egernet.factory.RunWorkflowReviewDto(w.key, w.base, w.headSha, w.files.map { dk.egernet.factory.RunWorkflowFileDto(it.path, it.change) }, w.diff != null)
+            },
         )
     }
 
@@ -1338,6 +1547,7 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
             it.uuid("id") to it.getString("kind")
         }
         for ((id, kind) in ids) {
+            closeOpenStages(id)
             // setStatus ends a network wait too: a waiting run is interrupted by a restart like any other.
             setStatus(
                 id, RunStatus.FAILED,
@@ -1346,7 +1556,6 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
                 else "Server restarted while the run was in progress; retry it to continue or start over.",
             )
             setFailure(id, dk.egernet.factory.FailureKind.RESTART, null)
-            closeOpenStages(id)
         }
         // An update round is not resumed after a restart: its run failed above, and its row ends with it.
         db.update(
@@ -1363,6 +1572,11 @@ class RunStore(private val db: Db, private val clock: java.time.Clock = java.tim
         val ids = db.query("SELECT id FROM runs WHERE review_state = 'running'") { it.uuid("id") }
         db.update("UPDATE runs SET review_state = 'required', updated_at = now() WHERE review_state = 'running'")
         db.query("SELECT id FROM runs WHERE status = 'needs_human'") { it.uuid("id") }.forEach { closeOpenStages(it) }
+        // Allowed, but the server stopped before the run went on: its owner is asked again.
+        db.update(
+            """UPDATE run_workflow_reviews SET approved_by = NULL, approved_at = NULL
+               WHERE run_id IN (SELECT id FROM runs WHERE status = 'needs_human' AND failure_kind = 'workflows_unapproved')""",
+        )
         stopRunningChecks("The server restarted")
         return ids
     }

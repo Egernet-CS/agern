@@ -111,6 +111,8 @@ class SandboxManager(
     private val readyPollMs: Long = 1000,
     /** The names of a repository's uploaded project files, lower-case (docs/ARCHITECTURE.md §5 "Project files"). */
     private val projectFileNames: (String) -> Set<String> = { emptySet() },
+    /** Where the work trees are; isolated ones are at the runner (docs/ARCHITECTURE.md §9 "Isolation"). */
+    private val trees: dk.egernet.factory.git.WorkTrees? = null,
 ) {
     private val log = LoggerFactory.getLogger(SandboxManager::class.java)
     private val sc: SandboxConfig get() = cfg.sandbox
@@ -752,6 +754,12 @@ class SandboxManager(
             rs.outputNote = "This review sandbox has no output directory (the run's working directory is unknown); screenshots cannot leave it."
             return
         }
+        if (root.startsWith(dk.egernet.factory.runner.WorkPaths.ROOT)) {
+            // At the runner every work tree has this directory beside it, out of the agents' reach.
+            rs.outputDir = root.resolve(REVIEW_OUTPUT_HOST)
+            rs.outputNote = null
+            return
+        }
         try {
             ImageService.ensureRunDir(root)
             rs.outputDir = SafeFiles.plainDirectories(root, ImageService.RUN_DIR, REVIEW_OUTPUT_DIR)
@@ -1094,12 +1102,13 @@ class SandboxManager(
         val repoDir = rs.definitionRepo
         val home = rs.gitHome
         if (ref == null || repoDir == null || home == null) return Prepared.Failed(UNKNOWN_COMMIT)
-        val export = cfg.dataDir.resolve("sandbox-prepare").resolve(UUID.randomUUID().toString())
+        val isolated = trees?.isolated == true
+        val export = if (isolated) dk.egernet.factory.runner.WorkPaths.exportOf(repoDir) else cfg.dataDir.resolve("sandbox-prepare").resolve(UUID.randomUUID().toString())
         fun gone() = rs.released || rs.generation.get() != generation
         try {
             val sha = try {
                 withContext(Dispatchers.IO) {
-                    java.nio.file.Files.createDirectories(export.parent)
+                    if (!isolated) java.nio.file.Files.createDirectories(export.parent)
                     git.exportTree(repoDir, ref, export, home).also {
                         if (it != ref) throw IllegalStateException("git exported $it instead of the pinned commit")
                     }
@@ -1176,7 +1185,7 @@ class SandboxManager(
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { rt.removeContainers(listOf(name)) }.onFailure { log.warn("Removing preparation container {} failed: {}", name, it.message) }
                 runCatching { rt.removeNetwork(name) }.onFailure { log.warn("Removing preparation network {} failed: {}", name, it.message) }
-                runCatching { export.toFile().deleteRecursively() }
+                runCatching { if (isolated) trees!!.delete(export) else SafeFiles.deleteTree(export) }
             }
             rs.preparing -= name
         }
@@ -1275,6 +1284,11 @@ class SandboxManager(
         if (had) announce(rs, "removed")
         val out = rs.outputDir ?: return
         rs.outputDir = null
+        val at = trees?.takeIf { it.isolated }
+        if (at != null) {
+            runCatching { at.delete(out) }.onFailure { log.warn("Deleting the review output of run {} failed: {}", rs.runId, it.message) }
+            return
+        }
         // Only the directory this sandbox created, and only while `.agern-run` is still a real directory (no symlink).
         runCatching {
             val runDir = out.parent

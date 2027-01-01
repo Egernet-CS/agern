@@ -4,9 +4,9 @@
 # remove: the program is gone; configuration, data, the 'agern' user and the database stay.
 # purge:  also removes /etc/agern/agern.env (a copy is saved first in /var/backups, because the
 #         master key in it is needed to read the credentials stored in the database),
-#         /var/cache/agern, the sandbox container storage /var/lib/agern/containers (images and
-#         cache volumes; rm without following symlinks, one file system) and the 'agern' user
-#         and group (userdel also drops its subordinate uid/gid ranges). The rest of the data
+#         /var/cache/agern, /var/lib/agern-runner (images, containers, work trees; rm without
+#         following symlinks, one file system) and the users 'agern' and 'agern-runner' with their
+#         groups (userdel also drops the subordinate uid/gid ranges). The rest of the data
 #         directory /var/lib/agern and the PostgreSQL database are never deleted by the package.
 set -e
 
@@ -17,12 +17,13 @@ reload() {
     rm -f /etc/systemd/system/multi-user.target.wants/agern.service \
         /etc/systemd/system/timers.target.wants/agern-upgrade.timer \
         /etc/systemd/system/paths.target.wants/agern-upgrade.path \
-        /etc/systemd/system/sockets.target.wants/agern-sandbox.socket \
-        /etc/systemd/system/timers.target.wants/agern-sandbox-prune.timer
+        /etc/systemd/system/sockets.target.wants/agern-runner.socket \
+        /etc/systemd/system/timers.target.wants/agern-runner-prune.timer \
+        /etc/systemd/system/timers.target.wants/agern-agent-image-refresh.timer
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl reset-failed agern.service agern-upgrade.service agern-upgrade.path agern-sandbox.service agern-sandbox.socket \
-            agern-sandbox-prune.service >/dev/null 2>&1 || true
+        systemctl reset-failed agern.service agern-upgrade.service agern-upgrade.path agern-runner.service agern-runner.socket \
+            agern-runner-prune.service agern-runner-firewall.service agern-runner-firewall.path agern-agent-image.service agern-agent-image-refresh.service >/dev/null 2>&1 || true
     fi
 }
 
@@ -47,16 +48,29 @@ case "$1" in
         rm -f /etc/agern/.agern.env.*
         rmdir /etc/agern 2>/dev/null || true
         rm -rf /var/cache/agern
-        # The sandbox storage: images, containers and per-project cache volumes of the agern user's
-        # rootless Podman. Its files belong to the agern user's subordinate ids, which only root can
-        # delete; nothing else in the data directory is touched. A symlink is removed, not followed.
-        storage="$DATA_DIR/containers"
-        if [ -L "$storage" ]; then
-            rm -f "$storage"
-        elif [ -d "$storage" ]; then
-            echo "agern: removing the sandbox container storage $storage (images and cache volumes)"
-            rm -rf --one-file-system "$storage" || echo "agern: warning: could not remove all of $storage"
+        # Everything of the runner: images, containers and work trees. The files belong to agern-runner's
+        # subordinate ids, which only root can delete. A symlink is removed, not followed. The work trees are
+        # clones; what agents had not pushed yet goes with them.
+        rm -f /etc/agern/runner.env
+        rmdir /etc/agern 2>/dev/null || true
+        for storage in /var/lib/agern-runner "$DATA_DIR/containers"; do
+            if [ -L "$storage" ]; then
+                rm -f "$storage"
+            elif [ -d "$storage" ] && mountpoint -q "$storage" 2>/dev/null; then
+                # A file system of its own (docs/INSTALL-LINUX.md, section 5): emptied, but still mounted.
+                echo "agern: emptying $storage"
+                find "$storage" -xdev -mindepth 1 -delete || echo "agern: warning: could not remove all of $storage"
+                chown root:root "$storage" && chmod 0755 "$storage"
+            elif [ -d "$storage" ]; then
+                echo "agern: removing $storage"
+                rm -rf --one-file-system "$storage" || echo "agern: warning: could not remove all of $storage"
+            fi
+        done
+        if getent passwd agern-runner >/dev/null 2>&1; then
+            userdel agern-runner >/dev/null 2>&1 || echo "agern: warning: could not delete user agern-runner (still running processes?)"
         fi
+        if getent group agern-runner >/dev/null 2>&1; then groupdel agern-runner >/dev/null 2>&1 || true; fi
+        nft delete table inet agern_runner >/dev/null 2>&1 || true
         uid=""
         if getent passwd agern >/dev/null 2>&1; then
             uid=$(id -u agern)
@@ -65,10 +79,13 @@ case "$1" in
         if getent group agern >/dev/null 2>&1; then
             groupdel agern >/dev/null 2>&1 || true
         fi
-        echo "agern: purged the configuration, the package cache and the agern user."
+        if head -n 1 /etc/caddy/Caddyfile 2>/dev/null | grep -q "Written by 'agern https setup'"; then
+            echo "agern: Caddy still has the configuration 'agern https setup' wrote: /etc/caddy/Caddyfile"
+        fi
+        echo "agern: purged the configuration, the package cache, the runner's data and both users."
         echo "agern: left in place (delete them yourself if you mean it):"
         if [ -d "$DATA_DIR" ]; then
-            echo "  - $DATA_DIR (workspaces and per-user homes${uid:+, owned by the former uid $uid}): rm -rf $DATA_DIR"
+            echo "  - $DATA_DIR (the server's data${uid:+, owned by the former uid $uid}): rm -rf $DATA_DIR"
         fi
         if [ -n "$db_url" ]; then
             echo "  - the database $db_url (sudo -u postgres dropdb <name>; dropuser <role>)"

@@ -1,0 +1,4 @@
+# The directory of the server's MCP socket (docs/ARCHITECTURE.md §9 "Isolation"); installed as /usr/lib/tmpfiles.d/agern.conf.
+# The outer directory lets in the server and the runner only. The runner mounts the inner one into agent containers.
+d /run/agern-mcp 0750 agern agern-runner -
+d /run/agern-mcp/mcp 0755 agern agern -

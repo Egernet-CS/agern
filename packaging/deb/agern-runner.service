@@ -1,0 +1,70 @@
+# Agern runner: starts agents and build sandboxes in rootless Podman containers. Installed by the
+# agern .deb as /usr/lib/systemd/system/agern-runner.service; started through agern-runner.socket.
+# Local changes: `systemctl edit agern-runner`; settings: /etc/agern/runner.env.
+#
+# It runs as a user of its own, agern-runner, which owns the containers, their images and every work
+# tree, and which can read nothing of the server's: not its configuration, its data or its database.
+# The server (user agern) holds the secrets, has no containers and reaches this unit only through the
+# socket. See docs/ARCHITECTURE.md §9 "Isolation".
+#
+# This unit cannot have NoNewPrivileges or an empty capability bounding set: rootless Podman sets up
+# user namespaces with newuidmap/newgidmap, which work by file capabilities. The containers get both.
+# ProtectProc=, ProtectKernelTunables= and the like would keep the containers from mounting /proc.
+#
+# Delegate=yes: the containers get cgroups with their limits below this unit. Stopping it stops every
+# container; MemoryMax=/CPUQuota= set here (systemctl edit) cap all of them together.
+[Unit]
+Description=Agern runner - agents and sandboxes in containers
+Documentation=https://github.com/Egernet-CS/agern/blob/main/docs/INSTALL-LINUX.md
+Requires=agern-runner.socket
+After=agern-runner.socket network-online.target nftables.service
+Wants=network-online.target agern-runner-firewall.path
+
+[Service]
+Type=exec
+User=agern-runner
+Group=agern-runner
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+StateDirectory=agern-runner
+StateDirectoryMode=0700
+RuntimeDirectory=agern-runner-podman
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/agern-runner-podman
+Environment=HOME=/var/lib/agern-runner
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Environment=CONTAINERS_CONF=/usr/share/agern/runner/containers.conf
+Environment=CONTAINERS_STORAGE_CONF=/usr/share/agern/runner/storage.conf
+EnvironmentFile=-/etc/agern/runner.env
+WorkingDirectory=/var/lib/agern-runner
+# netavark starts a network's DNS server through 'systemd-run --user' when /run/systemd/system exists;
+# this user has no session bus. Hidden, it starts it directly. Bound back in: the journal's socket and
+# systemd-resolved's directory, which /etc/resolv.conf may point into ('-' = only if it exists).
+TemporaryFileSystem=/run/systemd:ro
+BindReadOnlyPaths=/run/systemd/journal -/run/systemd/resolve
+# The user has no right to these anyway.
+InaccessiblePaths=-/etc/agern -/var/lib/agern -/var/cache/agern -/run/postgresql -/run/docker.sock
+ProtectHome=true
+PrivateTmp=true
+# '+': as root. Podman 4.3 needs /var/lib/cni to exist. runner-firewall keeps this user's processes, and
+# so the containers, from this host and every private address; without those rules the runner does not start.
+ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /var/lib/cni
+ExecStartPre=+/usr/lib/agern/runner-firewall
+ExecStart=/usr/lib/agern/runner-start
+Delegate=yes
+KillMode=control-group
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+SuccessExitStatus=143
+UMask=0022
+LimitNOFILE=65536
+LimitCORE=0
+# Under memory pressure the kernel ends agents before the server or PostgreSQL, and those get the CPU first.
+OOMScoreAdjust=500
+CPUWeight=50
+IOWeight=50
+
+# No [Install]: started by agern-runner.socket.

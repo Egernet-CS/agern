@@ -20,6 +20,8 @@ data class McpGrant(
      * the tools"). Fixed by the server when the grant is issued, never taken from a tool's arguments.
      */
     val sandboxScope: SandboxScope = SandboxScope.BUILD,
+    /** False for a personal token without that right: [McpRegistry.STARTS_WORK] is refused. */
+    val mayStartWork: Boolean = true,
 )
 
 /**
@@ -36,7 +38,7 @@ class McpRegistry {
     private val grants = ConcurrentHashMap<String, McpGrant>()
 
     fun issue(grant: McpGrant): String {
-        val token = Tokens.random(32)
+        val token = PREFIX + Tokens.random(32)
         grants[Tokens.sha256Hex(token)] = grant
         return token
     }
@@ -48,19 +50,29 @@ class McpRegistry {
     }
 
     companion object {
+        /** Makes a process token recognisable wherever it turns up ([dk.egernet.factory.security.Redactor]). */
+        const val PREFIX = "agern_mcp_"
         val CHAT_TOOLS = setOf(
             "factory_list_issues", "factory_get_issue", "factory_create_issue", "factory_start_run", "factory_start_review_run",
             "factory_list_runs",
             "factory_get_run", "factory_approve_run", "factory_cancel_run", "factory_send_to_agent", "factory_request_software",
             "factory_list_releases", "factory_create_release", "factory_assign_issues", "factory_unassign_issues",
-            "factory_approve_release", "factory_generate_image", "factory_list_project_files",
+            "factory_approve_release", "factory_confirmation_status", "factory_generate_image", "factory_list_project_files",
+            "factory_list_pulls", "factory_get_pull", "factory_fetch", "factory_push_branch", "factory_open_pull",
         )
         /**
          * What a personal token offers (docs/ARCHITECTURE.md §7 "Personal tokens"): the chat tools without the image tool,
          * which depends on a chat session (files on the server, selection in the chat, a budget per chat message), and
-         * without the project files tool, whose paths are on the Agern server (docs/ARCHITECTURE.md §5 "Project files").
+         * without the project files tool, whose paths are on the Agern server (docs/ARCHITECTURE.md §5 "Project files"), and
+         * without the tools that work on a session's checkout.
          */
-        val PERSONAL_TOOLS = CHAT_TOOLS - "factory_generate_image" - "factory_list_project_files"
-        val STAGE_TOOLS = setOf("factory_get_issue", "factory_request_software", "factory_list_project_files")
+        val PERSONAL_TOOLS = CHAT_TOOLS - "factory_generate_image" - "factory_list_project_files" - "factory_fetch" - "factory_push_branch" - "factory_open_pull"
+        /** What sets agents to work, or changes what they work on, without anybody confirming it in the web UI. */
+        val STARTS_WORK = setOf(
+            "factory_start_run", "factory_start_review_run", "factory_send_to_agent", "factory_assign_issues", "factory_unassign_issues",
+        )
+        val STAGE_TOOLS = setOf(
+            "factory_get_issue", "factory_list_pulls", "factory_get_pull", "factory_fetch", "factory_request_software", "factory_list_project_files",
+        )
     }
 }

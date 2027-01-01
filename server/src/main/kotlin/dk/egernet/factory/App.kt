@@ -58,11 +58,13 @@ class Services(
     val github: GitHub,
     val git: GitOps,
     val launcher: AgentLauncher,
+    /** Set when agents run at the runner; null: on this host (development and tests). */
+    val runner: dk.egernet.factory.runner.RunnerClient? = null,
     val auth: AuthService = AuthService.fromConfig(cfg),
     val loginThrottle: dk.egernet.factory.auth.LoginThrottle = dk.egernet.factory.auth.LoginThrottle(),
     /** The container runtime for sandboxes; null (sandboxes off) unless FACTORY_SANDBOX names one. */
     val sandboxRuntime: SandboxRuntime? = when (cfg.sandbox.mode) {
-        "podman" -> PodmanRuntime(cfg.sandbox)
+        "podman" -> runner?.let { dk.egernet.factory.runner.RunnerSandboxRuntime(it, dk.egernet.factory.runner.RunnerFiles(it, cfg.dataDir)) } ?: PodmanRuntime(cfg.sandbox)
         "fake" -> dk.egernet.factory.sandbox.DevFakeSandboxRuntime()
         else -> null
     },
@@ -106,17 +108,33 @@ class Services(
         LoggerFactory.getLogger("dk.egernet.factory").error("A background task failed", e)
         runCatching { onBackgroundFailure?.invoke(e) }
     })
-    val box = SecretBox(cfg.masterKey)
+    /** Knows the secrets in use: those of the configuration from the start, every other one once it is decrypted. */
+    val redactor = dk.egernet.factory.security.Redactor().apply {
+        register(cfg.masterKey)
+        register(cfg.dbPassword)
+        register(cfg.ldap.bindPassword)
+    }
+    // Second-factor secrets are never in use outside this process.
+    val box = SecretBox(cfg.masterKey) { about, secret -> if (!about.startsWith("totp:")) redactor.register(secret) }
     val users = UserStore(db)
-    val webSessions = WebSessionStore(db)
+    private val webSessionStore = WebSessionStore(db)
+    val webSessions = dk.egernet.factory.auth.WebSessions(cfg, webSessionStore, clock)
+    val deviceCookies = dk.egernet.factory.auth.DeviceCookies(cfg.masterKey) { clock.instant() }
+    /** The browsers that may change something (docs/ARCHITECTURE.md §4 "Known computers"). */
+    val knownDevices = dk.egernet.factory.auth.KnownDevices(dk.egernet.factory.db.KnownDeviceStore(db), clock)
     val sessions = SessionStore(db)
     val events = EventStore(db)
-    val runs = RunStore(db, clock)
+    val runs = RunStore(db, clock) { redactor.redact(it) }
     val settings = SettingsStore(db)
     val softwareRequests = SoftwareRequestStore(db)
-    val twoFactorStore = TwoFactorStore(db)
-    val twoFactor = TwoFactorService(users, twoFactorStore, box)
-    val access = Access(cfg, users, box, github)
+    val auditLog = dk.egernet.factory.auth.AuditLog(db, redactor::redact)
+    val twoFactorStore = TwoFactorStore(db, auditLog)
+    val twoFactor = TwoFactorService(users, twoFactorStore, box, loginThrottle)
+    val repositoryStore = dk.egernet.factory.db.RepositoryStore(db)
+    val repositories = dk.egernet.factory.github.Repositories(repositoryStore, clock) { r ->
+        auditLog.record(null, null, "repository_blocked", "${r.name}: GitHub id ${r.githubId ?: "not recorded"} -> ${r.blockedId}")
+    }
+    val access = Access(cfg, users, box, github, repositories)
     /** `GET /api/github/status`: official status, recorded outcomes, verdict and rate limits. */
     val githubStatus = dk.egernet.factory.github.GitHubStatusService(
         githubHealth, dk.egernet.factory.github.OfficialGitHubStatus(cfg.githubStatusUrl, clock), access, clock,
@@ -130,8 +148,20 @@ class Services(
     val bus = EventBus()
     val mcpRegistry = McpRegistry()
     val prompts = Prompts(cfg.githubOrg)
-    val workspaces = Workspaces(cfg, git, github)
-    val attachments = dk.egernet.factory.agent.Attachments(cfg, dk.egernet.factory.db.AttachmentStore(db))
+    private val runnerFiles = runner?.let { dk.egernet.factory.runner.RunnerFiles(it, cfg.dataDir) }?.also { f ->
+        fun later(what: String, block: () -> Unit) {
+            scope.launch(Dispatchers.IO) {
+                runCatching(block).onFailure { LoggerFactory.getLogger(Services::class.java).warn("{} at the runner failed: {}", what, it.message) }
+            }
+        }
+        projectFiles.onCurrent = { repo -> later("Updating the project files of $repo") { f.publish(projectFiles.root.resolve(repo).resolve("current")) } }
+        projectFiles.onSnapshotRemoved = { repo, id -> later("Removing project files of run $id") { f.removeSet(repo, id.toString()) } }
+    }
+    val trees: dk.egernet.factory.git.WorkTrees = runner?.let { dk.egernet.factory.runner.RunnerWorkTrees(it) } ?: dk.egernet.factory.git.HostWorkTrees(cfg.agentPath)
+    val workspaces = Workspaces(cfg, git, github, trees).also { w ->
+        runner?.let { r -> w.removeHome = { work, home -> r.call(dk.egernet.factory.runner.HomeRemove(dk.egernet.factory.runner.WorkPaths.work(work), home.toString())) } }
+    }
+    val attachments = dk.egernet.factory.agent.Attachments(cfg, dk.egernet.factory.db.AttachmentStore(db)).also { it.runnerFiles = runnerFiles }
     val preferences = dk.egernet.factory.db.PreferenceStore(db, settings)
     val usage = dk.egernet.factory.db.ClaudeUsageStore(db, clock)
     /** Time and cost of runs and releases (docs/ARCHITECTURE.md §6 "Time and cost"). */
@@ -146,7 +176,8 @@ class Services(
         workspaceDefs, projectBranches,
         // Deploy tools only for chats, and only when switched on (never in McpRegistry.CHAT_TOOLS, so personal tokens cannot inherit them).
         chatExtraTools = if (cfg.deploy.enabled && deployTransport != null) dk.egernet.factory.deploy.DeployManager.TOOLS else emptySet(),
-        chatProjectFiles = { repo -> projectFiles.currentDir(repo) })
+        chatProjectFiles = { repo -> projectFiles.currentDir(repo) },
+        redactor = redactor)
     val sandboxes = SandboxManager(
         cfg, sandboxRuntime, SandboxApprovalStore(db), runs, access, git, scope,
         publishSystem = { sessionId, payload -> agents.publish(sessionId, "system", payload) },
@@ -158,12 +189,14 @@ class Services(
             { repo -> fake.fileOf(repo, dk.egernet.factory.sandbox.SANDBOX_FILE) }
         },
         projectFileNames = { repo -> projectFiles.files(repo).map { it.name.lowercase() }.toSet() },
+        trees = trees,
     )
     val deploys = dk.egernet.factory.deploy.DeployManager(
         cfg, deployTransport, dk.egernet.factory.db.DeployKeyStore(db), dk.egernet.factory.db.DeployApprovalStore(db), access, box, scope,
         publishSystem = { sessionId, payload -> agents.publish(sessionId, "system", payload) },
         chatDir = { owner, repo -> workspaces.mainDir(owner.username, repo) },
         approvers = { adminApprovers() },
+        trees = trees,
     )
     val sandboxVms = dk.egernet.factory.sandboxvm.SandboxVmManager(
         cfg, sandboxVmTransport, dk.egernet.factory.db.DeployKeyStore(db), box, dk.egernet.factory.db.SandboxVmApprovalStore(db),
@@ -186,13 +219,14 @@ class Services(
         imageProviders ?: (
             listOf(
                 dk.egernet.factory.images.OpenAiImageProvider(), dk.egernet.factory.images.GeminiImageProvider(),
-                dk.egernet.factory.images.CodexImageProvider(cfg.codexBin, cfg.agentPath, cfg.dataDir.resolve("codex")),
+                dk.egernet.factory.images.CodexImageProvider(cfg.codexBin, cfg.agentPath, cfg.dataDir.resolve("codex"),
+                    host = runner?.let { r -> { dk.egernet.factory.runner.RunnerCodexCall(r) } }),
             ) + if (cfg.fakeGithub) listOf(dk.egernet.factory.images.DevFakeImageProvider()) else emptyList()
             ),
         dk.egernet.factory.db.ImageStore(db), users, sessions, runs, access, box, workspaces,
         publishEvent = { sessionId, type, payload -> agents.publish(sessionId, type, payload) },
         clock = clock,
-    )
+    ).also { it.runnerFiles = runnerFiles }
     /** Codex device logins; null when the catalogue has no Codex provider (the login routes then answer 409). */
     val codexLogins: dk.egernet.factory.images.CodexLogins? =
         (images.provider("codex") as? dk.egernet.factory.images.CodexImageProvider)?.let {
@@ -238,11 +272,68 @@ class Services(
     /** Personal MCP tokens (docs/ARCHITECTURE.md §7 "Personal tokens"). */
     val mcpTokens = dk.egernet.factory.db.McpTokenStore(db)
     /** Checks the bearer of `POST /mcp`; its `limiter` throttles unknown bearers per client address. */
-    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, clock)
-    val mcp = McpServer(
-        mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
-        projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
+    val mcpAuth = dk.egernet.factory.mcp.McpAuthenticator(mcpRegistry, mcpTokens, users, access, twoFactorStore, cfg.githubOrg, cfg.twoFactorRequired, clock)
+    /** What agents need of GitHub that takes a credential (docs/ARCHITECTURE.md §7 "Branches of a chat"). */
+    val agentGit = dk.egernet.factory.agent.AgentGit(
+        cfg, access, workspaces, dk.egernet.factory.db.ChatBranchStore(db), projectBranches, workspaceDefs, agents::stageTree, orchestrator::chatFileGuard,
     )
+    /** What MCP credentials may only ask for (docs/ARCHITECTURE.md §7 "Confirmations"). */
+    val confirmations = Confirmations(
+        dk.egernet.factory.db.ConfirmationStore(db), users, factory, releases, orchestrator, deploys, scope, cfg.publicUrl, clock, redactor::redact, agentGit,
+    )
+    val mcp = McpServer(
+        confirmations, mcpRegistry, users, sessions, factory, releases, BuildInfo.version, sandboxes, screenshots, images, mcpAuth, cfg, deploys, sandboxVms,
+        projectFiles = { grant -> kotlinx.coroutines.withContext(Dispatchers.IO) { orchestrator.projectFilesTool(grant.runId, grant.repo) } },
+        agentGit = agentGit,
+    )
+
+    val accounts = dk.egernet.factory.auth.Accounts(cfg, auth, users, webSessions, webSessionStore, knownDevices, mcpTokens, auditLog, clock) { accountEnded(it) }
+
+    /** What ends with a closed account: its web sessions, its known computers and every agent running in its name. */
+    fun accountEnded(userId: java.util.UUID) {
+        webSessions.endAll(userId)
+        val computers = knownDevices.removeAll(userId)
+        if (computers > 0) auditLog.record(userId, users.byId(userId)?.username, "device_removed", "$computers: account closed")
+        agents.stopAllOf(userId)
+        codexLogins?.cancel(userId)
+    }
+
+    /**
+     * An admin's decision about a name that now belongs to another repository (docs/ARCHITECTURE.md §4 "Repository
+     * identity"): [same] keeps everything for it; otherwise the old data is put aside and the repository starts empty.
+     * [githubId]: the repository the admin decided about.
+     */
+    fun decideRepository(name: String, githubId: Long, same: Boolean) {
+        val r = repositories.get(name)?.takeIf { it.blockedId != null } ?: throw notFound("Nothing to decide about '$name'")
+        if (r.blockedId != githubId) throw conflict("'${r.name}' belongs to yet another repository by now; reload the page")
+        if (same) {
+            repositories.adopt(r.name, githubId)
+        } else {
+            agents.stopAllIn(r.name)
+            if (agents.liveCountByRepo().any { it.key.equals(r.name, ignoreCase = true) } || repositoryStore.busy(r.name)) {
+                throw conflict("Work on '${r.name}' is still ending. Try again in a moment, or cancel its runs first.", "repository_busy")
+            }
+            val archived = "${r.name.take(70)}.replaced-${clock.instant().epochSecond}"
+            // Directories first: a failure leaves the name blocked, never the new repository with an old clone.
+            val moved = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
+            val renamed = ArrayList<Pair<java.nio.file.Path, java.nio.file.Path>>()
+            try {
+                for (dir in workspaces.dirsOf(r.name) + projectFiles.root.resolve(r.name)) {
+                    if (!java.nio.file.Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                    val to = dir.resolveSibling(archived)
+                    java.nio.file.Files.move(dir, to)
+                    moved += dir to to
+                }
+                for (t in workspaces.treesOf(r.name, archived)) { trees.rename(t.first, t.second); renamed += t }
+                repositories.separate(r.name, archived, githubId)
+            } catch (e: Exception) {
+                for ((from, to) in renamed.asReversed()) runCatching { trees.rename(to, from) }
+                for ((from, to) in moved.asReversed()) runCatching { java.nio.file.Files.move(to, from) }
+                throw e
+            }
+        }
+        access.forgetRepo(r.name)
+    }
 
     /** The admins, who approve sandbox and deploy definitions: known admins plus FACTORY_ADMINS who never logged in. */
     private fun adminApprovers(): List<OwnerDto> {
@@ -307,7 +398,10 @@ class Services(
         // Runs that were waiting for the checks on their pull request go on waiting, with their original deadline.
         orchestrator.resumeChecksWaits()
         sessions.recoverAfterRestart()
-        webSessions.purgeExpired()
+        // An admin right lasts as long as the name is in FACTORY_ADMINS, not until the next login.
+        for (name in users.demoteAdminsExcept(cfg.admins)) auditLog.record(null, name, "admin_removed", "no longer in FACTORY_ADMINS")
+        accounts.endExpiredSessions()
+        confirmations.recoverAfterRestart()
         mcpTokens.purgeRevokedBefore(clock.instant().minus(java.time.Duration.ofDays(30)))
     }
 
@@ -315,6 +409,7 @@ class Services(
         recoverAfterRestart()
         releaseScheduler.start(scope)
         agents.startIdleReaper()
+        accounts.start(scope)
         releaseBuilder.startTicker()
         releaseMerger.startTicker()
         releasePulls.startTicker()
@@ -348,8 +443,18 @@ class Services(
             } else {
                 HttpGitHub(cfg.githubApiUrl, gitHost.trimEnd('/'), health)
             }
-            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health)
-            return Services(cfg, db, github, git, LocalProcessLauncher(cfg.claudeBin, cfg.agentPath), githubHealth = health)
+            if (cfg.devHostAgents) {
+                LoggerFactory.getLogger("dk.egernet.factory").warn("!!!!!!!! FACTORY_DEV_HOST_AGENTS: agents run on this host with the server's rights. Development only. !!!!!!!!")
+                val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health)
+                return Services(cfg, db, github, git, LocalProcessLauncher(cfg.claudeBin, cfg.agentPath), githubHealth = health)
+            }
+            // No fallback: without the runner nothing an agent could touch is started or opened.
+            val runner = dk.egernet.factory.runner.RunnerClient(dk.egernet.factory.runner.UnixRunnerTransport(cfg.runnerSocket))
+            runner.problem()?.let { LoggerFactory.getLogger("dk.egernet.factory").error("Agents cannot start: {}", it) }
+            val git = CliGitOps(cfg.agentPath, gitHost, localOnly = cfg.fakeGithub, health = health, trees = dk.egernet.factory.runner.RunnerWorkTrees(runner), org = cfg.githubOrg,
+                originsFile = cfg.dataDir.resolve("git-origins.json"))
+            val launcher = dk.egernet.factory.runner.RunnerLauncher(runner, dk.egernet.factory.runner.RunnerFiles(runner, cfg.dataDir))
+            return Services(cfg, db, github, git, launcher, runner, githubHealth = health)
         }
     }
 }

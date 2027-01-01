@@ -1,0 +1,31 @@
+#!/bin/sh
+# ExecStart of agern-runner.service (installed as /usr/lib/agern/runner-start). Runs as agern-runner.
+#
+# Under cgroups v2 a cgroup that holds processes cannot hand controllers to children. So this script moves
+# itself into the leaf 'service' and enables cpu, memory and pids for 'containers', where the containers get
+# their cgroups. Without all three nothing would limit an agent, and the runner is told no cgroup: it then
+# refuses to start any. It ends as the runner itself (same pid, with systemd's socket on standard input).
+set -eu
+
+cg=$(sed -n 's/^0::\(.*\)$/\1/p' /proc/self/cgroup)
+dir=/sys/fs/cgroup$cg
+unset AGERN_RUNNER_CGROUP_PARENT
+if [ -n "$cg" ] && [ "$cg" != / ] && [ -w "$dir/cgroup.procs" ]; then
+    mkdir -p "$dir/service" "$dir/containers"
+    echo $$ >"$dir/service/cgroup.procs"
+    ok=1
+    for c in cpu memory pids; do
+        { echo "+$c" >"$dir/cgroup.subtree_control" && echo "+$c" >"$dir/containers/cgroup.subtree_control"; } 2>/dev/null ||
+            { ok=0; echo "agern-runner: the $c controller is not available in $cg" >&2; }
+    done
+    echo +io >"$dir/cgroup.subtree_control" 2>/dev/null || true
+    if [ "$ok" = 1 ]; then
+        AGERN_RUNNER_CGROUP_PARENT=$cg/containers
+        export AGERN_RUNNER_CGROUP_PARENT
+    fi
+else
+    echo "agern-runner: the cgroup '$cg' is not delegated to $(id -un) (Delegate=yes)" >&2
+fi
+
+# shellcheck disable=SC2086 # a list of options
+exec "${AGERN_JAVA:-java}" ${AGERN_RUNNER_JAVA_OPTS:--Xmx384m} -cp /usr/share/agern/agern.jar dk.egernet.factory.runner.RunnerMain

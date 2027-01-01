@@ -89,6 +89,8 @@ export async function startServer({ log = false } = {}) {
     FACTORY_ADMINS: 'alice',
     FACTORY_2FA: 'required',
     FACTORY_DEV_FAKE_GITHUB: 'true',
+    // The fake CLIs run as child processes of the server (docs/ARCHITECTURE.md §9 "Isolation"): development only.
+    FACTORY_DEV_HOST_AGENTS: 'true',
     FACTORY_CLAUDE_BIN: join(repo, 'server', 'src', 'test', 'resources', 'fake-claude'),
     // The fake Codex CLI: device login with the code FAKE-12345 (docs/ARCHITECTURE.md §4 "Codex login").
     FACTORY_CODEX_BIN: join(repo, 'server', 'src', 'test', 'resources', 'fake-codex'),
@@ -106,23 +108,41 @@ export async function startServer({ log = false } = {}) {
     // The fake GitHub has no CI that registers checks late: "no checks" is green at once (the default waits 120 s).
     FACTORY_RELEASE_CHECKS_SETTLE_SECONDS: '0',
   };
-  const proc = spawn(serverBin, [], { env, stdio: log ? 'inherit' : ['ignore', 'pipe', 'pipe'] });
   let output = '';
-  if (!log) {
-    proc.stdout.on('data', (d) => (output = (output + d).slice(-20_000)));
-    proc.stderr.on('data', (d) => (output = (output + d).slice(-20_000)));
-  }
+  const launch = () => {
+    const p = spawn(serverBin, [], { env, stdio: log ? 'inherit' : ['ignore', 'pipe', 'pipe'] });
+    p.stdout?.on('data', (d) => (output = (output + d).slice(-20_000)));
+    p.stderr?.on('data', (d) => (output = (output + d).slice(-20_000)));
+    return p;
+  };
+  let proc = launch();
+  const kill = async () => {
+    if (proc.exitCode !== null) return;
+    const p = proc;
+    p.kill('SIGTERM');
+    await new Promise((r) => {
+      const t = setTimeout(() => (p.kill('SIGKILL'), r()), 15_000);
+      p.once('exit', () => (clearTimeout(t), r()));
+    });
+  };
+  // A spec asks for a restart by creating this file, which is gone once the server is back (support.ts restartServer).
+  const restart = join(dataDir, 'e2e-restart');
+  let restarting = false;
+  const watch = setInterval(async () => {
+    if (restarting || stopped || !existsSync(restart)) return;
+    restarting = true;
+    await kill();
+    proc = launch();
+    await waitForHealth(url, proc).catch((e) => console.error(e.message));
+    rmSync(restart, { force: true });
+    restarting = false;
+  }, 200);
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
     stopped = true;
-    if (proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((r) => {
-        const t = setTimeout(() => (proc.kill('SIGKILL'), r()), 15_000);
-        proc.once('exit', () => (clearTimeout(t), r()));
-      });
-    }
+    clearInterval(watch);
+    await kill();
     try {
       psql(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
     } catch (e) {

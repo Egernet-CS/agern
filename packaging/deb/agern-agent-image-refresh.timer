@@ -1,0 +1,10 @@
+[Unit]
+Description=Agern - rebuild the agent image weekly
+
+[Timer]
+OnCalendar=Sun 03:00
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

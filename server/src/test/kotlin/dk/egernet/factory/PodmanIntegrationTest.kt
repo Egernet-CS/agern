@@ -27,8 +27,8 @@ import kotlin.test.fail
 /**
  * [PodmanRuntime] against a real rootless Podman — opt-in, skipped unless `AGERN_PODMAN_IT=1`.
  *
- * Packaged hosts run it as the service user through the `agern-sandbox` socket, under the hardened `agern.service`
- * (see `packaging/deb/sandbox-host-test.sh`, which CI runs on a VM). Settings, all from the environment:
+ * For a development machine with Podman; an installed host is tested through the runner by
+ * `packaging/deb/runner-host-test.sh`, which CI runs on a VM. Settings, all from the environment:
  *
  *   AGERN_PODMAN_IT=1                       enables the test
  *   FACTORY_SANDBOX_PODMAN, FACTORY_SANDBOX_PODMAN_URL, FACTORY_SANDBOX_CGROUP_PARENT   as for the server

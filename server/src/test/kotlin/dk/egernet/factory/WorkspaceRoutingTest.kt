@@ -54,14 +54,14 @@ class WorkspaceRoutingTest {
         assertEquals(
             "Issue #3 has no member label. Add exactly one of these labels on GitHub to say which repository it belongs to: " +
                 "`app` (demo-ws-app), `demo-ws-tools` (demo-ws-tools), `lab` (demo-ws-lab). " +
-                "You can set it with `gh issue edit 3 --repo test-org/demo-workspace --add-label \"<label>\"`.",
+                "A person sets the labels on the issue's page: https://github.com/test-org/demo-workspace/issues/3",
             none.message,
         )
         val several = refusal(4)
         assertEquals("member_label_ambiguous", several.code)
         assertEquals(
             "Issue #4 carries the labels of several members (app, demo-ws-tools). A run changes one member: keep exactly one of them. " +
-                "You can set it with `gh issue edit 4 --repo test-org/demo-workspace --remove-label \"<label>\"`.",
+                "A person sets the labels on the issue's page: https://github.com/test-org/demo-workspace/issues/4",
             several.message,
         )
         // bob cannot read demo-ws-lab: 403, and no run was created for any refusal.

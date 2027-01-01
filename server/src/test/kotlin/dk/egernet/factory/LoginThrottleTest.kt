@@ -25,56 +25,82 @@ class LoginThrottleTest {
     private var now = Instant.parse("2026-01-01T10:00:00Z")
     private val t = LoginThrottle(clock = { now })
 
+    private fun fail(user: String, client: String, device: String? = null): List<LoginThrottle.Lock> =
+        t.begin(user, client, device).use { assertNull(it.refusedUntil); it.failed() }
+    private fun until(user: String, client: String, device: String? = null) = t.begin(user, client, device).use { it.refusedUntil }
+
     @Test
-    fun `username lock after five failures, temporary and escalating but capped`() {
-        repeat(4) { assertTrue(t.recordFailure("alice", "10.0.0.1").isEmpty()) }
-        assertNull(t.lockedUntil("alice", "10.0.0.1"))
-        val locks = t.recordFailure("Alice ", "10.0.0.2")
-        assertEquals(listOf("user:alice"), locks.map { it.key }, "case and whitespace do not dodge the limit")
-        assertEquals(now.plus(Duration.ofMinutes(1)), t.lockedUntil("alice", "10.9.9.9"), "locked from any address")
-        assertNull(t.lockedUntil("bob", "10.0.0.1"), "other users are not affected")
+    fun `five failures lock the account for that client only, temporary and escalating but capped`() {
+        repeat(4) { assertTrue(fail("alice", "10.0.0.1").isEmpty()) }
+        assertNull(until("alice", "10.0.0.1"))
+        assertEquals(listOf("user:alice@10.0.0.1"), fail("Alice ", "10.0.0.1").map { it.key }, "case and whitespace do not dodge the limit")
+        assertEquals(now.plus(Duration.ofMinutes(1)), until("alice", "10.0.0.1"))
+        assertNull(until("alice", "10.9.9.9"), "another client is not locked out")
+        assertNull(until("bob", "10.0.0.1"), "other users are not affected")
 
         // After the lock expires, five more failures lock for twice as long, ... capped at 15 minutes.
-        val expected = listOf(2L, 4L, 8L, 15L, 15L)
-        for (m in expected) {
-            now = t.lockedUntil("alice", "x")!!
-            assertNull(t.lockedUntil("alice", "x"))
-            repeat(4) { t.recordFailure("alice", "10.0.0.1") }
-            t.recordFailure("alice", "10.0.0.1")
-            assertEquals(now.plus(Duration.ofMinutes(m)), t.lockedUntil("alice", "x"))
+        for (m in listOf(2L, 4L, 8L, 15L, 15L)) {
+            now = until("alice", "10.0.0.1")!!
+            assertNull(until("alice", "10.0.0.1"))
+            repeat(5) { fail("alice", "10.0.0.1") }
+            assertEquals(now.plus(Duration.ofMinutes(m)), until("alice", "10.0.0.1"))
         }
 
         // A quiet period forgets everything.
         now = now.plus(Duration.ofHours(1))
-        assertNull(t.lockedUntil("alice", "10.0.0.1"))
-        repeat(4) { t.recordFailure("alice", "10.0.0.3") }
-        assertNull(t.lockedUntil("alice", "10.0.0.3"))
+        repeat(4) { fail("alice", "10.0.0.1") }
+        assertNull(until("alice", "10.0.0.1"))
     }
 
     @Test
-    fun `address lock after twenty failures across usernames, success only clears the username`() {
-        for (i in 1..19) t.recordFailure("user$i", "10.0.0.66")
-        assertNull(t.lockedUntil("someone", "10.0.0.66"))
-        t.recordSuccess("user19")
-        val locks = t.recordFailure("user20", "10.0.0.66")
-        assertEquals(listOf("addr:10.0.0.66"), locks.map { it.key })
-        assertNotNull(t.lockedUntil("anyone", "10.0.0.66"))
-        assertNull(t.lockedUntil("anyone", "10.0.0.67"))
+    fun `twenty failures lock a client across usernames, and a right password only clears its own account there`() {
+        for (i in 1..19) fail("user$i", "10.0.0.66")
+        t.begin("user19", "10.0.0.66").use { it.succeeded() }
+        assertEquals(listOf("addr:10.0.0.66"), fail("user20", "10.0.0.66").map { it.key })
+        assertNotNull(until("anyone", "10.0.0.66"))
+        assertNull(until("anyone", "10.0.0.67"))
 
-        repeat(4) { t.recordFailure("carol", "10.1.1.1") }
-        t.recordSuccess("carol")
-        repeat(4) { t.recordFailure("carol", "10.1.1.1") }
-        assertNull(t.lockedUntil("carol", "10.1.1.2"), "a correct password resets the username counter")
+        repeat(4) { fail("carol", "10.1.1.1") }
+        t.begin("carol", "10.1.1.1").use { it.succeeded() }
+        repeat(4) { fail("carol", "10.1.1.1") }
+        assertNull(until("carol", "10.1.1.1"), "a right password resets the counter")
+    }
+
+    @Test
+    fun `an IPv6 client is its network, however many addresses it uses`() {
+        repeat(5) { fail("alice", "2001:db8:1:2::$it") }
+        assertNotNull(until("alice", "2001:db8:1:2:ffff::1"))
+        assertNull(until("alice", "2001:db8:1:3::1"))
+    }
+
+    @Test
+    fun `guesses from everywhere lock the account for unknown browsers but not for one its owner used before`() {
+        for (i in 1..50) fail("alice", "10.0.$i.1")
+        assertNotNull(until("alice", "10.0.99.1"))
+        assertNull(until("alice", "10.0.99.1", device = "d1"), "the owner's browser still gets in")
+        repeat(5) { fail("alice", "10.0.99.1", device = "d1") }
+        assertNotNull(until("alice", "10.0.99.1", device = "d1"), "which has its own limit")
+        assertNull(until("alice", "10.0.99.1", device = "d2"))
+    }
+
+    @Test
+    fun `tries at the same time are counted before their password is checked`() {
+        val running = List(20) { t.begin("alice", "10.0.0.1") }
+        assertEquals(5, running.count { it.refusedUntil == null })
+        running.forEach { if (it.refusedUntil == null) it.failed() }
+        assertNotNull(until("alice", "10.0.0.1"))
+        // One that ends in an error counts as nothing.
+        repeat(10) { t.begin("bob", "10.0.0.2").close() }
+        assertNull(until("bob", "10.0.0.2"))
     }
 
     @Test
     fun `failures outside the window are forgotten and the delay grows`() {
-        repeat(3) { t.recordFailure("dave", "1.2.3.4") }
-        assertEquals(Duration.ofMillis(750), t.failureDelay("dave"))
+        repeat(3) { fail("dave", "1.2.3.4") }
+        assertEquals(Duration.ofMillis(750), t.begin("dave", "1.2.3.4").use { it.delay() })
         now = now.plus(Duration.ofMinutes(16))
-        repeat(4) { t.recordFailure("dave", "1.2.3.4") }
-        assertNull(t.lockedUntil("dave", "1.2.3.4"))
-        assertEquals(Duration.ofSeconds(1), t.failureDelay("dave"))
+        repeat(4) { fail("dave", "1.2.3.4") }
+        t.begin("dave", "1.2.3.4").use { assertNull(it.refusedUntil); assertEquals(Duration.ofSeconds(1), it.delay()) }
     }
 }
 
