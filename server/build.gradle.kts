@@ -32,7 +32,7 @@ dependencies {
 
     implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.zaxxer:HikariCP:6.3.0")
-    implementation("org.flywaydb:flyway-core:11.8.2")
+    implementation("org.flywaydb:flyway-core:13.15.0")
     implementation("org.flywaydb:flyway-database-postgresql:11.8.2")
 
     implementation("com.unboundid:unboundid-ldapsdk:7.0.2")
