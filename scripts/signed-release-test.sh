@@ -274,7 +274,7 @@ SH
     refused_draft() { [ "$RC" != 0 ] && [[ $OUT == *"$2"* ]] && [ -z "$(ls "$T_GH/uploaded")" ] && pass "sign-release: $1" || fail "sign-release: $1" "$OUT"; }
     echo true >"$T_GH/draft"
     fresh; sign_draft 1.1.0; ok "a draft is signed" "signed and uploaded"
-    eq "manifest and signature are uploaded" "MANIFEST MANIFEST.sig" "$(ls "$T_GH/uploaded" | tr '\n' ' ' | sed 's/ $//')"
+    eq "manifest and signature are uploaded" "MANIFEST MANIFEST.sig" "$(cd "$T_GH/uploaded" && echo *)"
     release_with 'echo x >Extra.class'; sign_draft 1.1.0; refused_draft "a draft with another agern.jar" "$differs"
     echo false >"$T_GH/draft"; fresh; sign_draft 1.1.0; refused_draft "a published release" "is not a draft"; echo true >"$T_GH/draft"
     rm -rf "$D"; cp -R "$REPO/build/release" "$D"; sign_draft 1.1.5; refused_draft "a draft whose tag is not on main" "is not on origin/main"

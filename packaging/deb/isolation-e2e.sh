@@ -14,6 +14,7 @@ R=/var/lib/agern-runner
 IMG=$(readlink "$R/images/agent")
 [ "$IMG" != agent-e2e ] || { echo "the test image is still in place" >&2; exit 1; }
 cp -p /etc/agern/agern.env /etc/agern/agern.env.before-e2e
+# shellcheck disable=SC2329 # called by the trap
 cleanup() {
     systemctl stop agern || true
     ln -sfn "$IMG" "$R/images/.t" && mv -Tf "$R/images/.t" "$R/images/agent"; chown -h agern-runner:agern-runner "$R/images/agent"

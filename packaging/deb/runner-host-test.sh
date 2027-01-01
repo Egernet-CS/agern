@@ -352,6 +352,7 @@ check "server healthy with sandboxes off" curl -fsS http://127.0.0.1:8080/api/he
 section "purge"
 apt-get purge -y -q agern >"$WORK/purge.log" 2>&1 && pass "apt-get purge agern" || { fail "apt-get purge"; cat "$WORK/purge.log"; }
 grep '^agern:\|^  - ' "$WORK/purge.log" || true
+# shellcheck disable=SC2016 # the inner bash expands it
 check "the runner's data removed" bash -c '[ -z "$(ls -A /var/lib/agern-runner 2>/dev/null)" ] && { [ ! -e /var/lib/agern-runner ] || mountpoint -q /var/lib/agern-runner; }'
 check "both users removed" bash -c '! getent passwd agern && ! getent passwd agern-runner'
 check "subordinate ids removed" bash -c '! grep -Eq "^agern(-runner)?:" /etc/subuid /etc/subgid'

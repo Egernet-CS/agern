@@ -14,6 +14,7 @@ here=$(cd -P "$(dirname "$0")" && pwd -P)
 R=/var/lib/agern-runner
 W=$(mktemp -d); IMG=$(readlink "$R/images/agent"); cp /etc/agern/runner.env "$W/runner.env.saved"
 use() { ln -sfn "$1" "$R/images/.t" && mv -Tf "$R/images/.t" "$R/images/agent"; chown -h agern-runner:agern-runner "$R/images/agent"; }
+# shellcheck disable=SC2329 # called by the trap
 cleanup() { use "$IMG"; cp "$W/runner.env.saved" /etc/agern/runner.env; rm -rf "$R/images/agent-hostile" "$W"; systemctl restart agern-runner; }
 trap cleanup EXIT
 cp -r "$2" "$W/classes"; cp "$here/hostile-agent.py" "$W/hostile.py"; chmod -R a+rX "$W"
