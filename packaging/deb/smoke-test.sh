@@ -87,6 +87,13 @@ repack() { # repack SEMVER OUT — the package under test with another version n
 
 # A release directory with GitHub's layout, served over file://, signed with the throwaway key (made
 # below, once ssh-keygen is installed as a dependency of the package).
+# change_byte FILE: another byte at offset 1000, whatever is there now; the size stays.
+change_byte() {
+    local b
+    b=$(od -An -tu1 -j1000 -N1 "$1" | tr -d ' ')
+    # shellcheck disable=SC2059 # the format is the byte
+    printf "\\$(printf %03o $(((b + 1) % 256)))" | dd of="$1" bs=1 seek=1000 conv=notrunc 2>/dev/null
+}
 REL="$WORK/releases"
 publish() { # publish DIR SEMVER [corrupt]
     local dir="$REL/$1" v=$2 f="agern_$2_all.deb"
@@ -97,7 +104,7 @@ publish() { # publish DIR SEMVER [corrupt]
         "$(sha256sum "$dir/$f" | cut -d' ' -f1)" "$(stat -c %s "$dir/$f")" "$f" >"$dir/MANIFEST"
     ssh-keygen -q -Y sign -f "$WORK/key" -n agern-release-manifest "$dir/MANIFEST" 2>/dev/null
     # Same size, other contents: apt must never see it.
-    if [ "${3:-}" = corrupt ]; then printf 'X' | dd of="$dir/$f" bs=1 seek=1000 conv=notrunc 2>/dev/null; fi
+    if [ "${3:-}" = corrupt ]; then change_byte "$dir/$f"; fi
 }
 export AGERN_RELEASE_BASE_URL="file://$REL"
 
@@ -357,7 +364,7 @@ if agern upgrade >"$WORK/up3.log" 2>&1; then pass "agern upgrade to $D_SEMVER"; 
 grep -q 'downloaded and verified' "$WORK/up3.log" && pass "the installed release was downloaded again for rollback" || { fail "download copy"; cat "$WORK/up3.log"; }
 eq "previous.deb is $C_SEMVER" "$C_SEMVER" "$(kept_ver previous)"
 cp /var/cache/agern/previous.deb "$WORK/previous.deb"
-printf 'X' | dd of=/var/cache/agern/previous.deb bs=1 seek=1000 conv=notrunc 2>/dev/null
+change_byte /var/cache/agern/previous.deb
 refused "a changed kept package is refused" 'does not match the signed manifest' agern rollback
 cp "$WORK/previous.deb" /var/cache/agern/previous.deb
 if agern rollback >"$WORK/rb.log" 2>&1; then pass "agern rollback"; else fail "agern rollback"; cat "$WORK/rb.log"; fi

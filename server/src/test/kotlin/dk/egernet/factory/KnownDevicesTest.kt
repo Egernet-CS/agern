@@ -369,12 +369,13 @@ class KnownDevicesTest {
             return c.signed("PUT", prefs, change, of = ws).code()
         }
         repeat(3) { clock.advance(Duration.ofDays(29)); assertEquals(null, use(), "day ${29 * (it + 1)}") }
-        clock.advance(Duration.ofDays(3))
+        // A second more than the limit: the database rounds to microseconds, the clock of Linux does not.
+        clock.advance(Duration.ofDays(3).plusSeconds(1))
         assertEquals("unknown_device", use(), "ninety days after the code")
 
         s.knownDevices.add(alice.id, KnownDevices.Key.of(key.spki), null, null)
         assertEquals(null, use())
-        clock.advance(Duration.ofDays(30))
+        clock.advance(Duration.ofDays(30).plusSeconds(1))
         assertEquals("unknown_device", use(), "thirty days without use")
         assertTrue(s.knownDevices.list(alice.id).isEmpty())
         s.accounts.endExpiredSessions()

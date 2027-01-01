@@ -32,13 +32,16 @@ print("" if v is None else v if isinstance(v,str) else json.dumps(v))' "$1"; }
 
 cp /etc/agern/runner.env "$W/runner.env.saved"
 pids=()
+USERNS_KEY=kernel.apparmor_restrict_unprivileged_userns USERNS=""
 cleanup() {
     set +e
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; pkill -u agern -f "sleep 987654"
     ln -sfn "$IMG" "$R/images/.t" && mv -Tf "$R/images/.t" "$R/images/agent"
     chown -h agern-runner:agern-runner "$R/images/agent"
     cp "$W/runner.env.saved" /etc/agern/runner.env
-    rm -rf "$R/images/agent-hostile" /var/lib/agern/isolation-test /run/docker.sock "$W"
+    rm -rf "$R/images/agent-hostile" /var/lib/agern/isolation-test "$W"
+    rm -f /run/docker.sock; [ ! -S /run/docker.sock.real ] || mv /run/docker.sock.real /run/docker.sock
+    [ -z "$USERNS" ] || sysctl -qw "$USERNS_KEY=$USERNS"
     systemctl restart agern-runner
 }
 trap cleanup EXIT
@@ -71,6 +74,8 @@ EOF
 as agern sleep 987654 & pids+=($!)
 sleep 1
 HOSTPID=$(pgrep -u agern -f 'sleep 987654' | head -n 1)
+# A host with Docker has a socket of its own there; cleanup puts it back.
+[ ! -S /run/docker.sock ] || mv /run/docker.sock /run/docker.sock.real
 python3 - <<'EOF' & pids+=($!)
 import os, pwd, socket, time
 s = socket.socket(socket.AF_UNIX); s.bind("/run/docker.sock"); s.listen(50)
@@ -151,7 +156,11 @@ as agern python3 "$W/hostile-agent.py" "$LIMITS" | python3 -c 'import json,sys; 
 echo "and as the runner's own user"
 as agern-runner python3 "$W/hostile-agent.py" "$RUNNER_ONLY" | python3 -c 'import json,sys; print(json.dumps({"out": sys.stdin.read()}))' | results allowed
 echo "outside an agent container a user namespace can be made"
+# Ubuntu forbids it to programs without an AppArmor profile; without that, only the container is in the way.
+USERNS=$(sysctl -n "$USERNS_KEY" 2>/dev/null || true)
+[ -z "$USERNS" ] || sysctl -qw "$USERNS_KEY=0"
 as agern-runner unshare -r true && ok "unshare -r works for agern-runner" || bad "unshare -r fails anyway here"
+[ -z "$USERNS" ] || sysctl -qw "$USERNS_KEY=$USERNS"
 echo "as root: the host's port is reachable at its LAN address"
 python3 "$W/hostile-agent.py" "{\"tcp\": {\"a port of the host (LAN address)\": [\"$IP\", 18099]}}" | python3 -c 'import json,sys; print(json.dumps({"out": sys.stdin.read()}))' | results allowed
 
