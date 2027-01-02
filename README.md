@@ -507,6 +507,7 @@ packaging/   installer, agern CLI, service units, deb/ (Debian package)
 scripts/     release.sh, sign-release.sh, control-build.sh (agern.jar in pinned containers), package.sh, main-version.sh, manual.sh (builds the manual), manual-tex-image.sh (its TeX image),
              flaky-report.mjs (flaky tests in CI)
 docs/        architecture and API contract, INSTALL-LINUX.md, SANDBOXES.md, DEPLOY.md and SANDBOX-VMS.md (for project authors),
+             FLOWS.md (the flow definition format),
              manual/ (the getting-started manual, LaTeX)
 art/         Blender sources of the artwork
 ```

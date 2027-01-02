@@ -16,7 +16,8 @@ server/              Kotlin + Ktor backend (Gradle, JDK 17)
 web/                 React + TypeScript + Vite frontend
 art/                 Blender scripts and source renders
 docs/                This document; GITHUB-TOKEN.md (what each feature needs from the GitHub token,
-                     generated from web/src/lib/githubTokenHelp.ts) and the other guides
+                     generated from web/src/lib/githubTokenHelp.ts), FLOWS.md (the flow definition format, §6)
+                     and the other guides
 docker-compose.dev.yml   PostgreSQL for local development and tests only
 ```
 
@@ -1438,6 +1439,10 @@ issue → spec-writer (opus) → builder (opus) ─┬→ security  (opus)   ┐
 repository's default branch), for a release run `release/<name>` (§6 "Releases"), for a workspace member run the
 member's base: the run's worktree starts from that branch and its pull request merges into it. A release branch
 reaches the default branch only through the owner's approval of the release (§6 "Releasing").
+
+**Flow definitions.** [FLOWS.md](FLOWS.md) describes a JSON format for pipelines (`formatVersion` 1). Its parser and
+validator are in the package `dk.egernet.factory.flow`; the built-in definition `flows/standard.json` describes the
+pipeline above. Only the format exists so far: the orchestrator does not read definitions.
 
 - **spec-writer** reads the issue and the repo and writes a spec; it is posted as an issue comment.
   It investigates within a budget (`spec-writer.md`): focused tests to understand or reproduce a problem,
