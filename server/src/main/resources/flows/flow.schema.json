@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agern flow definition, format version 1",
+  "description": "The structure of a flow definition (docs/FLOWS.md). Only Agern's validator checks the rest: that step ids are unique, that roles exist and fit the step kind, that inputs and fixStep name suitable earlier steps, and that a write step exists and comes before every review and approval step.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["formatVersion", "onSuccess", "steps"],
+  "properties": {
+    "formatVersion": { "const": 1 },
+    "onSuccess": { "enum": ["merge", "open-pr"] },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/agent" },
+          { "$ref": "#/$defs/review" },
+          { "$ref": "#/$defs/approval" },
+          { "$ref": "#/$defs/human" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "agent": {
+      "description": "One role; its output is available to later steps.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "title", "role"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "kind": { "const": "agent" },
+        "title": { "$ref": "#/$defs/title" },
+        "description": { "$ref": "#/$defs/description" },
+        "role": { "$ref": "#/$defs/slug" },
+        "inputs": { "$ref": "#/$defs/inputs" },
+        "postAsComment": { "type": "boolean", "default": false }
+      }
+    },
+    "review": {
+      "description": "Roles that run in parallel, each answering PASS or CHANGES.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "title", "roles"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "kind": { "const": "review" },
+        "title": { "$ref": "#/$defs/title" },
+        "description": { "$ref": "#/$defs/description" },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/slug" }
+        },
+        "inputs": { "$ref": "#/$defs/inputs" },
+        "onChanges": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fixStep", "maxRounds"],
+          "properties": {
+            "fixStep": { "$ref": "#/$defs/slug" },
+            "maxRounds": {
+              "anyOf": [
+                { "type": "integer", "minimum": 0, "maximum": 10 },
+                { "const": "user" }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "approval": {
+      "description": "A role answering APPROVE or ESCALATE.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "title", "role"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "kind": { "const": "approval" },
+        "title": { "$ref": "#/$defs/title" },
+        "description": { "$ref": "#/$defs/description" },
+        "role": { "$ref": "#/$defs/slug" },
+        "inputs": { "$ref": "#/$defs/inputs" }
+      }
+    },
+    "human": {
+      "description": "Waits for the run owner.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "title"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "kind": { "const": "human" },
+        "title": { "$ref": "#/$defs/title" },
+        "description": { "$ref": "#/$defs/description" }
+      }
+    },
+    "slug": {
+      "description": "A step id or a role key.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,40}$"
+    },
+    "title": {
+      "description": "Not blank, without control characters or line breaks.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^(?! *$)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000,
+      "pattern": "^[^\\u0000]*$"
+    },
+    "inputs": {
+      "description": "Ids of earlier steps whose output this step gets.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/slug" },
+      "default": []
+    }
+  }
+}
