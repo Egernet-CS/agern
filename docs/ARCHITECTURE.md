@@ -254,14 +254,14 @@ is treated the same way until its next login. That works for `os`, `dev`, and `l
 `FACTORY_LDAP_BIND_DN`; with a DN template alone the directory cannot be asked: close the account by hand. Admin rights follow
 `FACTORY_ADMINS` at each start.
 
-**Repository identity.** Agern records runs, releases, files, settings, approvals, deploy keys and tokens under a
+**Repository identity.** Agern records runs, releases, files, settings, flows, approvals, deploy keys and tokens under a
 repository's name, and GitHub gives a name to another repository once the first is deleted or renamed. So `repositories`
 keeps GitHub's numeric id for each name, recorded at the first contact.
 - When GitHub answers with another id for a name Agern has data for, the name is *blocked*: the project is missing from
   lists, every GitHub call that names it fails inside Agern, its MCP tokens stop, nothing is deployed. Users who can
   read the new repository get 409 `repository_replaced`. Without any data the new id is simply recorded.
 - An admin decides on the Admin page. "The same project": everything continues for the new repository. "Another project":
-  runs, releases, files, settings and clones are put aside under `<name>.replaced-<time>` (work trees at the runner too), which nobody can open;
+  runs, releases, files, settings, flows and clones are put aside under `<name>.replaced-<time>` (work trees at the runner too), which nobody can open;
   unfinished work is cancelled; deploy key, approvals and MCP tokens end.
 - Data from before ids were recorded: the first repository seen gets it, unless GitHub says it was created after the oldest
   of that data (then an admin decides). What remains: a name that already belonged to another, *older* repository before the
@@ -1442,7 +1442,27 @@ reaches the default branch only through the owner's approval of the release (§6
 
 **Flow definitions.** [FLOWS.md](FLOWS.md) describes a JSON format for pipelines (`formatVersion` 1). Its parser and
 validator are in the package `dk.egernet.factory.flow`; the built-in definition `flows/standard.json` describes the
-pipeline above. Only the format exists so far: the orchestrator does not read definitions.
+pipeline above. Roles and flows can be stored (V60; `db/RoleStore.kt`, `db/FlowStore.kt`), but nothing uses them yet: the
+orchestrator reads neither, and there is no API or UI.
+- **Built-ins.** The 7 pipeline roles (`flow/BuiltInRoles.kt`: prompt files, default models, what the orchestrator grants)
+  and the flow `standard` come from the code, so an upgrade updates them. The stores return them before the database rows,
+  as the same record types with `builtIn`. They cannot be changed, and their keys are reserved, as are `chat` and `advisor`
+  for roles. A built-in wins over a row with its key.
+- **`roles`** is one library for all projects: key, name, description, instructions, default model, `access` (`read_only`,
+  `write`), `output` (`text`, `review`, `approval`) and `capabilities` (`sandbox`: `none`, `plan`, `review` or `build`;
+  `screenshots`, `images`, `messages`).
+- **`flows`** belong to a repository (a workspace project's to the workspace repository), with a key that is unique there.
+  `current_version` is the version in use. A flow is archived, never deleted, and an archived one keeps its key.
+- **`flow_versions`** holds the definitions. A trigger refuses to delete a version or to change anything but its one
+  decision; the reference to the proposing chat is cleared when that chat is deleted.
+- **Status.** `active`, `proposed` or `rejected`. A proposal is decided once (`decided_by`, `decided_at`), and a rejected key
+  is free again. A flow has at most one open proposal; a proposed version leaves the current one in use, and accepting it
+  puts it into use, also over a version saved later. A version's status says whether it was accepted, not whether it is used.
+- **Project default.** `project_settings.default_flow_id`, null for `standard`: an active, unarchived flow of the repository.
+  It is read and set on its own (`ProjectSettingsStore.setDefaultFlow`), not with the other settings.
+- **Runs.** `runs.flow_id` and `flow_version` (both null: `standard`) and `flow_snapshot` (`flow/FlowSnapshot.kt`: the
+  definition and every role it uses) are written once, so later edits never change a run. `stages.step_id` names the step.
+  Runs and stages have none of them so far.
 
 - **spec-writer** reads the issue and the repo and writes a spec; it is posted as an issue comment.
   It investigates within a budget (`spec-writer.md`): focused tests to understand or reproduce a problem,
