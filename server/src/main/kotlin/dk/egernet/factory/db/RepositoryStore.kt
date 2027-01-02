@@ -97,7 +97,7 @@ class RepositoryStore(private val db: Db) {
             "release_issues" to "repo", "release_repos" to "repo", "release_pulls" to "repo", "release_commits" to "repo",
             "generated_images" to "repo", "project_icons" to "repo", "mcp_tokens" to "repo", "project_settings" to "repo",
             "project_settings_archive" to "repo", "sandbox_vm_leases" to "repo", "project_files" to "repo", "project_file_uploads" to "repo",
-            "project_file_managers" to "repo", "confirmations" to "repo",
+            "project_file_managers" to "repo", "confirmations" to "repo", "flows" to "repo",
         )
 
         /** Tables with a `context_repos` list. */
@@ -108,7 +108,7 @@ class RepositoryStore(private val db: Db) {
             "runs" to "created_at", "agent_sessions" to "created_at", "releases" to "created_at", "software_requests" to "created_at",
             "mcp_tokens" to "created_at", "project_settings" to "updated_at", "project_files" to "created_at", "project_icons" to "updated_at",
             "deploy_keys" to "created_at", "deploy_approvals" to "approved_at", "sandbox_approvals" to "approved_at",
-            "sandbox_vm_approvals" to "approved_at", "confirmations" to "created_at",
+            "sandbox_vm_approvals" to "approved_at", "confirmations" to "created_at", "flows" to "created_at",
         )
         private val WORKING = RunStatus.ACTIVE - RunStatus.NEEDS_HUMAN - RunStatus.WAITING_FOR_CHECKS
     }

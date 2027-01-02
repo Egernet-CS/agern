@@ -1,18 +1,22 @@
 package dk.egernet.factory.flow
 
 import dk.egernet.factory.REVIEWER_ROLES
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 
 /** Whether a role may change files and commit on the run branch. */
+@Serializable
 enum class RoleAccess(val wire: String) {
-    READ_ONLY("read_only"),
-    WRITE("write"),
+    @SerialName("read_only") READ_ONLY("read_only"),
+    @SerialName("write") WRITE("write"),
 }
 
 /** What a role answers with: free text, or one of the structured verdicts (docs/ARCHITECTURE.md §6 "Verdicts"). */
+@Serializable
 enum class RoleOutput(val wire: String) {
-    TEXT("text"),
-    REVIEW("review"),
-    APPROVAL("approval"),
+    @SerialName("text") TEXT("text"),
+    @SerialName("review") REVIEW("review"),
+    @SerialName("approval") APPROVAL("approval"),
 }
 
 /** What the flow validator needs to know about a role. */

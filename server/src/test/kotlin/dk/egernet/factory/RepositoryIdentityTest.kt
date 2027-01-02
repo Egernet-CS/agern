@@ -1,6 +1,8 @@
 package dk.egernet.factory
 
 import dk.egernet.factory.db.RepositoryStore
+import dk.egernet.factory.flow.BuiltInFlows
+import dk.egernet.factory.flow.FlowSource
 import dk.egernet.factory.github.FakeGitHub
 import dk.egernet.factory.github.Repositories
 import dk.egernet.factory.mcp.McpAuth
@@ -148,6 +150,8 @@ class RepositoryIdentityTest {
         val clone = Files.createDirectories(s.workspaces.mainDir("alice", "demo-app"))
         Files.writeString(clone.resolve("old.txt"), "old")
         val member = s.sessions.create("web-shop", "chat", "opus", "idle", alice.id, null, contextRepos = listOf("lib", "demo-app")).id
+        val flow = s.flows.create("demo-app", "quick", "Quick", "", BuiltInFlows.standard, alice.id, FlowSource.UI).id!!
+        s.projectSettings.setDefaultFlow("demo-app", flow, alice.id)
         replace()
         s.access.canSee(alice, "demo-app")
         s.decideRepository("demo-app", 777, same = false)
@@ -167,6 +171,10 @@ class RepositoryIdentityTest {
         assertFalse(s.access.canSee(alice, archived))
         assertEquals("old", Files.readString(s.workspaces.mainDir("alice", archived).resolve("old.txt")))
         assertEquals(listOf("lib", archived), s.sessions.get(member)!!.contextRepos)
+        assertEquals(listOf("standard"), s.flows.list("demo-app").map { it.key })
+        assertNull(s.projectSettings.defaultFlowId("demo-app"))
+        assertEquals(flow, s.flows.get(archived, "quick")!!.id)
+        assertEquals(flow, s.projectSettings.defaultFlowId(archived))
     }
 
     @Test

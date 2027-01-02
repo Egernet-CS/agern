@@ -171,6 +171,9 @@ class Services(
      * §6 "Merge policy", "Base branch").
      */
     val projectSettings = dk.egernet.factory.db.ProjectSettingsStore(db)
+    /** Roles and flows, built-in and custom (docs/ARCHITECTURE.md §6 "Flow definitions"). */
+    val roles = dk.egernet.factory.db.RoleStore(db)
+    val flows = dk.egernet.factory.db.FlowStore(db)
     val projectBranches = ProjectBranches(projectSettings)
     val agents = AgentManager(cfg, sessions, events, access, launcher, bus, mcpRegistry, settings, prompts, workspaces, scope, attachments, preferences, usage,
         workspaceDefs, projectBranches,
