@@ -38,13 +38,13 @@ class FlowStoreTest {
 
     @AfterTest fun tearDown() = world.close()
 
-    private fun definition(title: String) = FlowDefinition(OnSuccess.OPEN_PR, listOf(FlowStep.Agent("build", title, role = "builder")))
+    private fun titled(title: String) = FlowDefinition(OnSuccess.OPEN_PR, listOf(FlowStep.Agent("build", title, role = "builder")))
 
-    private fun create(key: String, repo: String = "demo-app", definition: FlowDefinition = definition("one")): FlowRecord =
+    private fun create(key: String, repo: String = "demo-app", definition: FlowDefinition = titled("one")): FlowRecord =
         flows.create(repo, key, "Quick", "No review", definition, alice, FlowSource.UI)
 
     private fun propose(key: String, sessionId: UUID? = null): FlowRecord =
-        flows.propose("demo-app", key, "Quick", "", definition("one"), alice, FlowSource.MCP, sessionId)
+        flows.propose("demo-app", key, "Quick", "", titled("one"), alice, FlowSource.MCP, sessionId)
 
     private fun chat(): UUID = s.sessions.create("demo-app", "chat", "opus", "idle", alice, null).id
 
@@ -71,8 +71,8 @@ class FlowStoreTest {
 
         refused(409, "key_reserved") { create("standard", repo = "web-shop") }
         refused(409, "key_reserved") { propose("standard") }
-        refused(409, "built_in") { flows.addVersion("demo-app", "standard", definition("x"), alice) }
-        refused(409, "built_in") { flows.proposeVersion("demo-app", "standard", definition("x"), alice, null) }
+        refused(409, "built_in") { flows.addVersion("demo-app", "standard", titled("x"), alice) }
+        refused(409, "built_in") { flows.proposeVersion("demo-app", "standard", titled("x"), alice, null) }
         refused(409, "built_in") { flows.accept("demo-app", "standard", alice) }
         refused(409, "built_in") { flows.reject("demo-app", "standard", alice) }
         refused(409, "built_in") { flows.archive("demo-app", "standard") }
@@ -95,7 +95,7 @@ class FlowStoreTest {
     fun `keys, names and descriptions are validated`() {
         for (key in listOf("", "Quick", "1st", "a b", "a".repeat(42))) refused(400, "bad_request") { create(key) }
         fun named(name: String, description: String = "") =
-            flows.create("demo-app", "quick", name, description, definition("one"), alice, FlowSource.API)
+            flows.create("demo-app", "quick", name, description, titled("one"), alice, FlowSource.API)
         refused(400, "bad_request") { named(" ") }
         refused(400, "bad_request") { named("x".repeat(81)) }
         refused(400, "bad_request") { named("x", "x".repeat(2001)) }
@@ -109,12 +109,12 @@ class FlowStoreTest {
         assertEquals(1, flow.currentVersion)
         assertEquals(FlowSource.UI, flow.createdVia)
         assertEquals(flow, flows.byId(flow.id!!))
-        val added = flows.addVersion("Demo-App", "quick", definition("two"), alice)
+        val added = flows.addVersion("Demo-App", "quick", titled("two"), alice)
         assertEquals(2, added.version)
         assertEquals(2, flows.get("demo-app", "quick")!!.currentVersion)
         assertEquals(listOf(1 to CatalogStatus.ACTIVE, 2 to CatalogStatus.ACTIVE), versions("quick"))
-        assertEquals(definition("two").toJson(), flows.definition("demo-app", "quick"))
-        assertEquals(definition("one").toJson(), flows.version("demo-app", "quick", 1).definition)
+        assertEquals(titled("two").toJson(), flows.definition("demo-app", "quick"))
+        assertEquals(titled("one").toJson(), flows.version("demo-app", "quick", 1).definition)
         refused(404, "not_found") { flows.version("demo-app", "quick", 3) }
         refused(409, "not_proposed") { flows.accept("demo-app", "quick", alice) }
         refused(409, "not_proposed") { flows.reject("demo-app", "quick", alice) }
@@ -123,8 +123,8 @@ class FlowStoreTest {
     @Test
     fun `unknown flows are not found`() {
         create("quick", repo = "web-shop")
-        refused(404, "not_found") { flows.addVersion("demo-app", "quick", definition("x"), alice) }
-        refused(404, "not_found") { flows.proposeVersion("demo-app", "quick", definition("x"), alice, null) }
+        refused(404, "not_found") { flows.addVersion("demo-app", "quick", titled("x"), alice) }
+        refused(404, "not_found") { flows.proposeVersion("demo-app", "quick", titled("x"), alice, null) }
         refused(404, "not_found") { flows.accept("demo-app", "quick", alice) }
         refused(404, "not_found") { flows.reject("demo-app", "quick", alice) }
         refused(404, "not_found") { flows.archive("demo-app", "quick") }
@@ -143,8 +143,8 @@ class FlowStoreTest {
         assertEquals(listOf(1 to CatalogStatus.PROPOSED), versions("quick"))
         assertEquals(listOf("standard", "quick"), flows.list("demo-app").map { it.key })
         refused(404, "not_found") { flows.definition("demo-app", "quick") }
-        refused(409, "not_active") { flows.addVersion("demo-app", "quick", definition("x"), alice) }
-        refused(409, "not_active") { flows.proposeVersion("demo-app", "quick", definition("x"), alice, null) }
+        refused(409, "not_active") { flows.addVersion("demo-app", "quick", titled("x"), alice) }
+        refused(409, "not_active") { flows.proposeVersion("demo-app", "quick", titled("x"), alice, null) }
         refused(409, "not_active") { flows.archive("demo-app", "quick") }
 
         val rejected = flows.reject("demo-app", "quick", alice)
@@ -172,41 +172,41 @@ class FlowStoreTest {
     @Test
     fun `a proposed version waits next to the one in use`() {
         create("quick")
-        val proposed = flows.proposeVersion("demo-app", "quick", definition("two"), alice, chat())
+        val proposed = flows.proposeVersion("demo-app", "quick", titled("two"), alice, chat())
         assertEquals(2 to CatalogStatus.PROPOSED, proposed.version to proposed.status)
         val flow = flows.get("demo-app", "quick")!!
         assertEquals(CatalogStatus.ACTIVE to 1, flow.status to flow.currentVersion)
-        assertEquals(definition("one").toJson(), flows.definition("demo-app", "quick"))
-        refused(409, "proposal_pending") { flows.proposeVersion("demo-app", "quick", definition("x"), alice, null) }
+        assertEquals(titled("one").toJson(), flows.definition("demo-app", "quick"))
+        refused(409, "proposal_pending") { flows.proposeVersion("demo-app", "quick", titled("x"), alice, null) }
 
         // Accepting wins over a version saved in the meantime.
-        flows.addVersion("demo-app", "quick", definition("three"), alice)
+        flows.addVersion("demo-app", "quick", titled("three"), alice)
         assertEquals(3, flows.get("demo-app", "quick")!!.currentVersion)
         val accepted = flows.accept("demo-app", "quick", alice)
         assertEquals(2, accepted.currentVersion)
         assertNull(accepted.decidedBy, "the flow itself was never proposed")
-        assertEquals(definition("two").toJson(), flows.definition("demo-app", "quick"))
+        assertEquals(titled("two").toJson(), flows.definition("demo-app", "quick"))
 
-        flows.proposeVersion("demo-app", "quick", definition("four"), alice, null)
+        flows.proposeVersion("demo-app", "quick", titled("four"), alice, null)
         val rejected = flows.reject("demo-app", "quick", alice)
         assertEquals(CatalogStatus.ACTIVE to 2, rejected.status to rejected.currentVersion)
         assertEquals(
             listOf(1 to CatalogStatus.ACTIVE, 2 to CatalogStatus.ACTIVE, 3 to CatalogStatus.ACTIVE, 4 to CatalogStatus.REJECTED), versions("quick"),
         )
-        assertEquals(5, flows.addVersion("demo-app", "quick", definition("five"), alice).version)
+        assertEquals(5, flows.addVersion("demo-app", "quick", titled("five"), alice).version)
     }
 
     @Test
     fun `an archived flow keeps its versions and takes no more`() {
         create("quick")
-        flows.proposeVersion("demo-app", "quick", definition("two"), alice, null)
+        flows.proposeVersion("demo-app", "quick", titled("two"), alice, null)
         assertTrue(flows.archive("demo-app", "quick").archived)
         assertTrue(flows.archive("demo-app", "quick").archived)
         assertEquals(listOf("standard"), flows.list("demo-app").map { it.key })
         assertEquals(listOf("standard", "quick"), flows.list("demo-app", includeArchived = true).map { it.key })
         assertEquals(2, flows.versions("demo-app", "quick").size)
-        refused(409, "flow_archived") { flows.addVersion("demo-app", "quick", definition("x"), alice) }
-        refused(409, "flow_archived") { flows.proposeVersion("demo-app", "quick", definition("x"), alice, null) }
+        refused(409, "flow_archived") { flows.addVersion("demo-app", "quick", titled("x"), alice) }
+        refused(409, "flow_archived") { flows.proposeVersion("demo-app", "quick", titled("x"), alice, null) }
         refused(409, "flow_archived") { flows.accept("demo-app", "quick", alice) }
         assertEquals(CatalogStatus.ACTIVE, flows.reject("demo-app", "quick", alice).status)
         refused(409, "not_proposed") { flows.accept("demo-app", "quick", alice) }
@@ -217,7 +217,7 @@ class FlowStoreTest {
         val id = create("quick").id!!
         val chat = chat()
         val other = chat()
-        flows.proposeVersion("demo-app", "quick", definition("two"), alice, chat)
+        flows.proposeVersion("demo-app", "quick", titled("two"), alice, chat)
         val before = flows.versions("demo-app", "quick")
         fun fails(sql: String, vararg params: Any?) = assertFailsWith<SQLException>(sql) { db.update(sql, *params) }
         for (version in 1..2) {
@@ -241,7 +241,7 @@ class FlowStoreTest {
         assertTrue(s.sessions.delete(chat))
         assertNull(flows.version("demo-app", "quick", 2).proposedBySessionId)
         flows.accept("demo-app", "quick", alice)
-        flows.proposeVersion("demo-app", "quick", definition("three"), alice, other)
+        flows.proposeVersion("demo-app", "quick", titled("three"), alice, other)
         flows.reject("demo-app", "quick", alice)
         assertTrue(s.sessions.delete(other))
         assertNull(flows.version("demo-app", "quick", 3).proposedBySessionId)
@@ -253,7 +253,7 @@ class FlowStoreTest {
         create("quick")
         val pool = Executors.newFixedThreadPool(4)
         try {
-            val added = pool.invokeAll((1..20).map { i -> Callable { flows.addVersion("demo-app", "quick", definition("v$i"), alice).version } }).map { it.get() }
+            val added = pool.invokeAll((1..20).map { i -> Callable { flows.addVersion("demo-app", "quick", titled("v$i"), alice).version } }).map { it.get() }
             assertEquals((2..21).toList(), added.sorted())
         } finally {
             pool.shutdownNow()
@@ -312,7 +312,7 @@ class FlowStoreTest {
 
         s.roles.update("docs", RoleContent("Docs", "", "Write nothing.", "opus", RoleAccess.READ_ONLY, RoleOutput.TEXT))
         s.roles.delete("docs")
-        flows.addVersion("demo-app", "quick", definition("two"), alice)
+        flows.addVersion("demo-app", "quick", titled("two"), alice)
         assertEquals(snapshot, s.runs.flowSnapshot(run))
         val stored = s.runs.get(run)!!
         assertEquals(flow.id to 1, stored.flowId to stored.flowVersion)
