@@ -26,6 +26,23 @@ java -jar server/build/libs/agern.jar                     # reads FACTORY_* from
 jar under `web/`. Without it the jar has no frontend (set `FACTORY_WEB_DIR` instead, or use the API
 only). `-Pversion` defaults to `0.0.0-dev` and is what `GET /api/health` reports.
 
+### Golden files
+
+`src/test/resources/golden/` records what the pipeline does, one file per scenario of `GoldenPipelineTest`:
+run statuses and stages, every agent launch (model, CLI arguments, prompts, MCP tools, sandbox scope), git
+pushes and GitHub writes, in the order they happen. Ids, commits, times and paths are placeholders. The
+system prompts and JSON schemas, which scenarios share, are in `golden/system/` and `golden/schema/`.
+
+A test fails with a diff when the pipeline does something else. After an intended change, rewrite the files
+and read the diff before committing it:
+
+```sh
+GOLDEN_UPDATE=true ./gradlew :server:test --tests '*GoldenPipelineTest' --rerun
+```
+
+The files are the reference the flow engine of release 0.3.0 is compared with: during 0.3.0 a difference
+means that the behaviour changed. Do not regenerate them just to make a test pass.
+
 ## Production database (native PostgreSQL)
 
 Agern runs directly on its host against a natively installed PostgreSQL 16 — no Docker:
