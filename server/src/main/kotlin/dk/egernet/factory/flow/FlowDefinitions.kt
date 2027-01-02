@@ -78,6 +78,10 @@ object FlowDefinitions {
     private fun invalid(message: String) = ParsedFlow.Invalid(listOf(FlowError("", message)))
 }
 
+/** Step ids, role keys and flow keys: the role pattern of `runner/Protocol.kt`. */
+internal val SLUG_RE = Regex("^[a-z][a-z0-9-]{0,40}$")
+internal const val SLUG = "a lower-case letter followed by at most 40 lower-case letters, digits or `-`"
+
 /** One validation: collects [errors] in order while it walks the JSON. */
 private class FlowValidation(private val findRole: (String) -> FlowRole?) {
     private val errors = mutableListOf<FlowError>()
@@ -418,10 +422,6 @@ private class FlowValidation(private val findRole: (String) -> FlowRole?) {
     }
 
     private companion object {
-        /** Step ids and role keys: the role pattern of `runner/Protocol.kt`. */
-        val SLUG_RE = Regex("^[a-z][a-z0-9-]{0,40}$")
-        const val SLUG = "a lower-case letter followed by at most 40 lower-case letters, digits or `-`"
-
         const val MAX_NUMBER_CHARS = 100
         val NUMBER_RE = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 

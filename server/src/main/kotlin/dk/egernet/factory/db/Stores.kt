@@ -11,6 +11,7 @@ import dk.egernet.factory.SettingsDto
 import dk.egernet.factory.SoftwareRequestDto
 import dk.egernet.factory.StageDto
 import dk.egernet.factory.UserDto
+import dk.egernet.factory.flow.FlowSnapshot
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
@@ -506,6 +507,8 @@ data class StageRecord(
     val warning: String? = null,
     /** What a structured verdict says besides summary and findings; null for old stages and unstructured verdicts. */
     val details: dk.egernet.factory.StageDetailsDto? = null,
+    /** The flow step the stage belongs to (docs/ARCHITECTURE.md §6 "Flow definitions"); null: none recorded. */
+    val stepId: String? = null,
 ) {
     fun toDto(screenshots: List<dk.egernet.factory.ScreenshotDto> = emptyList(), images: List<dk.egernet.factory.GeneratedImageDto> = emptyList()) = StageDto(
         id.toString(), role, round, model, status, verdict, summary, findings, sessionId?.toString(), startedAt?.iso(), endedAt?.iso(),
@@ -607,6 +610,9 @@ data class RunRecord(
     val approvedProtected: Boolean = false,
     /** JSON of [dk.egernet.factory.RunMergeTargetDto]: the target last shown to people. */
     val mergeTargetJson: String? = null,
+    /** The flow version the run was started with, both null for `standard`; the snapshot is read with [RunStore.flowSnapshot]. */
+    val flowId: UUID? = null,
+    val flowVersion: Int? = null,
 ) {
     /** [mergeTargetJson] decoded; null when there is none (or it cannot be read). */
     val mergeTarget: dk.egernet.factory.RunMergeTargetDto?
@@ -829,6 +835,7 @@ class RunStore(
         approvedSha = rs.getString("approved_sha"), approvedBase = rs.getString("approved_base"),
         approvedProtected = rs.getBoolean("approved_protected"),
         mergeTargetJson = rs.getString("merge_target"),
+        flowId = rs.uuidOrNull("flow_id"), flowVersion = rs.intOrNull("flow_version"),
     )
 
     private fun mapStage(rs: ResultSet) = StageRecord(
@@ -837,6 +844,7 @@ class RunStore(
         AppJson.decodeFromString(findingsSer, rs.getString("findings_text")),
         rs.uuidOrNull("session_id"), rs.instantOrNull("started_at"), rs.instantOrNull("ended_at"), rs.getString("warning"),
         rs.getString("details_text")?.let { runCatching { AppJson.decodeFromString(dk.egernet.factory.StageDetailsDto.serializer(), it) }.getOrNull() },
+        rs.getString("step_id"),
     )
 
     /**
@@ -1435,9 +1443,26 @@ class RunStore(
 
     fun setError(id: UUID, error: String) = db.update("UPDATE runs SET error = ?, updated_at = now() WHERE id = ?", redact(error), id)
 
-    fun createStage(runId: UUID, role: String, round: Int, model: String): StageRecord {
+    /**
+     * Records what run [id] was started with (docs/ARCHITECTURE.md §6 "Flow definitions"); [flowId] and [version] are both
+     * null for `standard`. Written once: false when the run already has a snapshot, which then stays as it is.
+     */
+    fun setFlow(id: UUID, flowId: UUID?, version: Int?, snapshot: FlowSnapshot): Boolean = db.update(
+        "UPDATE runs SET flow_id = ?, flow_version = ?, flow_snapshot = ?, updated_at = now() WHERE id = ? AND flow_snapshot IS NULL",
+        flowId, version, JsonbParam(AppJson.encodeToString(FlowSnapshot.serializer(), snapshot)), id,
+    ) == 1
+
+    /** Not part of [RunRecord]: it holds the instructions of every role. */
+    fun flowSnapshot(id: UUID): FlowSnapshot? =
+        db.queryOne("SELECT flow_snapshot FROM runs WHERE id = ? AND flow_snapshot IS NOT NULL", id) {
+            AppJson.decodeFromString(FlowSnapshot.serializer(), it.getString("flow_snapshot"))
+        }
+
+    fun createStage(runId: UUID, role: String, round: Int, model: String, stepId: String? = null): StageRecord {
         val id = UUID.randomUUID()
-        db.update("INSERT INTO stages(id, run_id, role, round, model, status) VALUES (?, ?, ?, ?, ?, 'pending')", id, runId, role, round, model)
+        db.update(
+            "INSERT INTO stages(id, run_id, role, round, model, status, step_id) VALUES (?, ?, ?, ?, ?, 'pending', ?)", id, runId, role, round, model, stepId,
+        )
         return stage(id)!!
     }
 

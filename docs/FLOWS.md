@@ -4,9 +4,9 @@ A *flow* describes how Agern takes an issue from spec to merged pull request: wh
 and who checks what. A flow definition is a JSON document in the format below. There is one parser and validator for it
 (`dk.egernet.factory.flow.FlowDefinitions`) and a [JSON Schema](#json-schema).
 
-> **Only the format exists so far.** Nothing stores, serves or runs custom flows yet: every run uses the built-in
-> pipeline ([ARCHITECTURE.md §6](ARCHITECTURE.md#6-the-pipeline)). Where this page says what a step does when it runs,
-> it says what the engine must do.
+> **Custom flows do not run yet.** Agern can store them, but nothing serves or runs them: every run uses the built-in
+> pipeline ([ARCHITECTURE.md §6](ARCHITECTURE.md#6-the-pipeline), "Flow definitions"). Where this page says what a step
+> does when it runs, it says what the engine must do.
 
 ## Example: `standard`
 
