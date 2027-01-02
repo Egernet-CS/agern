@@ -61,6 +61,8 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     // The embedded SSH server's SCP side in MinaDeployTransportTest (Apache-2.0); the client speaks SCP itself.
     testImplementation("org.apache.sshd:sshd-scp:2.20.1")
+    // Checks flows/flow.schema.json and what the flow validator accepts against it in FlowSchemaTest (Apache-2.0).
+    testImplementation("com.networknt:json-schema-validator:1.5.9")
     testImplementation("io.zonky.test:embedded-postgres:2.1.0")
     testImplementation(enforcedPlatform("io.zonky.test.postgres:embedded-postgres-binaries-bom:16.6.0"))
     // Linux on arm64 is not among embedded-postgres' default binaries (e.g. Agern's own sandbox on an arm64 host).

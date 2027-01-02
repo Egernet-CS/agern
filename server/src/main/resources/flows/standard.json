@@ -1,0 +1,14 @@
+{
+  "formatVersion": 1,
+  "onSuccess": "merge",
+  "steps": [
+    { "id": "spec",    "kind": "agent",    "role": "spec-writer", "title": "Write spec",
+      "description": "Read the issue and the repo and write a short spec.", "postAsComment": true },
+    { "id": "build",   "kind": "agent",    "role": "builder", "title": "Build",
+      "description": "Implement the spec on the run branch.", "inputs": ["spec"] },
+    { "id": "review",  "kind": "review",   "roles": ["security", "ux", "ui-design", "code"],
+      "title": "Review", "inputs": ["spec", "build"],
+      "onChanges": { "fixStep": "build", "maxRounds": "user" } },
+    { "id": "approve", "kind": "approval", "role": "approver", "title": "Approve", "inputs": ["spec", "review"] }
+  ]
+}
