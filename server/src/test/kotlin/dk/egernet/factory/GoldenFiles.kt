@@ -58,15 +58,21 @@ internal class GoldenFiles(private val root: Path, private val update: Boolean) 
     fun check(scenario: String, files: Map<String, String>) {
         val problems = mutableListOf<String>()
         for ((path, content) in files) {
-            leaks(content).takeIf { it.isNotEmpty() }?.let { problems += "$root/$path would contain ${it.joinToString(", ")}" }
+            leaks(content).takeIf { it.isNotEmpty() }?.let {
+                problems += "$root/$path would contain ${it.joinToString(", ")}. An update does not help: " +
+                    "let GoldenNormalizer replace the value, or keep it out of the recording."
+            }
             if (path == "$scenario.txt") continue
             val (other, before) = shared.putIfAbsent(path, scenario to content) ?: continue
             if (before != content) {
                 problems += "The scenarios '$other' and '$scenario' produce different content for the shared file $root/$path:\n" +
-                    unifiedDiff("$path ($other)", "$path ($scenario)", before, content)
+                    unifiedDiff("$path ($other)", "$path ($scenario)", before, content) +
+                    "\nAn update does not help: if both are right, give the variant a file name of its own in GoldenRecorder."
             }
         }
-        if (problems.isEmpty()) for ((path, content) in files) {
+        // Only files that are missing or differ can be put right by an update.
+        val updatable = problems.isEmpty()
+        if (updatable) for ((path, content) in files) {
             val file = root.resolve(path)
             val before = if (Files.exists(file)) Files.readString(file) else null
             when {
@@ -77,7 +83,8 @@ internal class GoldenFiles(private val root: Path, private val update: Boolean) 
             }
         }
         if (problems.isNotEmpty()) {
-            throw AssertionError("Golden scenario '$scenario':\n\n${problems.joinToString("\n\n")}\n\nOnly if the change is intended, update the files with:\n  $UPDATE_COMMAND")
+            val hint = if (updatable) "\n\nOnly if the change is intended, update the files with:\n  $UPDATE_COMMAND" else ""
+            throw AssertionError("Golden scenario '$scenario':\n\n${problems.joinToString("\n\n")}$hint")
         }
     }
 

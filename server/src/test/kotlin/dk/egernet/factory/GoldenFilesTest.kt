@@ -139,6 +139,7 @@ class GoldenFilesTest {
         files.check("two", mapOf("two.txt" to "2\n", "system/builder.txt" to "Build.\n"))
         val message = assertFailsWith<AssertionError> { files.check("three", mapOf("three.txt" to "3\n", "system/builder.txt" to "Destroy.\n")) }.message!!
         assertTrue("'one' and 'three'" in message && "-Build.\n+Destroy." in message, message)
+        assertTrue("a file name of its own" in message && GoldenFiles.UPDATE_COMMAND !in message, message)
         assertEquals("Build.\n", files.read("system/builder.txt"))
     }
 
@@ -146,7 +147,8 @@ class GoldenFilesTest {
     fun `a secret or a random value is never written`() {
         val files = GoldenFiles(dir, update = true)
         for (bad in listOf("$run1", "sk-ant-oat-alice-secret", "agern_mcp_x", "2026-01-02T03:04:05Z", "$dir/x", "fake-alice")) {
-            assertFailsWith<AssertionError>(bad) { files.check("one", mapOf("one.txt" to "a $bad b\n")) }
+            val message = assertFailsWith<AssertionError>(bad) { files.check("one", mapOf("one.txt" to "a $bad b\n")) }.message!!
+            assertTrue("GoldenNormalizer" in message && GoldenFiles.UPDATE_COMMAND !in message, message)
         }
         assertEquals(emptyList(), files.all())
     }
